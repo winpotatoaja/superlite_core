@@ -92,6 +92,7 @@ type DNSPacketConn struct {
 	transport net.PacketConn
 	closeOnce sync.Once
 	closeErr  error
+	loopWG    sync.WaitGroup
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// recvLoop and sendLoop take the messages out of the receive and send
 	// queues and actually put them on the network.
@@ -152,9 +153,15 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 		c.autoQTypeStop = make(chan struct{})
 		log.Printf("HTTPCustom AUTO enabled; probing NS, TXT, CNAME, SRV, MX, NULL every %s",
 			httpCustomAutoProbeInterval)
-		go c.autoHTTPcustomQTypeLoop()
+		c.loopWG.Add(1)
+		go func() {
+			defer c.loopWG.Done()
+			c.autoHTTPcustomQTypeLoop()
+		}()
 	}
+	c.loopWG.Add(2)
 	go func() {
+		defer c.loopWG.Done()
 		err := c.recvLoop(transport)
 		if err != nil {
 			select {
@@ -162,13 +169,23 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 				return
 			default:
 				log.Printf("recvLoop: %v", err)
+				// An unexpected receive failure means this transport is no
+				// longer usable. Close it asynchronously so this goroutine
+				// can leave before Close waits for all loops.
+				go c.Close()
 			}
 		}
 	}()
 	go func() {
+		defer c.loopWG.Done()
 		err := c.sendLoop(transport, addr)
 		if err != nil {
-			log.Printf("sendLoop: %v", err)
+			select {
+			case <-c.QueuePacketConn.Done():
+			default:
+				log.Printf("sendLoop: %v", err)
+				go c.Close()
+			}
 		}
 	}()
 	return c
@@ -183,6 +200,7 @@ func (c *DNSPacketConn) Close() error {
 		if c.transport != nil {
 			c.closeErr = c.transport.Close()
 		}
+		c.loopWG.Wait()
 	})
 	return c.closeErr
 }

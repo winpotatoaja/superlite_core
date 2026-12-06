@@ -54,6 +54,7 @@ type HTTPPacketConn struct {
 	cancel    context.CancelFunc
 	closeOnce sync.Once
 	closeErr  error
+	senderWG  sync.WaitGroup
 
 	// QueuePacketConn is the direct receiver of ReadFrom and WriteTo calls.
 	// sendLoop, via send, removes messages from the outgoing queue that
@@ -80,7 +81,11 @@ func NewHTTPPacketConn(rt http.RoundTripper, urlString string, numSenders int) (
 		QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0),
 	}
 	for i := 0; i < numSenders; i++ {
-		go c.sendLoop()
+		c.senderWG.Add(1)
+		go func() {
+			defer c.senderWG.Done()
+			c.sendLoop()
+		}()
 	}
 	return c, nil
 }
@@ -93,6 +98,7 @@ func (c *HTTPPacketConn) Close() error {
 		if closer, ok := c.client.Transport.(interface{ CloseIdleConnections() }); ok {
 			closer.CloseIdleConnections()
 		}
+		c.senderWG.Wait()
 	})
 	return c.closeErr
 }
