@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
 	"testing"
 	"time"
 
+	"github.com/refraction-networking/utls"
 	"github.com/xtaci/smux"
 	"www.bamsoftware.com/git/dnstt.git/dns"
 )
@@ -242,5 +244,50 @@ func TestHandlePreservesResponseAfterLocalHalfClose(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("handle did not finish after both TCP directions closed")
+	}
+}
+
+func TestUTLSDialContextCancelsStalledHandshake(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	accepted := make(chan net.Conn, 1)
+	acceptErr := make(chan error, 1)
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			acceptErr <- err
+			return
+		}
+		accepted <- conn
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	started := time.Now()
+	_, err = utlsDialContext(
+		ctx,
+		"tcp",
+		listener.Addr().String(),
+		&utls.Config{InsecureSkipVerify: true},
+		&utls.HelloChrome_Auto,
+	)
+	if err != context.DeadlineExceeded {
+		t.Fatalf("uTLS handshake error = %v, want context deadline exceeded", err)
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("canceled uTLS handshake took %s; want under 1s", elapsed)
+	}
+
+	select {
+	case conn := <-accepted:
+		_ = conn.Close()
+	case err := <-acceptErr:
+		t.Fatalf("accept stalled-handshake connection: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("server did not accept the TCP connection")
 	}
 }

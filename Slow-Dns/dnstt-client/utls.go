@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"time"
 
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/net/http2"
@@ -85,6 +86,21 @@ func utlsDialContext(ctx context.Context, network, addr string, config *utls.Con
 		return nil, err
 	}
 	uconn := utls.UClient(conn, config, *id)
+
+	// A uTLS handshake is not context-aware. Close the socket when the
+	// request/dial context is canceled so a stalled TLS peer cannot pin a
+	// DoH/DoT worker indefinitely.
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			stopCancel()
+			_ = uconn.Close()
+			return nil, fmt.Errorf("set uTLS handshake deadline: %w", err)
+		}
+	}
+
 	// We must call Handshake before returning, or else the UConn may not
 	// actually use the selected ClientHelloID. It depends on whether a Read
 	// or a Write happens first. If a Read happens first, the connection
@@ -92,9 +108,25 @@ func utlsDialContext(ctx context.Context, network, addr string, config *utls.Con
 	// it will use the selected fingerprint as expected.
 	// https://github.com/refraction-networking/utls/issues/75
 	err = uconn.Handshake()
+	if !stopCancel() {
+		// The cancellation callback has already started and is closing conn.
+		_ = uconn.Close()
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, context.Canceled
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		_ = uconn.Close()
+		return nil, ctxErr
+	}
 	if err != nil {
-		uconn.Close()
+		_ = uconn.Close()
 		return nil, err
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		_ = uconn.Close()
+		return nil, fmt.Errorf("clear uTLS handshake deadline: %w", err)
 	}
 	return uconn, nil
 }
