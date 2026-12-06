@@ -104,6 +104,13 @@ func sampleUTLSDistribution(spec string) (*utls.ClientHelloID, error) {
 	if err != nil {
 		return nil, err
 	}
+	var totalWeight uint64
+	for _, weight := range weights {
+		totalWeight += uint64(weight)
+	}
+	if totalWeight == 0 {
+		return nil, fmt.Errorf("TLS fingerprint distribution has zero total weight")
+	}
 	ids := make([]*utls.ClientHelloID, 0, len(labels))
 	for _, label := range labels {
 		var id *utls.ClientHelloID

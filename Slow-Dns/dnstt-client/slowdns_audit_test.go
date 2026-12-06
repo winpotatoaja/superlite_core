@@ -2,8 +2,8 @@ package main
 
 import (
 	"context"
-	"errors"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -26,6 +26,12 @@ func makeTestKCPPush(conv, sn, ts uint32, payload []byte) []byte {
 	binary.LittleEndian.PutUint32(packet[20:24], uint32(len(payload)))
 	copy(packet[24:], payload)
 	return packet
+}
+
+func TestSampleUTLSDistributionRejectsZeroTotalWeight(t *testing.T) {
+	if _, err := sampleUTLSDistribution("0*Chrome"); err == nil {
+		t.Fatal("expected zero-total-weight TLS distribution to return an error")
+	}
 }
 
 func TestParseWeightedListTrailingBackslashReturnsError(t *testing.T) {
