@@ -62,15 +62,19 @@ jobs:
         env:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: musl-gcc
           CC_x86_64_unknown_linux_musl: musl-gcc
+          CARGO_TARGET_DIR: ${{ runner.temp }}/nooshdaroo-target
         run: |
           set -euo pipefail
           rustc --version
           cargo --version
           rustup target list --installed | grep -Fx "$RUST_TARGET"
 
-          cargo build --release --target "$RUST_TARGET" --bin nooshdaroo
+          # Cargo uses the repository workspace root for target output.
+          # Pin the target directory explicitly so the artifact path is deterministic.
+          cargo build --manifest-path "$GITHUB_WORKSPACE/nooshdaroo-src/client/Cargo.toml" \
+            --target "$RUST_TARGET" --release --bin nooshdaroo
 
-          BIN="target/$RUST_TARGET/release/nooshdaroo"
+          BIN="$CARGO_TARGET_DIR/$RUST_TARGET/release/nooshdaroo"
           test -s "$BIN"
           install -D -m 0755 "$BIN" "$GITHUB_WORKSPACE/dist/nooshdaroo"
 
