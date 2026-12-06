@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -254,6 +255,29 @@ func TestHandlePreservesResponseAfterLocalHalfClose(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("handle did not finish after both TCP directions closed")
+	}
+}
+
+
+func TestHTTP2UTLSDialContextPropagatesCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	called := false
+	dial := makeHTTP2UTLSDialContext(func(got context.Context, network, addr string) (net.Conn, error) {
+		called = true
+		if network != "tcp" || addr != "resolver.example:443" {
+			t.Fatalf("dial target = %s %s", network, addr)
+		}
+		return nil, got.Err()
+	})
+
+	_, err := dial(ctx, "tcp", "resolver.example:443", nil)
+	if !called {
+		t.Fatal("HTTP/2 adapter did not invoke the uTLS dialer")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("dial error = %v, want context.Canceled", err)
 	}
 }
 

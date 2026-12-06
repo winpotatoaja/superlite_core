@@ -225,6 +225,17 @@ func (rt *utlsRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 	return rt.inner.RoundTrip(req)
 }
 
+
+ // makeHTTP2UTLSDialContext adapts the uTLS dialer to x/net/http2 while
+ // preserving the request context for TCP dialing and the TLS handshake.
+ func makeHTTP2UTLSDialContext(
+ 	dial func(context.Context, string, string) (net.Conn, error),
+ ) func(context.Context, string, string, *tls.Config) (net.Conn, error) {
+ 	return func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+ 		return dial(ctx, network, addr)
+ 	}
+ }
+
 // makeRoundTripper makes a bootstrap TLS configuration using the given TLS
 // configuration and ClientHelloID, and creates an http.Transport or
 // http2.Transport, depending on the negotated ALPN. The Transport is set up to
@@ -280,11 +291,7 @@ func makeRoundTripper(req *http.Request, config *utls.Config, id *utls.ClientHel
 		// timeouts, etc., so we are at the mercy of the defaults.
 		// https://github.com/golang/go/issues/16581
 		return &http2.Transport{
-			DialTLS: func(network, addr string, _ *tls.Config) (net.Conn, error) {
-				// Ignore the *tls.Config parameter; use our
-				// static config instead.
-				return dialTLSContext(context.Background(), network, addr)
-			},
+			DialTLSContext: makeHTTP2UTLSDialContext(dialTLSContext),
 		}, nil
 	default:
 		// With http.Transport, copy important default fields from
