@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -345,5 +346,44 @@ func TestTLSPacketConnRetriesTransientRedialFailures(t *testing.T) {
 	case <-runDone:
 	case <-time.After(time.Second):
 		t.Fatal("DoT transport run loop did not stop after Close")
+	}
+}
+
+type blockingHTTPRoundTripper struct {
+	started chan struct{}
+}
+
+func (rt *blockingHTTPRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	close(rt.started)
+	<-req.Context().Done()
+	return nil, req.Context().Err()
+}
+
+func TestHTTPPacketConnCloseWaitsForSenderWorkers(t *testing.T) {
+	rt := &blockingHTTPRoundTripper{started: make(chan struct{})}
+	pc, err := NewHTTPPacketConn(rt, "https://resolver.invalid/dns-query", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pc.WriteTo([]byte("dns-query"), turbotunnel.DummyAddr{}); err != nil {
+		t.Fatalf("queue DoH request: %v", err)
+	}
+
+	select {
+	case <-rt.started:
+	case <-time.After(time.Second):
+		_ = pc.Close()
+		t.Fatal("DoH sender did not start the request")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		_ = pc.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(time.Second):
+		t.Fatal("HTTPPacketConn.Close did not cancel and join its sender worker")
 	}
 }
