@@ -122,6 +122,9 @@ func utlsDialContext(ctx context.Context, network, addr string, config *utls.Con
 	}
 	if err != nil {
 		_ = uconn.Close()
+		if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+			return nil, context.DeadlineExceeded
+		}
 		return nil, err
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
