@@ -2,15 +2,18 @@ package main
 
 import (
 	"context"
+	"errors"
 	"encoding/binary"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/refraction-networking/utls"
 	"github.com/xtaci/smux"
 	"www.bamsoftware.com/git/dnstt.git/dns"
+	"www.bamsoftware.com/git/dnstt.git/turbotunnel"
 )
 
 func makeTestKCPPush(conv, sn, ts uint32, payload []byte) []byte {
@@ -289,5 +292,58 @@ func TestUTLSDialContextCancelsStalledHandshake(t *testing.T) {
 		t.Fatalf("accept stalled-handshake connection: %v", err)
 	case <-time.After(time.Second):
 		t.Fatal("server did not accept the TCP connection")
+	}
+}
+
+func TestTLSPacketConnRetriesTransientRedialFailures(t *testing.T) {
+	initialClient, initialServer := net.Pipe()
+	ctx, cancel := context.WithCancel(context.Background())
+	pc := &TLSPacketConn{
+		QueuePacketConn: turbotunnel.NewQueuePacketConn(turbotunnel.DummyAddr{}, 0),
+		ctx:             ctx,
+		cancel:          cancel,
+		conn:            initialClient,
+	}
+
+	var attempts atomic.Int32
+	redialReady := make(chan struct{}, 1)
+	remoteConn := make(chan net.Conn, 1)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		pc.run(func() (net.Conn, error) {
+			if attempts.Add(1) < 3 {
+				return nil, errors.New("temporary dial failure")
+			}
+			client, server := net.Pipe()
+			remoteConn <- server
+			redialReady <- struct{}{}
+			return client, nil
+		})
+	}()
+
+	_ = initialServer.Close()
+	select {
+	case <-redialReady:
+	case <-time.After(5 * time.Second):
+		_ = pc.Close()
+		t.Fatal("DoT transport did not retry after transient redial failures")
+	}
+	if got := attempts.Load(); got != 3 {
+		t.Fatalf("redial attempts = %d, want 3", got)
+	}
+
+	select {
+	case remote := <-remoteConn:
+		defer remote.Close()
+	case <-time.After(time.Second):
+		t.Fatal("successful redial did not provide a live remote connection")
+	}
+
+	_ = pc.Close()
+	select {
+	case <-runDone:
+	case <-time.After(time.Second):
+		t.Fatal("DoT transport run loop did not stop after Close")
 	}
 }
