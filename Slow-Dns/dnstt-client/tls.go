@@ -222,7 +222,6 @@ func (c *TLSPacketConn) run(dial func() (net.Conn, error)) {
 			}
 		}
 	}
-	}
 }
 
 // recvLoop reads length-prefixed messages from conn and passes them to the
