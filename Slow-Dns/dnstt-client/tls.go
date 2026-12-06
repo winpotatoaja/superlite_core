@@ -16,6 +16,11 @@ import (
 
 const dialTimeout = 30 * time.Second
 
+const (
+	dotRedialInitialBackoff = 500 * time.Millisecond
+	dotRedialMaxBackoff     = 30 * time.Second
+)
+
 // TLSPacketConn is a TLS- and TCP-based transport for DNS messages, used for
 // DNS over TLS (DoT). Its WriteTo and ReadFrom methods exchange DNS messages
 // over a TLS channel, prefixing each message with a two-octet length field as
@@ -172,18 +177,51 @@ func (c *TLSPacketConn) run(dial func() (net.Conn, error)) {
 		default:
 		}
 
-		next, err := dial()
-		if err != nil {
+		// Keep the packet connection alive across transient resolver or
+		// network failures. The KCP session and its bounded queues remain
+		// intact while the TLS socket is re-established.
+		backoff := dotRedialInitialBackoff
+		for {
 			select {
 			case <-c.QueuePacketConn.Done():
+				return
 			default:
-				log.Printf("DoT redial failed: %v", err)
 			}
-			return
+
+			next, err := dial()
+			if err == nil {
+				if !c.setConn(next) {
+					return
+				}
+				break
+			}
+
+			select {
+			case <-c.QueuePacketConn.Done():
+				return
+			default:
+			}
+			log.Printf("DoT redial failed; retrying in %s: %v", backoff, err)
+
+			timer := time.NewTimer(backoff)
+			select {
+			case <-c.QueuePacketConn.Done():
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				return
+			case <-timer.C:
+			}
+
+			backoff *= 2
+			if backoff > dotRedialMaxBackoff {
+				backoff = dotRedialMaxBackoff
+			}
 		}
-		if !c.setConn(next) {
-			return
-		}
+	}
 	}
 }
 
