@@ -130,12 +130,12 @@ cmake --install "$NGTCP2_BUILD"
 
 BUILD_DIR="$WORK_ROOT/udp-custom"
 mkdir -p "$BUILD_DIR"
-"$TARGET_CC" -I"$REPO_ROOT/UDP- Custom/include" -I"$SYSROOT/usr/include" \
+"$TARGET_CC" -I"$REPO_ROOT/UDP-Custom/include" -I"$SYSROOT/usr/include" \
   -Os -pipe -std=c11 -Wall -Wextra -Wpedantic -Werror \
-  "$REPO_ROOT/UDP- Custom/src/wire.c" "$REPO_ROOT/UDP- Custom/src/udp_frag.c" \
-  "$REPO_ROOT/UDP- Custom/src/xplus_ports.c" "$REPO_ROOT/UDP- Custom/src/quic_gnutls_tls.c" \
-  "$REPO_ROOT/UDP- Custom/src/quic_transport.c" "$REPO_ROOT/UDP- Custom/src/socks5.c" \
-  "$REPO_ROOT/UDP- Custom/cmd/udpc-hysteria-socks5/main.c" \
+  "$REPO_ROOT/UDP-Custom/src/wire.c" "$REPO_ROOT/UDP-Custom/src/udp_frag.c" \
+  "$REPO_ROOT/UDP-Custom/src/xplus_ports.c" "$REPO_ROOT/UDP-Custom/src/quic_gnutls_tls.c" \
+  "$REPO_ROOT/UDP-Custom/src/quic_transport.c" "$REPO_ROOT/UDP-Custom/src/socks5.c" \
+  "$REPO_ROOT/UDP-Custom/cmd/udpc-hysteria-socks5/main.c" \
   -L"$SYSROOT/usr/lib" -Wl,-rpath-link,"$SYSROOT/usr/lib" -Wl,-z,relro -Wl,-z,now \
   -lngtcp2_crypto_gnutls -lngtcp2 -lgnutls -lcrypto -o "$BUILD_DIR/udp-custom"
 if [ -x "$TARGET_STRIP" ]; then "$TARGET_STRIP" --strip-unneeded "$BUILD_DIR/udp-custom"; fi

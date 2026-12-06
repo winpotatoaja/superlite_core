@@ -10,14 +10,18 @@ The production entry point is
 `cmd/udpc-hysteria-socks5/main.c`. Shared protocol, TLS/QUIC, fragmentation,
 port-hopping, and SOCKS5 code lives in `src/` and `include/`.
 
-The current Passwall-SSH package build includes the UDP Custom executable and
-ngtcp2 GnuTLS libraries only for OpenWrt 25.12.5 x86_64, from:
+The UDP Custom runtime consists of:
 
-- `CORE/openwrt/25.12.5/x86_64/usr/bin/udp-custom`
-- `CORE/openwrt/25.12.5/x86_64/usr/lib/libngtcp2*.so*`
+- `usr/bin/udp-custom`
+- `usr/lib/libngtcp2*.so*`
+- `usr/lib/libngtcp2_crypto_gnutls*.so*`
 
-The package workflow copies these files into the Passwall-SSH package for that
-target. Other architectures do not currently receive the UDP Custom runtime.
+`scripts/build-openwrt-matrix.sh` cross-compiles the client and its ngtcp2
+GnuTLS libraries for the selected OpenWrt SDK target. It writes the result to
+`core-output/<openwrt-version>/<architecture>/usr/`. The runtime matrix used
+by Passwall-SSH covers OpenWrt 24.10.8 and 25.12.5 across the supported package
+architectures. The application package embeds the matching binary and
+libraries for each target.
 The MT7621 script below is a cross-build path; it is not evidence of a
 successful physical-router test.
 

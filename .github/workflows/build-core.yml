@@ -1,0 +1,613 @@
+name: Build Passwall-SSH CORE (main -> CORE/)
+# Rebuild after the CORE output/checksum layout was simplified.
+# Public-repository build trigger; all 18 outputs are published under CORE/ on main.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/build-core.yml"
+      - "VERSION"
+      - "Makefile"
+      - "SSH-Core/**"
+      - "Slow-Dns/**"
+      - "BadVpn/**"
+      - "UDP-Custom/**"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: passwall-ssh-runtime-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs:
+      core_version: ${{ steps.read_version.outputs.version }}
+    steps:
+      - name: Checkout runtime source
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Read and validate core version
+        id: read_version
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s VERSION
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Runtime source version: $VERSION"
+
+  build:
+    needs: setup
+    name: OpenWrt ${{ matrix.owrt.version }} / ${{ matrix.arch_item.arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        owrt:
+          - version: "24.10.8"
+          - version: "25.12.5"
+        arch_item:
+          - target: "ramips"
+            subtarget: "mt7621"
+            arch: "mipsel_24kc"
+            cmake_processor: "mips"
+            elf_class: "ELF32"
+            elf_machine: "MIPS"
+            goarch: "mipsle"
+            gomips: "softfloat"
+            goarm: ""
+            go386: ""
+          - target: "ath79"
+            subtarget: "generic"
+            arch: "mips_24kc"
+            cmake_processor: "mips"
+            elf_class: "ELF32"
+            elf_machine: "MIPS"
+            goarch: "mips"
+            gomips: "softfloat"
+            goarm: ""
+            go386: ""
+          - target: "sunxi"
+            subtarget: "cortexa53"
+            arch: "aarch64_cortex-a53"
+            cmake_processor: "aarch64"
+            elf_class: "ELF64"
+            elf_machine: "AArch64"
+            goarch: "arm64"
+            gomips: ""
+            goarm: ""
+            go386: ""
+          - target: "rockchip"
+            subtarget: "armv8"
+            arch: "aarch64_generic"
+            cmake_processor: "aarch64"
+            elf_class: "ELF64"
+            elf_machine: "AArch64"
+            goarch: "arm64"
+            gomips: ""
+            goarm: ""
+            go386: ""
+          - target: "sunxi"
+            subtarget: "cortexa7"
+            arch: "arm_cortex-a7"
+            cmake_processor: "armv7-a"
+            elf_class: "ELF32"
+            elf_machine: "ARM"
+            goarch: "arm"
+            gomips: ""
+            goarm: "7"
+            go386: ""
+          - target: "sunxi"
+            subtarget: "cortexa7"
+            arch: "arm_cortex-a7_neon-vfpv4"
+            cmake_processor: "armv7-a"
+            elf_class: "ELF32"
+            elf_machine: "ARM"
+            goarch: "arm"
+            gomips: ""
+            goarm: "7"
+            go386: ""
+          - target: "mvebu"
+            subtarget: "cortexa9"
+            arch: "arm_cortex-a9"
+            cmake_processor: "armv7-a"
+            elf_class: "ELF32"
+            elf_machine: "ARM"
+            goarch: "arm"
+            gomips: ""
+            goarm: "7"
+            go386: ""
+          - target: "x86"
+            subtarget: "64"
+            arch: "x86_64"
+            cmake_processor: "x86_64"
+            elf_class: "ELF64"
+            elf_machine: "Advanced Micro Devices X86-64"
+            goarch: "amd64"
+            gomips: ""
+            goarm: ""
+            go386: ""
+          - target: "x86"
+            subtarget: "generic"
+            arch: "i386_pentium4"
+            cmake_processor: "i686"
+            elf_class: "ELF32"
+            elf_machine: "Intel 80386"
+            goarch: "386"
+            gomips: ""
+            goarm: ""
+            go386: "sse2"
+
+    env:
+      OPENWRT_VERSION: ${{ matrix.owrt.version }}
+      TARGET: ${{ matrix.arch_item.target }}
+      SUBTARGET: ${{ matrix.arch_item.subtarget }}
+      PACKAGE_ARCH: ${{ matrix.arch_item.arch }}
+      OUTPUT_ARCH: ${{ matrix.arch_item.arch }}
+      CMAKE_PROCESSOR: ${{ matrix.arch_item.cmake_processor }}
+      EXPECTED_ELF_CLASS: ${{ matrix.arch_item.elf_class }}
+      EXPECTED_MACHINE: ${{ matrix.arch_item.elf_machine }}
+      GOARCH: ${{ matrix.arch_item.goarch }}
+      GOMIPS: ${{ matrix.arch_item.gomips }}
+      GOARM: ${{ matrix.arch_item.goarm }}
+      GO386: ${{ matrix.arch_item.go386 }}
+
+    steps:
+      - name: Checkout runtime source
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Validate core, SlowDNS, and BadVPN source
+        shell: bash
+        run: |
+          set -euo pipefail
+          for source in \
+            ssh-core.c chacha_runtime_config.h client_event_token.h \
+            client_lifetime.c client_lifetime.h \
+            io_worker_completion_tracker.c io_worker_completion_tracker.h \
+            io_worker_pool.c io_worker_pool.h libssh2_diag.h spsc_rb.h \
+            tls_engine.c tls_engine.h; do
+            test -s "SSH-Core/$source"
+          done
+          test -s Slow-Dns/go.mod
+          test -s Slow-Dns/dnstt-client/main.go
+          test -s BadVpn/Makefile
+          test -s SSH-Core/tools/prepare-libssh2.sh
+          test -s UDP-Custom/scripts/build-openwrt-matrix.sh
+          test -s UDP-Custom/src/quic_transport.c
+          test -s UDP-Custom/cmd/udpc-hysteria-socks5/main.c
+          bash -n UDP-Custom/scripts/build-openwrt-matrix.sh
+          sh -n SSH-Core/tools/prepare-libssh2.sh
+          python3 -m py_compile SSH-Core/tools/libssh2/patches/*.py
+          echo "PASS: SSH core, DNSTT client, BadVPN, and libssh2 patch sources found."
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison gawk gettext git \
+            libncurses-dev libssl-dev python3 rsync unzip wget zstd \
+            curl ca-certificates binutils file cmake zlib1g-dev perl
+
+      - name: Set up Go for SlowDNS client
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.4"
+          cache: true
+          cache-dependency-path: Slow-Dns/go.sum
+
+      - name: Download and verify target SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/$TARGET/$SUBTARGET"
+          SDK_LINE="$(curl -fsSL --retry 3 "$BASE/sha256sums" | awk '!found && /openwrt-sdk-.*Linux-x86_64\.tar\.zst$/ { found=1; print }')"
+          test -n "$SDK_LINE"
+          SDK_SHA256="$(printf '%s\n' "$SDK_LINE" | awk '{print $1}')"
+          SDK_FILE="$(printf '%s\n' "$SDK_LINE" | awk '{sub(/^\*/, "", $2); print $2}')"
+          echo "Resolved SDK: $SDK_FILE"
+
+          curl -fL --retry 3 --connect-timeout 20 --max-time 1200 \
+            "$BASE/$SDK_FILE" -o /tmp/openwrt-sdk.tar.zst
+          echo "$SDK_SHA256  /tmp/openwrt-sdk.tar.zst" | sha256sum -c -
+          tar --zstd -xf /tmp/openwrt-sdk.tar.zst
+          SDK_DIR="$(find . -maxdepth 1 -type d -name "${SDK_FILE%.tar.zst}" -print -quit)"
+          test -n "$SDK_DIR"
+          mv "$SDK_DIR" sdk
+
+          OPENWRT_SOURCE="/tmp/openwrt-$OPENWRT_VERSION-source"
+          git clone --depth 1 --filter=blob:none --sparse --branch "v$OPENWRT_VERSION" \
+            https://github.com/openwrt/openwrt.git "$OPENWRT_SOURCE"
+          git -C "$OPENWRT_SOURCE" sparse-checkout set \
+            package/libs/openssl package/libs/zlib
+          mkdir -p sdk/package/libs
+          cp -a "$OPENWRT_SOURCE/package/libs/openssl" sdk/package/libs/openssl
+          cp -a "$OPENWRT_SOURCE/package/libs/zlib" sdk/package/libs/zlib
+
+      - name: Build UDP-Custom and QUIC runtime
+        shell: bash
+        env:
+          OPENWRT_VERSION: ${{ matrix.owrt.version }}
+          OPENWRT_TARGET: ${{ matrix.arch_item.target }}
+          OPENWRT_SUBTARGET: ${{ matrix.arch_item.subtarget }}
+          OPENWRT_ARCH: ${{ matrix.arch_item.arch }}
+          OUTPUT_ARCH: ${{ matrix.arch_item.arch }}
+          CMAKE_PROCESSOR: ${{ matrix.arch_item.cmake_processor }}
+          EXPECTED_ELF_CLASS: ${{ matrix.arch_item.elf_class }}
+          EXPECTED_MACHINE: ${{ matrix.arch_item.elf_machine }}
+          OPENWRT_SDK_ROOT: ${{ github.workspace }}/sdk
+        run: |
+          set -euo pipefail
+          JOBS=4 bash "$GITHUB_WORKSPACE/UDP-Custom/scripts/build-openwrt-matrix.sh"
+          UDPC_ROOT="$GITHUB_WORKSPACE/core-output/$OPENWRT_VERSION/$OUTPUT_ARCH/usr"
+          test -x "$UDPC_ROOT/bin/udp-custom"
+          test -s "$UDPC_ROOT/lib/libngtcp2.so.16"
+          test -s "$UDPC_ROOT/lib/libngtcp2_crypto_gnutls.so.8"
+          readelf -h "$UDPC_ROOT/bin/udp-custom" | grep -E "Class:|Machine:"
+          readelf -d "$UDPC_ROOT/bin/udp-custom" | grep -E "libngtcp2|libgnutls"
+          echo "PASS: UDP-Custom and ngtcp2 GnuTLS runtime built for $OPENWRT_VERSION/$OUTPUT_ARCH."
+
+      - name: Configure SDK and prepare patched libssh2
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sdk
+          {
+            echo "CONFIG_PACKAGE_libopenssl=y"
+            echo "CONFIG_OPENSSL_WITH_CHACHA_POLY1305=y"
+            echo "CONFIG_OPENSSL_WITH_TLS13=y"
+            echo "CONFIG_OPENSSL_WITH_BLAKE2=y"
+            echo "CONFIG_PACKAGE_zlib=y"
+            echo "CONFIG_PACKAGE_libssh2=y"
+            echo "CONFIG_LIBSSH2_OPENSSL=y"
+            echo "# CONFIG_LIBSSH2_MBEDTLS is not set"
+            echo "CONFIG_PACKAGE_badvpn-tun2socks=y"
+            echo "CONFIG_PACKAGE_passwall-ssh-core=y"
+            echo "# CONFIG_ALL is not set"
+            echo "# CONFIG_ALL_KMODS is not set"
+            echo "# CONFIG_ALL_NONSHARED is not set"
+          } >> .config
+          make defconfig
+          make package/libs/openssl/compile -j"$(nproc)" V=s
+          make package/libs/zlib/compile -j"$(nproc)" V=s
+
+          ./scripts/feeds update packages
+          ./scripts/feeds install libssh2
+
+          cp -a "$GITHUB_WORKSPACE/BadVpn" package/badvpn
+          rm -rf package/passwall-ssh-core
+          mkdir -p package/passwall-ssh-core/src
+          cp "$GITHUB_WORKSPACE/Makefile" package/passwall-ssh-core/Makefile
+          find "$GITHUB_WORKSPACE/SSH-Core" -maxdepth 1 -type f -name '*.c' -exec cp -t package/passwall-ssh-core/src/ {} +
+          find "$GITHUB_WORKSPACE/SSH-Core" -maxdepth 1 -type f -name '*.h' -exec cp -t package/passwall-ssh-core/src/ {} +
+
+          cat >> .config <<'PACKAGE_CONFIG'
+          CONFIG_PACKAGE_libssh2=y
+          CONFIG_LIBSSH2_OPENSSL=y
+          CONFIG_PACKAGE_badvpn-tun2socks=y
+          CONFIG_PACKAGE_passwall-ssh-core=y
+          PACKAGE_CONFIG
+          make defconfig
+
+          for symbol in \
+            CONFIG_PACKAGE_libssh2=y \
+            CONFIG_PACKAGE_badvpn-tun2socks=y \
+            CONFIG_PACKAGE_passwall-ssh-core=y; do
+            if ! grep -Fxq "$symbol" .config; then
+              echo "Required SDK package selection missing after defconfig: $symbol"
+              exit 1
+            fi
+          done
+
+          LIBSSH2_RECIPE="feeds/packages/libs/libssh2/Makefile"
+          python3 - "$LIBSSH2_RECIPE" "$OPENWRT_VERSION" <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          openwrt_version = sys.argv[2]
+          source = path.read_text()
+
+          if openwrt_version.startswith("24.10."):
+              updates = (
+                  ("PKG_VERSION:=1.11.0", "PKG_VERSION:=1.11.1"),
+                  ("PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz",
+                   "PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.xz"),
+                  ("PKG_HASH:=3736161e41e2693324deb38c26cfdc3efe6209d634ba4258db1cecff6a5ad461",
+                   "PKG_HASH:=9954cb54c4f548198a7cbebad248bdc87dd64bd26185708a294b2b50771e3769"),
+              )
+              for old, new in updates:
+                  if source.count(old) != 1:
+                      raise RuntimeError(f"Unexpected OpenWrt 24.10 libssh2 recipe anchor: {old}")
+                  source = source.replace(old, new, 1)
+              path.write_text(source)
+              print("Pinned OpenWrt 24.10 libssh2 to 1.11.1 tar.xz.")
+          elif openwrt_version.startswith("25.12."):
+              expected = (
+                  "PKG_VERSION:=1.11.1",
+                  "PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz",
+                  "PKG_HASH:=d9ec76cbe34db98eec3539fe2c899d26b0c837cb3eb466a56b0f109cabf658f7",
+              )
+              for anchor in expected:
+                  if source.count(anchor) != 1:
+                      raise RuntimeError(f"Unexpected OpenWrt 25.12 libssh2 recipe anchor: {anchor}")
+              print("Validated OpenWrt 25.12 libssh2 1.11.1 tar.gz.")
+          else:
+              raise RuntimeError(f"Unsupported OpenWrt release: {openwrt_version}")
+          PY
+
+          make package/feeds/packages/libssh2/prepare V=s
+          LIBSSH2_SRC="$(find build_dir -maxdepth 3 -type d -name 'libssh2-1.11.1' -print -quit)"
+          test -n "$LIBSSH2_SRC"
+          "$GITHUB_WORKSPACE/SSH-Core/tools/prepare-libssh2.sh" "$LIBSSH2_SRC"
+          make package/feeds/packages/libssh2/configure V=s
+          make package/feeds/packages/libssh2/compile -j"$(nproc)" V=s
+
+          STAGING="$(find staging_dir -maxdepth 1 -type d -name 'target-*' -print -quit)"
+          test -n "$STAGING"
+          test -f "$STAGING/usr/include/libssh2.h"
+          test -f "$STAGING/usr/include/openssl/ssl.h"
+          test -e "$STAGING/usr/lib/libssh2.so"
+          test -e "$STAGING/usr/lib/libssl.so"
+          test -e "$STAGING/usr/lib/libcrypto.so"
+
+          nm -D "$STAGING/usr/lib/libssh2.so" | grep -F 'libssh2_session_diag_timing_enable'
+          nm -D "$STAGING/usr/lib/libssh2.so" | grep -F 'libssh2_session_diag_timing_snapshot'
+          nm -D "$STAGING/usr/lib/libssh2.so" | grep -F 'libssh2_session_set_chacha_workers'
+          nm -D "$STAGING/usr/lib/libssh2.so" | grep -F 'libssh2_session_set_chacha_threshold'
+          grep -aFq 'chacha20-poly1305@openssh.com' "$STAGING/usr/lib/libssh2.so"
+          echo "PASS: patched libssh2 API and ChaCha20-Poly1305 support are staged."
+
+      - name: Build BadVPN tun2socks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/sdk"
+          make package/badvpn/compile -j"$(nproc)" V=s
+          BADVPN_PKG="$(find bin/packages -type f \( -name "badvpn-tun2socks_1.999.130-r6_${PACKAGE_ARCH}.ipk" -o -name "badvpn-tun2socks-1.999.130-r6.apk" \) -print -quit)"
+          if [[ -z "$BADVPN_PKG" ]]; then
+            BADVPN_PKG="$(find bin/packages -type f \( -name "badvpn-tun2socks_*.ipk" -o -name "badvpn-tun2socks-*.apk" \) -print -quit)"
+          fi
+          test -n "$BADVPN_PKG"
+          echo "BadVPN package: $BADVPN_PKG"
+
+      - name: Build SlowDNS DNSTT client
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/Slow-Dns"
+          go version
+          go mod download
+          BIN="$GITHUB_WORKSPACE/dnstt-output/dnstt-client"
+          mkdir -p "$(dirname "$BIN")"
+          GOOS=linux GOARCH="$GOARCH" GOMIPS="$GOMIPS" GOARM="$GOARM" GO386="$GO386" \
+            CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" \
+            -o "$BIN" ./dnstt-client
+          test -s "$BIN"
+          chmod 0755 "$BIN"
+          file "$BIN"
+          readelf -h "$BIN" | grep -E 'Class:|Machine:'
+          sha256sum "$BIN"
+
+      - name: Build SSH core package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/sdk"
+          make package/passwall-ssh-core/compile -j"$(nproc)" V=s
+
+      - name: Extract core, SlowDNS, BadVPN, UDP-Custom and patched libssh2 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/sdk"
+
+          # Each matrix artifact must contain only its own architecture output.
+          # The checkout already includes the previous committed CORE/ tree; keeping
+          # it here would let stale binaries overwrite fresh outputs during assembly.
+          rm -rf "$GITHUB_WORKSPACE/CORE"
+
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT HUP INT TERM
+          CORE_ROOT="$TMP/core"
+          LIBSSH2_ROOT="$TMP/libssh2"
+          BADVPN_ROOT="$TMP/badvpn"
+          UDPC_ROOT="$GITHUB_WORKSPACE/core-output/$OPENWRT_VERSION/$OUTPUT_ARCH/usr"
+          OUT="$GITHUB_WORKSPACE/CORE/openwrt/$OPENWRT_VERSION/$OUTPUT_ARCH"
+          mkdir -p "$CORE_ROOT" "$LIBSSH2_ROOT" "$BADVPN_ROOT" \
+            "$OUT/usr/bin" "$OUT/usr/lib" "$OUT/usr/lib/passwall-ssh"
+
+          if [[ "$OPENWRT_VERSION" == 24.* ]]; then
+            CORE_PKG="$(find bin/packages -type f -name "passwall-ssh-core_1.0.1-r3_${PACKAGE_ARCH}*.ipk" -print -quit)"
+            LIBSSH2_PKG="$(find bin/packages -type f -name "libssh2-1_1.11.1-r1_${PACKAGE_ARCH}*.ipk" -print -quit)"
+            BADVPN_PKG="$(find bin/packages -type f -name "badvpn-tun2socks_1.999.130-r6_${PACKAGE_ARCH}*.ipk" -print -quit)"
+            test -n "$CORE_PKG"
+            test -n "$LIBSSH2_PKG"
+            test -n "$BADVPN_PKG"
+
+            SDK_PACKAGE_ARCH="$(basename "$(dirname "$(dirname "$CORE_PKG")")")"
+            for pkg in "$LIBSSH2_PKG" "$BADVPN_PKG"; do
+              pkg_arch="$(basename "$(dirname "$(dirname "$pkg")")")"
+              if [[ "$pkg_arch" != "$SDK_PACKAGE_ARCH" ]]; then
+                echo "Package architecture mismatch: core=$SDK_PACKAGE_ARCH other=$pkg_arch ($pkg)"
+                exit 1
+              fi
+            done
+            echo "Selected OpenWrt 24.10 package architecture: $SDK_PACKAGE_ARCH"
+
+            for pair in "core:$CORE_PKG" "libssh2:$LIBSSH2_PKG" "badvpn:$BADVPN_PKG"; do
+              name="${pair%%:*}"
+              pkg="${pair#*:}"
+              case "$name" in
+                core) dest="$CORE_ROOT" ;;
+                libssh2) dest="$LIBSSH2_ROOT" ;;
+                badvpn) dest="$BADVPN_ROOT" ;;
+                *) echo "Unexpected package component: $name"; exit 1 ;;
+              esac
+              mkdir -p "$TMP/$name-ipk"
+              echo "Inspecting OpenWrt IPK container: $pkg"
+              file "$pkg"
+              tar -xzf "$pkg" -C "$TMP/$name-ipk"
+              DATA_ARCHIVE="$TMP/$name-ipk/data.tar.gz"
+              if [[ ! -s "$DATA_ARCHIVE" ]]; then
+                echo "IPK data.tar.gz missing or empty in $pkg"
+                echo "Outer IPK members:"
+                tar -tzf "$pkg" || true
+                exit 1
+              fi
+              tar -xzf "$DATA_ARCHIVE" -C "$dest"
+            done
+          elif [[ "$OPENWRT_VERSION" == 25.* ]]; then
+            CORE_PKG="$(find bin/packages -type f -name "passwall-ssh-core-1.0.1-r3.apk" -print -quit)"
+            LIBSSH2_PKG="$(find bin/packages -type f -name "libssh2-1-1.11.1-r1.apk" -print -quit)"
+            BADVPN_PKG="$(find bin/packages -type f -name "badvpn-tun2socks-1.999.130-r6.apk" -print -quit)"
+            test -n "$CORE_PKG"
+            test -n "$LIBSSH2_PKG"
+            test -n "$BADVPN_PKG"
+
+            SDK_PACKAGE_ARCH="$(basename "$(dirname "$(dirname "$CORE_PKG")")")"
+            for pkg in "$LIBSSH2_PKG" "$BADVPN_PKG"; do
+              pkg_arch="$(basename "$(dirname "$(dirname "$pkg")")")"
+              if [[ "$pkg_arch" != "$SDK_PACKAGE_ARCH" ]]; then
+                echo "Package architecture mismatch: core=$SDK_PACKAGE_ARCH other=$pkg_arch ($pkg)"
+                exit 1
+              fi
+            done
+            echo "Selected OpenWrt 25.12 package architecture: $SDK_PACKAGE_ARCH"
+
+            APK_TOOL="$GITHUB_WORKSPACE/sdk/staging_dir/host/bin/apk"
+            test -x "$APK_TOOL"
+            "$APK_TOOL" extract --allow-untrusted --destination "$CORE_ROOT" "$CORE_PKG"
+            "$APK_TOOL" extract --allow-untrusted --destination "$LIBSSH2_ROOT" "$LIBSSH2_PKG"
+            "$APK_TOOL" extract --allow-untrusted --destination "$BADVPN_ROOT" "$BADVPN_PKG"
+          else
+            echo "Unsupported OpenWrt release: $OPENWRT_VERSION"
+            exit 1
+          fi
+
+          test -x "$CORE_ROOT/usr/bin/passwall-ssh-core"
+          test -x "$BADVPN_ROOT/usr/bin/badvpn-tun2socks"
+          grep -aFq -- '--socks5-udp' "$BADVPN_ROOT/usr/bin/badvpn-tun2socks"
+          test -s "$GITHUB_WORKSPACE/dnstt-output/dnstt-client"
+          test -x "$UDPC_ROOT/bin/udp-custom"
+          test -s "$UDPC_ROOT/lib/libngtcp2.so.16"
+          test -s "$UDPC_ROOT/lib/libngtcp2_crypto_gnutls.so.8"
+
+          install -m 0755 "$CORE_ROOT/usr/bin/passwall-ssh-core" "$OUT/usr/bin/passwall-ssh-core"
+          install -m 0755 "$BADVPN_ROOT/usr/bin/badvpn-tun2socks" "$OUT/usr/bin/badvpn-tun2socks"
+          install -m 0755 "$GITHUB_WORKSPACE/dnstt-output/dnstt-client" "$OUT/usr/bin/dnstt-client"
+          install -m 0755 "$UDPC_ROOT/bin/udp-custom" "$OUT/usr/bin/udp-custom"
+          cp -a "$UDPC_ROOT/lib/." "$OUT/usr/lib/"
+
+          LIB_COUNT=0
+          for library in "$LIBSSH2_ROOT"/usr/lib/libssh2.so.1*; do
+            if [[ -e "$library" || -L "$library" ]]; then
+              cp -a "$library" "$OUT/usr/lib/passwall-ssh/"
+              LIB_COUNT=$((LIB_COUNT + 1))
+            fi
+          done
+          test "$LIB_COUNT" -ge 2
+          test -e "$OUT/usr/lib/passwall-ssh/libssh2.so.1"
+          test -f "$OUT/usr/lib/passwall-ssh/libssh2.so.1.0.1"
+
+          CORE_DYNAMIC="$(readelf -d "$OUT/usr/bin/passwall-ssh-core")"
+          printf '%s\n' "$CORE_DYNAMIC" | grep -Fq 'libssh2.so.1'
+          printf '%s\n' "$CORE_DYNAMIC" | grep -Fq '/usr/lib/passwall-ssh'
+          UDPC_DYNAMIC="$(readelf -d "$OUT/usr/bin/udp-custom")"
+          printf '%s\n' "$UDPC_DYNAMIC" | grep -Fq 'libngtcp2.so.16'
+          printf '%s\n' "$UDPC_DYNAMIC" | grep -Fq 'libngtcp2_crypto_gnutls.so.8'
+          test -f "$OUT/usr/lib/libngtcp2.so.16.2.3"
+          test -f "$OUT/usr/lib/libngtcp2_crypto_gnutls.so.8.1.1"
+          for bin in passwall-ssh-core dnstt-client badvpn-tun2socks udp-custom; do
+            test -x "$OUT/usr/bin/$bin"
+            file "$OUT/usr/bin/$bin"
+            readelf -h "$OUT/usr/bin/$bin" | grep -E 'Class:|Machine:'
+          done
+          echo "PASS: SSH core, DNSTT, BadVPN SOCKS5 UDP, UDP-Custom and all runtime libraries are ready."
+
+      - name: Upload runtime artifact per architecture
+        uses: actions/upload-artifact@v4
+        with:
+          name: passwall-ssh-core-owrt${{ matrix.owrt.version }}-${{ matrix.arch_item.arch }}
+          path: CORE/
+          if-no-files-found: error
+          retention-days: 30
+
+  assemble:
+    needs: [setup, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout main branch for CORE publication
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Download all architecture runtime artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: passwall-ssh-core-owrt*
+          path: collected
+          merge-multiple: true
+
+      - name: Assemble CORE folder at repository root
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          git reset --hard origin/main
+          rm -rf CORE
+          mkdir -p CORE
+          cp -a collected/. CORE/
+          BUILD_COUNT="$(find CORE/openwrt -mindepth 2 -maxdepth 2 -type d | wc -l)"
+          test "$BUILD_COUNT" -eq 18
+          (
+            cd CORE/openwrt
+            # The unversioned linker aliases (*.so) are ignored by the repository
+            # .gitignore and are not part of the committed runtime tree. Exclude
+            # them from the manifest; versioned SONAME/runtime files are checked.
+            find . \( -type f -o -type l \) \
+              ! -path './SHA256SUMS' \
+              ! -path '*/usr/lib/libngtcp2.so' \
+              ! -path '*/usr/lib/libngtcp2_crypto_gnutls.so' \
+              -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          echo "Assembled $BUILD_COUNT OpenWrt runtime builds in repository-root CORE/."
+          find CORE -maxdepth 4 -type f | sort
+
+      - name: Commit generated CORE folder to main
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add CORE
+          if git diff --cached --quiet; then
+            echo "CORE is unchanged; no commit is needed."
+          else
+            git commit -m "Build Passwall-SSH CORE v${{ needs.setup.outputs.core_version }}"
+            git push origin HEAD:main
+          fi
+
+      - name: Upload CORE folder artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Passwall-SSH-CORE-v${{ needs.setup.outputs.core_version }}
+          path: CORE/
+          if-no-files-found: error
+          retention-days: 30
