@@ -164,6 +164,7 @@ func (c *QueuePacketConn) closeWithError(err error) error {
 		}
 		c.err.Store(err)
 		close(c.closed)
+		c.remotes.Close()
 	})
 	if !newlyClosed {
 		return &net.OpError{Op: "close", Net: c.LocalAddr().Network(), Addr: c.LocalAddr(), Err: c.err.Load().(error)}

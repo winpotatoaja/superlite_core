@@ -29,7 +29,10 @@ type RemoteMap struct {
 	// functions to users of remoteMap.
 	inner remoteMapInner
 	// Synchronizes access to inner.
-	lock sync.Mutex
+	lock      sync.Mutex
+	closeOnce sync.Once
+	done      chan struct{}
+	workerWG  sync.WaitGroup
 }
 
 // NewRemoteMap creates a RemoteMap that expires peers after a timeout.
@@ -56,19 +59,40 @@ func NewRemoteMapWithQueueSize(timeout time.Duration, queueSize int) *RemoteMap 
 			byAddr:    make(map[net.Addr]int),
 			queueSize: queueSize,
 		},
+		done: make(chan struct{}),
 	}
 	if timeout > 0 {
+		m.workerWG.Add(1)
 		go func() {
+			defer m.workerWG.Done()
+			interval := timeout / 2
+			if interval <= 0 {
+				interval = timeout
+			}
+			ticker := time.NewTicker(interval)
+			defer ticker.Stop()
 			for {
-				time.Sleep(timeout / 2)
-				now := time.Now()
-				m.lock.Lock()
-				m.inner.removeExpired(now, timeout)
-				m.lock.Unlock()
+				select {
+				case <-m.done:
+					return
+				case now := <-ticker.C:
+					m.lock.Lock()
+					m.inner.removeExpired(now, timeout)
+					m.lock.Unlock()
+				}
 			}
 		}()
 	}
 	return m
+}
+
+// Close stops the peer-expiration worker. No RemoteMap methods should be
+// called after Close.
+func (m *RemoteMap) Close() {
+	m.closeOnce.Do(func() {
+		close(m.done)
+	})
+	m.workerWG.Wait()
 }
 
 // SendQueue returns the send queue corresponding to addr, creating it if
