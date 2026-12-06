@@ -1,6 +1,6 @@
 <div align="center">
 
-# Passwall-SSH
+# Superlite-SSH
 
 **SSH tunneling untuk OpenWrt OpenWrt 24 & 25 🚀**
 
