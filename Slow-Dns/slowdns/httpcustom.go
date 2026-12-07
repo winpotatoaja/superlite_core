@@ -93,8 +93,10 @@ func parseHTTPcustomQType(s string) (uint16, error) {
 }
 
 var httpCustomAutoQTypes = []uint16{
-	httpCustomQTypeNS,
+	// TXT supports larger downlink KCP datagrams on the tested server.
+	// Keep NS immediately after it as a fast compatibility fallback.
 	httpCustomQTypeTXT,
+	httpCustomQTypeNS,
 	httpCustomQTypeCNAME,
 	httpCustomQTypeSRV,
 	httpCustomQTypeMX,
