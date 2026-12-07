@@ -153,11 +153,6 @@ read_config() {
         return 1
     fi
 
-    if ! uci -q show "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION" >/dev/null 2>&1; then
-        CONFIG_ERROR="Dedicated SlowDNS configuration ($SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION) was not found"
-        return 1
-    fi
-
     # LuCI stores all SlowDNS connection fields in the dedicated
     # passwall-ssh-slowdns package, not in the selected SSH profile.
     SLOWDNS_ENABLED=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.enabled" 2>/dev/null)
@@ -169,10 +164,6 @@ read_config() {
     SSH_USERNAME=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.SSH_USERNAME" 2>/dev/null)
     SSH_PASSWORD=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.SSH_PASSWORD" 2>/dev/null)
 
-    # Keep compatibility with settings stored by older profile-based builds.
-    [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dns_resolver" 2>/dev/null)
-    [ -n "$_legacy_dns_ip" ] || _legacy_dns_ip=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.DNS_UDP_IP" 2>/dev/null)
-    [ -n "$DNS_QTYPE" ] || DNS_QTYPE=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.type_dns" 2>/dev/null)
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="$_legacy_dns_ip"
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="1.1.1.1"
     [ -n "$DNS_QTYPE" ] || DNS_QTYPE="AUTO"
@@ -1207,7 +1198,7 @@ else
     while [ "$STOPPING" = "0" ]; do
         write_status "STARTING"
         if ! read_config; then
-            log_error "Invalid SlowDNS configuration: ${CONFIG_ERROR:-check UCI $UCI_PACKAGE.$UCI_SECTION}."
+            log_error "Invalid SlowDNS configuration: ${CONFIG_ERROR:-check UCI $SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION}."
             write_status "ERROR"
             END_STATUS="ERROR"
             break
