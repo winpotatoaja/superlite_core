@@ -159,6 +159,28 @@ func (c *DNSPacketConn) initialPollDelay() time.Duration {
 	return httpCustomInitPollDelay
 }
 
+// takeHTTPcustomPacketForSelectedPoll closes the race where sendLoop selects a
+// poll token while a replay or outgoing KCP packet is already ready. Replay
+// packets keep priority; otherwise an outgoing packet uses the selected poll
+// opportunity instead of emitting an empty DNS poll.
+func takeHTTPcustomPacketForSelectedPoll(
+	autoReplay <-chan httpCustomReplayPacket,
+	outgoing <-chan []byte,
+) (packet []byte, replayQType uint16, isReplay, rescuedByOutgoing bool) {
+	select {
+	case replay := <-autoReplay:
+		return replay.packet, replay.qtype, true, false
+	default:
+	}
+
+	select {
+	case packet := <-outgoing:
+		return packet, 0, false, true
+	default:
+		return nil, 0, false, false
+	}
+}
+
 func (c *DNSPacketConn) pollDelayCeiling() time.Duration {
 	return httpCustomMaxPollDelay
 }
@@ -561,20 +583,40 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			}
 		}
 
-		if pollSelected && verboseLogging {
-			c.pollStats.recordPollDelay(time.Since(selectedPoll.queuedAt))
-			if selectedPoll.source == httpCustomPollFromRX && selectedPoll.receivedPushSegments > 0 {
-				if len(outgoing) == 0 {
-					c.pollStats.rxPushPollSelectedNoOutgoing.Add(1)
-				} else {
-					c.pollStats.rxPushPollSelectedWithOutgoing.Add(1)
+		if pollSelected {
+			if verboseLogging {
+				c.pollStats.recordPollDelay(time.Since(selectedPoll.queuedAt))
+				if selectedPoll.source == httpCustomPollFromRX && selectedPoll.receivedPushSegments > 0 {
+					if len(outgoing) == 0 {
+						c.pollStats.rxPushPollSelectedNoOutgoing.Add(1)
+					} else {
+						c.pollStats.rxPushPollSelectedWithOutgoing.Add(1)
+					}
+				}
+			}
+
+			// A select may choose pollChan even when replay or outgoing
+			// becomes ready at the same time. Recheck both queues before
+			// sending an empty poll; replay remains higher priority.
+			rescuedPacket, rescuedQType, rescuedReplay, rescuedOutgoing :=
+				takeHTTPcustomPacketForSelectedPoll(c.autoReplayChan, outgoing)
+			if rescuedReplay {
+				p = rescuedPacket
+				replayQType = rescuedQType
+				isReplay = true
+			} else if rescuedOutgoing {
+				p = rescuedPacket
+				if verboseLogging && selectedPoll.source == httpCustomPollFromRX &&
+					selectedPoll.receivedPushSegments > 0 {
+					c.pollStats.rxPushPollRescuedByOutgoing.Add(1)
 				}
 			}
 		}
 
-		if len(p) > 0 {
-			// A data-carrying packet displaces one pending poll
-			// opportunity, if any.
+		if len(p) > 0 && !pollSelected {
+			// A data packet selected independently of pollChan displaces one
+			// pending poll opportunity. If pollChan was selected above, that
+			// token already supplied the opportunity used by this packet.
 			select {
 			case pendingPoll := <-c.pollChan:
 				if verboseLogging {
