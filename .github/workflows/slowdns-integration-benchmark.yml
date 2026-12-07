@@ -295,15 +295,48 @@ jobs:
               all_events.append((sent, 1))
 
           def inflight_distribution(events):
+              if not events:
+                  return {"mean": 0.0, "p50": 0, "p95": 0, "peak": 0}
+              events.sort()
               count = 0
-              samples = []
-              for _, delta in sorted(events):
+              last_time = events[0][0]
+              duration_by_count = collections.defaultdict(float)
+              peak = 0
+              i = 0
+              while i < len(events):
+                  event_time = events[i][0]
+                  duration_by_count[count] += max(0.0, event_time - last_time)
+                  delta = 0
+                  while i < len(events) and events[i][0] == event_time:
+                      delta += events[i][1]
+                      i += 1
                   count += delta
-                  samples.append(count)
-              return samples, max(samples, default=0)
+                  peak = max(peak, count)
+                  last_time = event_time
+              total_duration = sum(duration_by_count.values())
 
-          matched_inflight, matched_peak = inflight_distribution(matched_only_events)
-          all_inflight, all_peak = inflight_distribution(all_events)
+              def weighted_percentile(p):
+                  if total_duration <= 0:
+                      return 0
+                  target = total_duration * p
+                  elapsed = 0.0
+                  for active, duration in sorted(duration_by_count.items()):
+                      elapsed += duration
+                      if elapsed >= target:
+                          return active
+                  return max(duration_by_count, default=0)
+
+              mean = (sum(active * duration for active, duration in duration_by_count.items())
+                      / total_duration if total_duration else 0.0)
+              return {
+                  "mean": round(mean, 2),
+                  "p50": weighted_percentile(0.50),
+                  "p95": weighted_percentile(0.95),
+                  "peak": peak,
+              }
+
+          matched_inflight = inflight_distribution(matched_only_events)
+          all_inflight = inflight_distribution(all_events)
           rcode_counts = collections.Counter(rcode for _, _, rcode in pairs)
           tc_count = sum(r["tc"] for r in responses)
           qnames = [r["qname"] for r in queries]
@@ -328,10 +361,14 @@ jobs:
           print(f"matched_rtt_samples={len(rtts)}")
           print(f"matched_rtt_p50_ms={percentile(rtts, 0.50):.3f}" if rtts else "matched_rtt_p50_ms=n/a")
           print(f"matched_rtt_p95_ms={percentile(rtts, 0.95):.3f}" if rtts else "matched_rtt_p95_ms=n/a")
-          print(f"matched_only_inflight_p50={percentile(matched_inflight, 0.50):.1f}" if matched_inflight else "matched_only_inflight_p50=n/a")
-          print(f"matched_only_inflight_p95={percentile(matched_inflight, 0.95):.1f}" if matched_inflight else "matched_only_inflight_p95=n/a")
-          print(f"matched_only_inflight_peak={matched_peak}")
-          print(f"all_inflight_peak_including_unanswered={all_peak}")
+          print(f"matched_only_inflight_mean={matched_inflight['mean']:.2f}")
+          print(f"matched_only_inflight_p50={matched_inflight['p50']}")
+          print(f"matched_only_inflight_p95={matched_inflight['p95']}")
+          print(f"matched_only_inflight_peak={matched_inflight['peak']}")
+          print(f"all_inflight_mean_including_unanswered={all_inflight['mean']:.2f}")
+          print(f"all_inflight_p50_including_unanswered={all_inflight['p50']}")
+          print(f"all_inflight_p95_including_unanswered={all_inflight['p95']}")
+          print(f"all_inflight_peak_including_unanswered={all_inflight['peak']}")
           print(f"truncated_responses={tc_count}")
           print(f"mean_response_frame_bytes={statistics.mean(answer_frames):.2f}" if answer_frames else "mean_response_frame_bytes=n/a")
           print(f"query_qtypes={dict(qtypes)}")
