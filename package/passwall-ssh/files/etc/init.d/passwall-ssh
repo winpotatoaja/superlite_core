@@ -52,7 +52,7 @@ acquire_lock() {
         fi
     done
 
-    if ! printf '%s\n' "$" > "$LOCK_PID_FILE"; then
+    if ! printf '%s\n' "$$" > "$LOCK_PID_FILE"; then
         rmdir "$LOCK" 2>/dev/null || true
         return 1
     fi
@@ -64,7 +64,7 @@ acquire_lock() {
 release_lock() {
     local owner=""
     owner="$(cat "$LOCK_PID_FILE" 2>/dev/null)"
-    if [ "$owner" = "$" ]; then
+    if [ "$owner" = "$$" ]; then
         rm -f "$LOCK_PID_FILE"
         rmdir "$LOCK" 2>/dev/null || true
     fi
@@ -356,20 +356,29 @@ _start() {
 }
 
 start() {
-    acquire_lock
+    acquire_lock || {
+        write_log "FAILED: another Passwall-SSH control operation is still running."
+        return 1
+    }
     _start
     release_lock
 }
 
 stop() {
-    acquire_lock
+    acquire_lock || {
+        write_log "FAILED: another Passwall-SSH control operation is still running."
+        return 1
+    }
     _stop 1
     rm -f "$HOSTKEY_PIN_FILE" /tmp/etc/passwall-ssh.retry /tmp/etc/passwall-ssh.is_retry
     release_lock
 }
 
 restart() {
-    acquire_lock
+    acquire_lock || {
+        write_log "FAILED: another Passwall-SSH control operation is still running."
+        return 1
+    }
     if [ ! -f /tmp/etc/passwall-ssh.is_retry ]; then
         rm -f "$HOSTKEY_PIN_FILE"
     fi
