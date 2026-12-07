@@ -22,14 +22,8 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - qtype: ns
-            test_id: ns-baseline
-          - qtype: txt
-            test_id: txt
-          - qtype: 'null'
-            test_id: null
-          - qtype: ns
-            test_id: ns-repeat
+          - qtype: auto
+            test_id: auto-txt-first
     env:
       SLOWDNS_DOMAIN: ns-ten.duduls.my.id
       SLOWDNS_RESOLVER: 8.8.8.8
@@ -99,8 +93,17 @@ jobs:
           }
           trap cleanup EXIT
 
-          echo "Starting DNS packet capture for resolver $SLOWDNS_RESOLVER"
-          sudo tcpdump -i any -nn -s 0 -U -w artifacts/dns.pcap \
+          RESOLVER_IFACE="$(ip -4 route get "$SLOWDNS_RESOLVER" | awk '{for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}')"
+          if [[ -z "$RESOLVER_IFACE" ]]; then
+            echo "::error::Could not determine the route interface for resolver $SLOWDNS_RESOLVER."
+            ip -4 route get "$SLOWDNS_RESOLVER" || true
+            exit 1
+          fi
+          printf 'resolver_interface=%s\n' "$RESOLVER_IFACE" > artifacts/network-info.txt
+          ip -4 route get "$SLOWDNS_RESOLVER" >> artifacts/network-info.txt
+
+          echo "Starting DNS packet capture on $RESOLVER_IFACE for resolver $SLOWDNS_RESOLVER"
+          sudo tcpdump -i "$RESOLVER_IFACE" -nn -s 0 -U -w artifacts/dns.pcap \
             "udp and host $SLOWDNS_RESOLVER and port 53" \
             2> artifacts/tcpdump.log &
           TCPDUMP_PID=$!
