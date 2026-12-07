@@ -1,13 +1,18 @@
 name: SlowDNS Integration Benchmark
 
 on:
-  push:
-    branches:
-      - fix/slow-dns-audit
-    paths:
-      - ".github/workflows/slowdns-integration-benchmark.yml"
-      - "Slow-Dns/**"
   workflow_dispatch:
+    inputs:
+      qtype:
+        description: "HTTP Custom DNS RR carrier to test"
+        type: choice
+        required: true
+        default: ns
+        options:
+          - ns
+          - txt
+          - 'null'
+          - auto
 
 permissions:
   contents: read
@@ -21,6 +26,7 @@ jobs:
       SLOWDNS_DOMAIN: ns-ten.duduls.my.id
       SLOWDNS_RESOLVER: 8.8.8.8
       SLOWDNS_USERNAME: yah
+      SLOWDNS_QTYPE: ${{ inputs.qtype || 'auto' }}
       SLOWDNS_PUBKEY: ${{ secrets.SLOWDNS_PUBKEY }}
       SLOWDNS_PASSWORD: ${{ secrets.SLOWDNS_PASSWORD }}
 
@@ -100,7 +106,7 @@ jobs:
           /tmp/slowdns \
             -verbose \
             -noise-timeout 60s \
-            -qtype auto \
+            -qtype "$SLOWDNS_QTYPE" \
             -kcp-window 512 \
             -udp "$SLOWDNS_RESOLVER:53" \
             -pubkey "$SLOWDNS_PUBKEY" \
@@ -173,6 +179,8 @@ jobs:
           fi
 
           echo "Starting 60-second download through the SSH SOCKS5 tunnel"
+          CURL_START_EPOCH="$(date -u +%s.%N)"
+          printf 'curl_start_epoch=%s\n' "$CURL_START_EPOCH" > artifacts/curl-interval.txt
           set +e
           curl --ipv4 --silent --show-error --location \
             --socks5-hostname 127.0.0.1:1080 \
@@ -182,6 +190,8 @@ jobs:
             http://sgp.download.datapacket.com/100mb.bin \
             > artifacts/curl-result.txt 2> artifacts/curl-error.log
           CURL_RC=$?
+          CURL_END_EPOCH="$(date -u +%s.%N)"
+          printf 'curl_end_epoch=%s\n' "$CURL_END_EPOCH" >> artifacts/curl-interval.txt
           set -e
           printf 'curl_exit_code=%s\n' "$CURL_RC" | tee -a artifacts/curl-result.txt
           cat artifacts/curl-result.txt
@@ -194,31 +204,50 @@ jobs:
           echo "Extracting DNS transaction statistics from the packet capture"
           tshark -r artifacts/dns.pcap -Y "dns && udp.port == 53" \
             -T fields -E separator=$'\t' -E occurrence=f \
-            -e frame.time_epoch -e ip.src -e ip.dst -e dns.id \
+            -e frame.time_epoch -e ip.src -e ip.dst \
+            -e udp.srcport -e udp.dstport -e dns.id \
             -e dns.flags.response -e dns.flags.rcode -e dns.flags.truncated \
-            -e dns.qry.type -e dns.count.answers -e frame.len \
+            -e dns.qry.type -e dns.qry.name -e dns.count.answers -e frame.len \
             > artifacts/dns-fields.tsv 2> artifacts/tshark.log || true
 
           python3 - <<'PY' > artifacts/dns-stats.txt
           import collections
+          import math
           import statistics
+
+          def truth(value):
+              return str(value).strip().lower() in ("1", "true", "yes")
+
+          def percentile(values, p):
+              if not values:
+                  return None
+              values = sorted(values)
+              position = (len(values) - 1) * p
+              lower = math.floor(position)
+              upper = math.ceil(position)
+              if lower == upper:
+                  return values[lower]
+              return values[lower] * (upper - position) + values[upper] * (position - lower)
 
           rows = []
           with open("artifacts/dns-fields.tsv", encoding="utf-8") as f:
               for line in f:
                   p = line.rstrip("\n").split("\t")
-                  if len(p) < 10 or not p[0]:
+                  if len(p) < 13 or not p[0]:
                       continue
                   try:
                       rows.append({
                           "t": float(p[0]),
-                          "src": p[1], "dst": p[2], "id": p[3],
-                          "response": int(p[4] or 0),
-                          "rcode": int(p[5] or 0),
-                          "tc": int(p[6] or 0),
-                          "qtype": p[7],
-                          "answers": int(p[8] or 0),
-                          "frame_len": int(p[9] or 0),
+                          "src": p[1], "dst": p[2],
+                          "sport": p[3], "dport": p[4],
+                          "id": p[5],
+                          "response": truth(p[6]),
+                          "rcode": int(p[7] or 0),
+                          "tc": truth(p[8]),
+                          "qtype": p[9],
+                          "qname": p[10].strip().lower().rstrip("."),
+                          "answers": int(p[11] or 0),
+                          "frame_len": int(p[12] or 0),
                       })
                   except (ValueError, IndexError):
                       continue
@@ -228,37 +257,85 @@ jobs:
           times = [r["t"] for r in rows]
           duration = max(times) - min(times) if len(times) > 1 else 0.0
 
-          pending = {}
-          rtts = []
-          peak = 0
+          # Exact DNS identity, including both UDP ports and the full question.
+          pending = collections.defaultdict(collections.deque)
+          pairs = []
+          unmatched_responses = 0
           for r in sorted(rows, key=lambda x: x["t"]):
               if not r["response"]:
-                  pending[(r["src"], r["dst"], r["id"])] = r["t"]
-                  peak = max(peak, len(pending))
+                  key = (r["src"], r["dst"], r["sport"], r["dport"],
+                         r["id"], r["qname"], r["qtype"])
+                  pending[key].append(r["t"])
               else:
-                  key = (r["dst"], r["src"], r["id"])
-                  sent = pending.pop(key, None)
-                  if sent is not None:
-                      rtts.append((r["t"] - sent) * 1000)
+                  key = (r["dst"], r["src"], r["dport"], r["sport"],
+                         r["id"], r["qname"], r["qtype"])
+                  queue = pending.get(key)
+                  if queue:
+                      sent = queue.popleft()
+                      pairs.append((sent, r["t"], r["rcode"]))
+                      if not queue:
+                          pending.pop(key, None)
+                  else:
+                      unmatched_responses += 1
 
-          qtypes = collections.Counter(r["qtype"] for r in queries if r["qtype"])
-          rcodes = collections.Counter(r["rcode"] for r in responses)
+          unmatched_queries = [
+              (key, sent)
+              for key, queue in pending.items()
+              for sent in queue
+          ]
+          rtts = [(received - sent) * 1000 for sent, received, _ in pairs]
+          matched_only_events = []
+          all_events = []
+          for sent, received, _ in pairs:
+              matched_only_events.append((sent, 1))
+              matched_only_events.append((received, -1))
+              all_events.append((sent, 1))
+              all_events.append((received, -1))
+          for _, sent in unmatched_queries:
+              all_events.append((sent, 1))
+
+          def inflight_distribution(events):
+              count = 0
+              samples = []
+              for _, delta in sorted(events):
+                  count += delta
+                  samples.append(count)
+              return samples, max(samples, default=0)
+
+          matched_inflight, matched_peak = inflight_distribution(matched_only_events)
+          all_inflight, all_peak = inflight_distribution(all_events)
+          rcode_counts = collections.Counter(rcode for _, _, rcode in pairs)
           tc_count = sum(r["tc"] for r in responses)
-          answer_bytes = [r["frame_len"] for r in responses if r["frame_len"]]
-          print(f"captured_dns_packets={len(rows)}")
+          qnames = [r["qname"] for r in queries]
+          end_time = max(times) if times else 0.0
+          pending_ages = [end_time - sent for _, sent in unmatched_queries]
+          qtypes = collections.Counter(r["qtype"] for r in queries if r["qtype"])
+          answer_frames = [r["frame_len"] for r in responses if r["frame_len"]]
+
+          print(f"capture_dns_packets={len(rows)}")
           print(f"dns_queries={len(queries)}")
           print(f"dns_responses={len(responses)}")
-          print(f"capture_duration_seconds={duration:.3f}")
-          print(f"query_rate_per_second={len(queries)/duration:.2f}" if duration else "query_rate_per_second=n/a")
-          print(f"peak_unanswered_queries={peak}")
-          print(f"unanswered_queries_at_end={len(pending)}")
+          print(f"capture_duration_seconds={duration:.6f}")
+          print(f"query_rate_per_second={len(queries)/duration:.3f}" if duration else "query_rate_per_second=n/a")
+          print(f"unique_query_qnames={len(set(qnames))}")
+          print(f"duplicate_query_qnames={len(qnames)-len(set(qnames))}")
+          print(f"matched_dns_transactions={len(pairs)}")
+          print(f"unmatched_responses={unmatched_responses}")
+          print(f"unmatched_queries_at_end={len(unmatched_queries)}")
+          print(f"unmatched_query_age_lt_2s={sum(age < 2 for age in pending_ages)}")
+          print(f"unmatched_query_age_ge_2s={sum(age >= 2 for age in pending_ages)}")
+          print(f"unmatched_query_age_p50_seconds={statistics.median(pending_ages):.3f}" if pending_ages else "unmatched_query_age_p50_seconds=n/a")
           print(f"matched_rtt_samples={len(rtts)}")
-          print(f"mean_dns_rtt_ms={statistics.mean(rtts):.2f}" if rtts else "mean_dns_rtt_ms=n/a")
-          print(f"median_dns_rtt_ms={statistics.median(rtts):.2f}" if rtts else "median_dns_rtt_ms=n/a")
-          print(f"mean_response_frame_bytes={statistics.mean(answer_bytes):.2f}" if answer_bytes else "mean_response_frame_bytes=n/a")
+          print(f"matched_rtt_p50_ms={percentile(rtts, 0.50):.3f}" if rtts else "matched_rtt_p50_ms=n/a")
+          print(f"matched_rtt_p95_ms={percentile(rtts, 0.95):.3f}" if rtts else "matched_rtt_p95_ms=n/a")
+          print(f"matched_only_inflight_p50={percentile(matched_inflight, 0.50):.1f}" if matched_inflight else "matched_only_inflight_p50=n/a")
+          print(f"matched_only_inflight_p95={percentile(matched_inflight, 0.95):.1f}" if matched_inflight else "matched_only_inflight_p95=n/a")
+          print(f"matched_only_inflight_peak={matched_peak}")
+          print(f"all_inflight_peak_including_unanswered={all_peak}")
           print(f"truncated_responses={tc_count}")
+          print(f"mean_response_frame_bytes={statistics.mean(answer_frames):.2f}" if answer_frames else "mean_response_frame_bytes=n/a")
           print(f"query_qtypes={dict(qtypes)}")
-          print(f"response_rcodes={dict(rcodes)}")
+          print(f"matched_response_rcodes={dict(rcode_counts)}")
           PY
           cat artifacts/dns-stats.txt
 
