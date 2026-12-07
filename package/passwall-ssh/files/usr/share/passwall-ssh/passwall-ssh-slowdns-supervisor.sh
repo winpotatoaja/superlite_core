@@ -3,15 +3,17 @@
 # SlowDNS (DNSTT) client -> local SSH SOCKS -> badvpn-tun2socks.
 
 UCI_PACKAGE="passwall-ssh"
+SLOWDNS_UCI_PACKAGE="passwall-ssh-slowdns"
+SLOWDNS_UCI_SECTION="SlowDNS"
 UCI_SECTION="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
 RUN="/var/run/passwall-ssh-slowdns"
 STATUS="/tmp/etc/passwall-ssh.state"
 LOG="/tmp/etc/passwall-ssh.log"
 SSH_LOG="$RUN/ssh-debug.log"
 SSH_OUTPUT_LOG="$RUN/ssh-output.log"
-DNSTT_LOG="$RUN/dnstt.log"
+SLOWDNS_LOG="$RUN/slowdns.log"
 
-DNSTT_BIN="/usr/bin/dnstt-client"
+SLOWDNS_BIN="/usr/bin/slowdns"
 DNSTT_LOCAL_PORT="2222"
 DNSTT_LOCAL_ADDR="127.0.0.1:$DNSTT_LOCAL_PORT"
 DNSTT_NOISE_TIMEOUT="20s"
@@ -158,13 +160,34 @@ read_config() {
         return 1
     fi
 
-    DNS_RESOLVER=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dns_resolver" 2>/dev/null)
-    _legacy_dns_ip=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.DNS_UDP_IP" 2>/dev/null)
-    DNS_QTYPE=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.type_dns" 2>/dev/null)
+    if ! uci -q show "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION" >/dev/null 2>&1; then
+        CONFIG_ERROR="Dedicated SlowDNS configuration ($SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION) was not found"
+        return 1
+    fi
 
+    # LuCI stores all SlowDNS connection fields in the dedicated
+    # passwall-ssh-slowdns package, not in the selected SSH profile.
+    SLOWDNS_ENABLED=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.enabled" 2>/dev/null)
+    DNS_RESOLVER=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.DNS_RESOLVER" 2>/dev/null)
+    _legacy_dns_ip=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.DNS_UDP_IP" 2>/dev/null)
+    DNS_QTYPE=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.Type_DNS" 2>/dev/null)
+    DNSTT_DOMAIN=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.DNSTT_DOMAIN" 2>/dev/null)
+    DNSTT_SERVER_PUBLIC_KEY=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.DNSTT_SERVER_PUBLIC_KEY" 2>/dev/null)
+    SSH_USERNAME=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.SSH_USERNAME" 2>/dev/null)
+    SSH_PASSWORD=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.SSH_PASSWORD" 2>/dev/null)
+
+    # Keep compatibility with settings stored by older profile-based builds.
+    [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dns_resolver" 2>/dev/null)
+    [ -n "$_legacy_dns_ip" ] || _legacy_dns_ip=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.DNS_UDP_IP" 2>/dev/null)
+    [ -n "$DNS_QTYPE" ] || DNS_QTYPE=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.type_dns" 2>/dev/null)
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="$_legacy_dns_ip"
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="1.1.1.1"
     [ -n "$DNS_QTYPE" ] || DNS_QTYPE="AUTO"
+
+    [ "$SLOWDNS_ENABLED" = "1" ] || {
+        CONFIG_ERROR="SlowDNS is disabled in $SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION"
+        return 1
+    }
 
     case "$DNS_RESOLVER" in
         *:*)
@@ -921,22 +944,22 @@ routing_watchdog() {
         return 1
     fi
 
-    if [ -f "$DNSTT_LOG" ]; then
-        _dnstt_log_size=$(wc -c < "$DNSTT_LOG" 2>/dev/null | tr -d '[:space:]')
+    if [ -f "$SLOWDNS_LOG" ]; then
+        _dnstt_log_size=$(wc -c < "$SLOWDNS_LOG" 2>/dev/null | tr -d '[:space:]')
         case "$_dnstt_log_size" in
             ""|*[!0-9]*) _dnstt_log_size=0 ;;
         esac
         if [ "$_dnstt_log_size" -gt 65536 ]; then
-            : > "$DNSTT_LOG"
+            : > "$SLOWDNS_LOG"
         fi
     fi
 
     return 0
 }
 
-start_dnstt_client() {
-    if [ ! -x "$DNSTT_BIN" ]; then
-        log_error "SlowDNS client binary $DNSTT_BIN was not found or is not executable."
+start_slowdns_core() {
+    if [ ! -x "$SLOWDNS_BIN" ]; then
+        log_error "SlowDNS core binary $SLOWDNS_BIN was not found or is not executable."
         return 1
     fi
     if [ -f "$DNSTT_SERVER_PUBLIC_KEY" ]; then
@@ -949,26 +972,26 @@ start_dnstt_client() {
         _key_option="-pubkey"
     fi
 
-    : > "$DNSTT_LOG"
+    : > "$SLOWDNS_LOG"
 
-    "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -qtype "$DNS_QTYPE" -kcp-window 512 -udp "$DNS_UDP_IP:$DNS_UDP_PORT" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
+    "$SLOWDNS_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -qtype "$DNS_QTYPE" -kcp-window 512 -udp "$DNS_UDP_IP:$DNS_UDP_PORT" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$SLOWDNS_LOG" 2>&1 &
 
     DNSTT_PID=$!
     sleep 1
     if ! kill -0 "$DNSTT_PID" 2>/dev/null; then
         wait "$DNSTT_PID" 2>/dev/null
         _dnstt_rc=$?
-        log_error "SlowDNS client exited during startup (exit code $_dnstt_rc)."
+        log_error "SlowDNS core exited during startup (exit code $_dnstt_rc)."
         DNSTT_PID=""
         return 1
     fi
     return 0
 }
 
-dnstt_ready() {
+slowdns_ready() {
     port_listening "$DNSTT_LOCAL_PORT" || return 1
-    if grep -q 'Noise NK handshake started' "$DNSTT_LOG" 2>/dev/null; then
-        grep -q 'Noise NK handshake completed' "$DNSTT_LOG" 2>/dev/null || return 1
+    if grep -q 'Noise NK handshake started' "$SLOWDNS_LOG" 2>/dev/null; then
+        grep -q 'Noise NK handshake completed' "$SLOWDNS_LOG" 2>/dev/null || return 1
         sleep 1
     fi
     return 0
@@ -1205,7 +1228,7 @@ else
             log "Connecting to server"
             READY=0
             DNSTT_EARLY_EXIT=0
-            if start_dnstt_client; then
+            if start_slowdns_core; then
                 count=0
                 while [ "$count" -lt "$DNSTT_START_TIMEOUT" ] && [ "$STOPPING" = "0" ]; do
                     if ! kill -0 "$DNSTT_PID" 2>/dev/null; then
@@ -1215,7 +1238,7 @@ else
                         DNSTT_EARLY_EXIT=1
                         break
                     fi
-                    if dnstt_ready; then
+                    if slowdns_ready; then
                         READY=1
                         break
                     fi
