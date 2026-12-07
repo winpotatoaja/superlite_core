@@ -37,8 +37,9 @@ type httpCustomPollStats struct {
 	rxTokensDrainedByData   atomic.Uint64
 	autoTokensDrainedByData atomic.Uint64
 
-	rxPushPollSelectedNoOutgoing atomic.Uint64
+	rxPushPollSelectedNoOutgoing  atomic.Uint64
 	rxPushPollSelectedWithOutgoing atomic.Uint64
+	rxPushPollRescuedByOutgoing    atomic.Uint64
 
 	pollDelayTotalNS atomic.Uint64
 	pollDelaySamples atomic.Uint64
@@ -99,7 +100,7 @@ func (s *httpCustomPollStats) logSnapshot() {
 		averageMS = float64(totalNS) / float64(samples) / float64(time.Millisecond)
 	}
 	log.Printf(
-		"HTTPCustom poll stats rx_push_segments=%d rx_token_queued=%d rx_token_dropped=%d auto_token_queued=%d auto_token_dropped=%d rx_empty_polls=%d auto_empty_polls=%d timer_polls=%d rx_tokens_drained_by_data=%d auto_tokens_drained_by_data=%d rx_push_poll_no_outgoing=%d rx_push_poll_outgoing_ready=%d poll_queue_delay_avg=%.3fms poll_queue_delay_max=%.3fms tx_ack_segments=%d tx_push_segments=%d tx_other_segments=%d",
+		"HTTPCustom poll stats rx_push_segments=%d rx_token_queued=%d rx_token_dropped=%d auto_token_queued=%d auto_token_dropped=%d rx_empty_polls=%d auto_empty_polls=%d timer_polls=%d rx_tokens_drained_by_data=%d auto_tokens_drained_by_data=%d rx_push_poll_no_outgoing=%d rx_push_poll_outgoing_ready=%d rx_push_poll_rescued_by_outgoing=%d poll_queue_delay_avg=%.3fms poll_queue_delay_max=%.3fms tx_ack_segments=%d tx_push_segments=%d tx_other_segments=%d",
 		s.rxPushSegmentsReceived.Load(),
 		s.rxTokensQueued.Load(),
 		s.rxTokensDropped.Load(),
@@ -112,6 +113,7 @@ func (s *httpCustomPollStats) logSnapshot() {
 		s.autoTokensDrainedByData.Load(),
 		s.rxPushPollSelectedNoOutgoing.Load(),
 		s.rxPushPollSelectedWithOutgoing.Load(),
+		s.rxPushPollRescuedByOutgoing.Load(),
 		averageMS,
 		float64(s.pollDelayMaxNS.Load())/float64(time.Millisecond),
 		s.txACKSegments.Load(),
