@@ -667,7 +667,7 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			} else if shouldWaitHTTPcustomNSPollACK(c.autoQType, c.qtype, selectedPoll) {
 				ackPacket, rescuedAfterGrace, stopped, waited :=
 					waitHTTPcustomOutgoingForPoll(outgoing, c.QueuePacketConn.Done(), httpCustomNSPollACKGrace)
-				if verboseLogging {
+				if verboseLogging && !stopped {
 					c.pollStats.recordNSACKGraceWait(waited, rescuedAfterGrace)
 				}
 				if stopped {
@@ -675,9 +675,6 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 				}
 				if rescuedAfterGrace {
 					p = ackPacket
-					if verboseLogging {
-						c.pollStats.rxPushPollRescuedAfterACKGrace.Add(1)
-					}
 				}
 			}
 		}
