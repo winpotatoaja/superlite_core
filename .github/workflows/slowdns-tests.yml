@@ -41,10 +41,6 @@ jobs:
           cache: true
           cache-dependency-path: Slow-Dns/go.sum
 
-      - name: Tidy Go module metadata
-        working-directory: Slow-Dns
-        run: go mod tidy
-
       - name: Download Go modules
         working-directory: Slow-Dns
         run: go mod download
