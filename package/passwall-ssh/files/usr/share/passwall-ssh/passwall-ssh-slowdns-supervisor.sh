@@ -3,16 +3,15 @@
 # SlowDNS (DNSTT) client -> local SSH SOCKS -> badvpn-tun2socks.
 
 UCI_PACKAGE="passwall-ssh"
-SLOWDNS_UCI_PACKAGE="passwall-ssh-slowdns"
-SLOWDNS_UCI_SECTION="SlowDNS"
+UCI_SECTION="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
 RUN="/var/run/passwall-ssh-slowdns"
 STATUS="/tmp/etc/passwall-ssh.state"
 LOG="/tmp/etc/passwall-ssh.log"
 SSH_LOG="$RUN/ssh-debug.log"
 SSH_OUTPUT_LOG="$RUN/ssh-output.log"
-SLOWDNS_LOG="$RUN/slowdns.log"
+DNSTT_LOG="$RUN/dnstt.log"
 
-SLOWDNS_BIN="/usr/bin/slowdns"
+DNSTT_BIN="/usr/bin/dnstt-client"
 DNSTT_LOCAL_PORT="2222"
 DNSTT_LOCAL_ADDR="127.0.0.1:$DNSTT_LOCAL_PORT"
 DNSTT_NOISE_TIMEOUT="20s"
@@ -66,6 +65,7 @@ LAN_SUBNET=""
 WAN_GW=""
 WAN_IF=""
 WAN_IP=""
+DNS_TRANSPORT="UDP"
 DNS_RESOLVER=""
 DNS_RESOLVER_HOST=""
 DNS_RESOLVER_IPS=""
@@ -147,73 +147,131 @@ valid_port() {
 }
 
 read_config() {
+    UCI_SECTION=$(uci -q get "$UCI_PACKAGE.main.selected_profile" 2>/dev/null)
     CONFIG_ERROR=""
-    if ! uci -q show "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION" >/dev/null 2>&1; then
-        CONFIG_ERROR="Dedicated SlowDNS configuration ($SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION) was not found"
+    if [ -z "$UCI_SECTION" ] || ! uci -q show "$UCI_PACKAGE.$UCI_SECTION" >/dev/null 2>&1; then
+        CONFIG_ERROR="No SlowDNS profile selected or profile not found"
+        return 1
+    fi
+    _ptype=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.type" 2>/dev/null)
+    if [ "$_ptype" != "slowdns" ]; then
+        CONFIG_ERROR="Selected profile ($UCI_SECTION) is not a SlowDNS profile"
         return 1
     fi
 
-    # LuCI stores all SlowDNS connection fields in the dedicated
-    # passwall-ssh-slowdns package, not in the selected SSH profile.
-    SLOWDNS_ENABLED=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.enabled" 2>/dev/null)
-    DNS_RESOLVER=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.DNS_RESOLVER" 2>/dev/null)
-    _legacy_dns_ip=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.DNS_UDP_IP" 2>/dev/null)
-    DNS_QTYPE=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.Type_DNS" 2>/dev/null)
-    DNSTT_DOMAIN=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.DNSTT_DOMAIN" 2>/dev/null)
-    DNSTT_SERVER_PUBLIC_KEY=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.DNSTT_SERVER_PUBLIC_KEY" 2>/dev/null)
-    SSH_USERNAME=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.SSH_USERNAME" 2>/dev/null)
-    SSH_PASSWORD=$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.SSH_PASSWORD" 2>/dev/null)
+    DNS_TRANSPORT=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dns_transport" 2>/dev/null)
+    DNS_RESOLVER=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dns_resolver" 2>/dev/null)
+    _legacy_dns_ip=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.DNS_UDP_IP" 2>/dev/null)
+    DNS_QTYPE=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.type_dns" 2>/dev/null)
+    DNSTT_DOMAIN=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dnstt_domain" 2>/dev/null)
+    DNSTT_SERVER_PUBLIC_KEY=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dnstt_server_public_key" 2>/dev/null)
+    SSH_USERNAME=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.username" 2>/dev/null)
+    SSH_PASSWORD=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.password" 2>/dev/null)
 
+    [ -n "$DNS_TRANSPORT" ] || DNS_TRANSPORT="UDP"
+    DNS_TRANSPORT=$(printf '%s' "$DNS_TRANSPORT" | tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="$_legacy_dns_ip"
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="1.1.1.1"
     [ -n "$DNS_QTYPE" ] || DNS_QTYPE="AUTO"
 
-    [ "$SLOWDNS_ENABLED" = "1" ] || {
-        CONFIG_ERROR="SlowDNS is disabled in $SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION"
-        return 1
-    }
-
-    case "$DNS_RESOLVER" in
-        *:*)
-            DNS_RESOLVER_HOST=${DNS_RESOLVER%:*}
-            DNS_UDP_PORT=${DNS_RESOLVER##*:}
+    case "$DNS_TRANSPORT" in
+        UDP)
+            case "$DNS_RESOLVER" in
+                *:*)
+                    DNS_RESOLVER_HOST=${DNS_RESOLVER%:*}
+                    DNS_UDP_PORT=${DNS_RESOLVER##*:}
+                    ;;
+                *)
+                    DNS_RESOLVER_HOST="$DNS_RESOLVER"
+                    DNS_UDP_PORT="53"
+                    ;;
+            esac
+            ipv4_ok "$DNS_RESOLVER_HOST" || {
+                CONFIG_ERROR="UDP resolver must be a valid IPv4 address (optional :port)"
+                return 1
+            }
+            valid_port "$DNS_UDP_PORT" || {
+                CONFIG_ERROR="UDP port must be between 1 and 65535"
+                return 1
+            }
+            DNS_RESOLVER="$DNS_RESOLVER_HOST:$DNS_UDP_PORT"
+            case "$DNS_QTYPE" in
+                AUTO|auto) DNS_QTYPE="auto" ;;
+                NS|ns) DNS_QTYPE="ns" ;;
+                TXT|txt) DNS_QTYPE="txt" ;;
+                MX|mx) DNS_QTYPE="mx" ;;
+                CNAME|cname) DNS_QTYPE="cname" ;;
+                NULL|null) DNS_QTYPE="null" ;;
+                SRV|srv) DNS_QTYPE="srv" ;;
+                *)
+                    CONFIG_ERROR="Unsupported QTYPE: $DNS_QTYPE"
+                    return 1
+                    ;;
+            esac
+            ;;
+        DOH)
+            case "$DNS_RESOLVER" in
+                https://*) ;;
+                *)
+                    CONFIG_ERROR="DoH resolver must be a complete HTTPS URL"
+                    return 1
+                    ;;
+            esac
+            _authority=${DNS_RESOLVER#https://}
+            _authority=${_authority%%/*}
+            _authority=${_authority%%\?*}
+            _authority=${_authority%%#*}
+            DNS_RESOLVER_HOST=${_authority%%:*}
+            printf '%s\n' "$DNS_RESOLVER_HOST" | grep -qE '^[A-Za-z0-9.-]+$' || {
+                CONFIG_ERROR="DoH URL contains an invalid hostname"
+                return 1
+            }
+            DNS_UDP_PORT="443"
+            case "$_authority" in
+                *:*)
+                    _port=${_authority##*:}
+                    valid_port "$_port" || {
+                        CONFIG_ERROR="DoH URL port must be between 1 and 65535"
+                        return 1
+                    }
+                    DNS_UDP_PORT="$_port"
+                    ;;
+            esac
+            ;;
+        DOT)
+            case "$DNS_RESOLVER" in
+                *:*)
+                    DNS_RESOLVER_HOST=${DNS_RESOLVER%:*}
+                    DNS_UDP_PORT=${DNS_RESOLVER##*:}
+                    ;;
+                *)
+                    DNS_RESOLVER_HOST="$DNS_RESOLVER"
+                    DNS_UDP_PORT="853"
+                    DNS_RESOLVER="$DNS_RESOLVER_HOST:853"
+                    ;;
+            esac
+            printf '%s\n' "$DNS_RESOLVER_HOST" | grep -qE '^[A-Za-z0-9.-]+$' || {
+                CONFIG_ERROR="DoT resolver must be a hostname or IPv4 address (optional :port)"
+                return 1
+            }
+            valid_port "$DNS_UDP_PORT" || {
+                CONFIG_ERROR="DoT port must be between 1 and 65535"
+                return 1
+            }
             ;;
         *)
-            DNS_RESOLVER_HOST="$DNS_RESOLVER"
-            DNS_UDP_PORT="53"
-            ;;
-    esac
-
-    printf '%s\n' "$DNS_RESOLVER_HOST" | grep -qE '^[A-Za-z0-9.-]+$' || {
-        CONFIG_ERROR="UDP resolver must be an IPv4 address or hostname (optional :port)"
-        return 1
-    }
-    valid_port "$DNS_UDP_PORT" || {
-        CONFIG_ERROR="UDP port must be between 1 and 65535"
-        return 1
-    }
-
-    case "$DNS_QTYPE" in
-        AUTO|auto) DNS_QTYPE="auto" ;;
-        NS|ns) DNS_QTYPE="ns" ;;
-        TXT|txt) DNS_QTYPE="txt" ;;
-        MX|mx) DNS_QTYPE="mx" ;;
-        CNAME|cname) DNS_QTYPE="cname" ;;
-        NULL|null) DNS_QTYPE="null" ;;
-        SRV|srv) DNS_QTYPE="srv" ;;
-        *)
-            CONFIG_ERROR="Unsupported QTYPE: $DNS_QTYPE"
+            CONFIG_ERROR="Unsupported DNS transport: $DNS_TRANSPORT"
             return 1
             ;;
     esac
 
     DNS_RESOLVER_IPS=$(resolve_ipv4_list "$DNS_RESOLVER_HOST") || {
-        CONFIG_ERROR="Failed to resolve UDP DNS resolver '$DNS_RESOLVER_HOST' to an IPv4 address"
+        CONFIG_ERROR="Failed to resolve DNS endpoint '$DNS_RESOLVER_HOST' to an IPv4 address"
         return 1
     }
     DNS_UDP_IP=$(printf '%s\n' "$DNS_RESOLVER_IPS" | head -n 1)
     ipv4_ok "$DNS_UDP_IP" || {
-        CONFIG_ERROR="UDP DNS resolver has no valid IPv4 address"
+        CONFIG_ERROR="DNS endpoint has no valid IPv4 address"
         return 1
     }
 
@@ -716,11 +774,17 @@ add rule inet $NFT_TABLE output ip daddr $TUN_NET accept
 add rule inet $NFT_TABLE output ip daddr 224.0.0.0/4 accept
 add rule inet $NFT_TABLE output ip daddr 255.255.255.255 accept
 EOF
-        # Bypass only the UDP DNS endpoint used by the DNSTT client.
+        # Bypass ONLY the exact SlowDNS transport protocol/port on output so tunneled DNS to 8.8.8.8 does not leak.
         for _resolver_ip in $DNS_RESOLVER_IPS; do
-            cat <<EOF
+            if [ "$DNS_TRANSPORT" = "UDP" ]; then
+                cat <<EOF
 add rule inet $NFT_TABLE output ip daddr $_resolver_ip udp dport $DNS_UDP_PORT accept
 EOF
+            else
+                cat <<EOF
+add rule inet $NFT_TABLE output ip daddr $_resolver_ip tcp dport $DNS_UDP_PORT accept
+EOF
+            fi
         done
 
         if [ -n "$LAN_SUBNET" ]; then
@@ -928,22 +992,22 @@ routing_watchdog() {
         return 1
     fi
 
-    if [ -f "$SLOWDNS_LOG" ]; then
-        _dnstt_log_size=$(wc -c < "$SLOWDNS_LOG" 2>/dev/null | tr -d '[:space:]')
+    if [ -f "$DNSTT_LOG" ]; then
+        _dnstt_log_size=$(wc -c < "$DNSTT_LOG" 2>/dev/null | tr -d '[:space:]')
         case "$_dnstt_log_size" in
             ""|*[!0-9]*) _dnstt_log_size=0 ;;
         esac
         if [ "$_dnstt_log_size" -gt 65536 ]; then
-            : > "$SLOWDNS_LOG"
+            : > "$DNSTT_LOG"
         fi
     fi
 
     return 0
 }
 
-start_slowdns_core() {
-    if [ ! -x "$SLOWDNS_BIN" ]; then
-        log_error "SlowDNS core binary $SLOWDNS_BIN was not found or is not executable."
+start_dnstt_client() {
+    if [ ! -x "$DNSTT_BIN" ]; then
+        log_error "SlowDNS client binary $DNSTT_BIN was not found or is not executable."
         return 1
     fi
     if [ -f "$DNSTT_SERVER_PUBLIC_KEY" ]; then
@@ -956,26 +1020,40 @@ start_slowdns_core() {
         _key_option="-pubkey"
     fi
 
-    : > "$SLOWDNS_LOG"
+    : > "$DNSTT_LOG"
 
-    "$SLOWDNS_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -qtype "$DNS_QTYPE" -kcp-window 512 -udp "$DNS_UDP_IP:$DNS_UDP_PORT" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$SLOWDNS_LOG" 2>&1 &
+    case "$DNS_TRANSPORT" in
+        UDP)
+            "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -httpcustom -qtype "$DNS_QTYPE" -kcp-window 512 -udp "$DNS_UDP_IP:$DNS_UDP_PORT" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
+            ;;
+        DOH)
+            "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -doh "$DNS_RESOLVER" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
+            ;;
+        DOT)
+            "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -dot "$DNS_RESOLVER" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
+            ;;
+        *)
+            log_error "Unsupported DNS transport: $DNS_TRANSPORT"
+            return 1
+            ;;
+    esac
 
     DNSTT_PID=$!
     sleep 1
     if ! kill -0 "$DNSTT_PID" 2>/dev/null; then
         wait "$DNSTT_PID" 2>/dev/null
         _dnstt_rc=$?
-        log_error "SlowDNS core exited during startup (exit code $_dnstt_rc)."
+        log_error "SlowDNS client exited during startup (exit code $_dnstt_rc)."
         DNSTT_PID=""
         return 1
     fi
     return 0
 }
 
-slowdns_ready() {
+dnstt_ready() {
     port_listening "$DNSTT_LOCAL_PORT" || return 1
-    if grep -q 'Noise NK handshake started' "$SLOWDNS_LOG" 2>/dev/null; then
-        grep -q 'Noise NK handshake completed' "$SLOWDNS_LOG" 2>/dev/null || return 1
+    if grep -q 'Noise NK handshake started' "$DNSTT_LOG" 2>/dev/null; then
+        grep -q 'Noise NK handshake completed' "$DNSTT_LOG" 2>/dev/null || return 1
         sleep 1
     fi
     return 0
@@ -1168,9 +1246,10 @@ on_signal() {
 trap on_signal TERM INT
 
 detect_network
+_prof_name=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.alias" 2>/dev/null)
 echo "<font color=\"#00FF00\">[$(date '+%Y-%m-%d %H:%M:%S')] ── Starting Service ──</font>" >> "$LOG"
 log "Using Mode : SlowDNS"
-log "Using Profile : SlowDNS"
+log "Using Profile : ${_prof_name:-$UCI_SECTION}"
 if [ -n "$WAN_IF" ]; then
     if [ -n "$WAN_IP" ]; then
         log "Upstream Interface: $WAN_IF ($WAN_IP)"
@@ -1189,29 +1268,29 @@ if ! command -v sshpass >/dev/null 2>&1 || ! command -v ssh >/dev/null 2>&1; the
 elif ssh -V 2>&1 | grep -qi dropbear; then
     log_error "OpenSSH client is required; Dropbear ssh client does not support -D/-E."
     END_STATUS="ERROR"
-elif [ "$(uci -q get "$UCI_PACKAGE.main.transport_mode" 2>/dev/null)" != "slowdns" ] ||
-     [ "$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.enabled" 2>/dev/null)" != "1" ] ||
-     ! uci -q show "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION" >/dev/null 2>&1; then
-    log_error "SlowDNS mode is not selected or its configuration is missing/disabled in /etc/config/$SLOWDNS_UCI_PACKAGE."
+elif [ "$(uci -q get "$UCI_PACKAGE.main.enabled" 2>/dev/null)" != "1" ] ||
+     [ -z "$UCI_SECTION" ] ||
+     ! uci -q show "$UCI_PACKAGE.$UCI_SECTION" >/dev/null 2>&1; then
+    log_error "SlowDNS profile configuration was not found in /etc/config/$UCI_PACKAGE (section ${UCI_SECTION:-none})."
     END_STATUS="ERROR"
 else
     while [ "$STOPPING" = "0" ]; do
         write_status "STARTING"
         if ! read_config; then
-            log_error "Invalid SlowDNS configuration: ${CONFIG_ERROR:-check UCI $SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION}."
+            log_error "Invalid SlowDNS configuration: ${CONFIG_ERROR:-check UCI $UCI_PACKAGE.$UCI_SECTION}."
             write_status "ERROR"
             END_STATUS="ERROR"
             break
         else
             if [ "$DNS_RESOLVER_LOGGED" != "1" ]; then
                 log "NameServer: $DNSTT_DOMAIN"
-                log "UDP DNS Resolver: $DNS_RESOLVER"
+                log "DNS Resolver: $DNS_TRANSPORT ($DNS_RESOLVER)"
                 DNS_RESOLVER_LOGGED=1
             fi
             log "Connecting to server"
             READY=0
             DNSTT_EARLY_EXIT=0
-            if start_slowdns_core; then
+            if start_dnstt_client; then
                 count=0
                 while [ "$count" -lt "$DNSTT_START_TIMEOUT" ] && [ "$STOPPING" = "0" ]; do
                     if ! kill -0 "$DNSTT_PID" 2>/dev/null; then
@@ -1221,7 +1300,7 @@ else
                         DNSTT_EARLY_EXIT=1
                         break
                     fi
-                    if slowdns_ready; then
+                    if dnstt_ready; then
                         READY=1
                         break
                     fi

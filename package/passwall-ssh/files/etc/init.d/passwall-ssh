@@ -172,23 +172,25 @@ _stop() {
 }
 
 _start() {
-    local FORCE_CLEANUP="${1:-0}"
-    MODE="$(uci -q get passwall-ssh.main.transport_mode 2>/dev/null)"
-    [ -n "$MODE" ] || MODE="ssh"
-
-    if [ "$MODE" = "slowdns" ]; then
-        ENABLE="$(uci -q get passwall-ssh-slowdns.SlowDNS.enabled 2>/dev/null)"
-    elif [ "$MODE" = "udpcustom" ]; then
-        ENABLE="$(uci -q get passwall-ssh-udpcustom.udp_custom.enabled 2>/dev/null)"
-    else
-        ENABLE="$(uci -q get passwall-ssh.main.enabled 2>/dev/null)"
+    if [ -f /etc/config/passwall-ssh-slowdns ] && [ -x /usr/share/passwall-ssh/migrate-config.sh ]; then
+        sh /usr/share/passwall-ssh/migrate-config.sh >/dev/null 2>&1 || true
     fi
+
+    local FORCE_CLEANUP="${1:-0}"
+    ENABLE="$(uci -q get passwall-ssh.main.enabled 2>/dev/null)"
 
     if [ "$ENABLE" != "1" ]; then
         _stop "$FORCE_CLEANUP"
         rm -f "$HOSTKEY_PIN_FILE"
         return 0
     fi
+
+    SELECTED="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
+    MODE=""
+    if [ -n "$SELECTED" ]; then
+        MODE="$(uci -q get "passwall-ssh.$SELECTED.type" 2>/dev/null)"
+    fi
+    [ -n "$MODE" ] || MODE="ssh"
 
     HOSTKEY_PIN_ENABLED="$(uci -q get passwall-ssh.main.hostkey_pin 2>/dev/null)"
     [ "$HOSTKEY_PIN_ENABLED" = "1" ] || rm -f "$HOSTKEY_PIN_FILE"
@@ -207,15 +209,25 @@ _start() {
         rm -f /tmp/etc/passwall-ssh.retry
     fi
 
+    if [ -z "$SELECTED" ] || ! uci -q show "passwall-ssh.$SELECTED" >/dev/null 2>&1; then
+        write_log "FAILED: no valid profile selected."
+        echo "ERROR" > "$STATE_FILE"
+        return 1
+    fi
+
+    PROFILE_NAME="$(uci -q get "passwall-ssh.$SELECTED.alias" 2>/dev/null)"
+    [ -n "$PROFILE_NAME" ] || PROFILE_NAME="$SELECTED"
+
     if [ "$MODE" = "udpcustom" ]; then
         UPS_IP="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')"
         UPS_IF="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
         echo "<font color=\"#00FF00\">[$(date '+%Y-%m-%d %H:%M:%S')] ── Starting Service ──</font>" >> "$LOG"
         write_log "Using Mode : UDP Custom"
+        write_log "Using Profile : $PROFILE_NAME"
         write_log "Upstream Interface: $UPS_IF ($UPS_IP)"
 
         if [ ! -f "$UDPCUSTOM_SCRIPT" ] || ! sh "$UDPCUSTOM_SCRIPT" validate; then
-            write_log "UDP Custom failed to start. Check /etc/config/passwall-ssh-udpcustom."
+            write_log "UDP Custom failed to start. Check profile '$PROFILE_NAME'."
             echo "ERROR" > "$STATE_FILE"
             return 1
         fi
@@ -235,7 +247,7 @@ _start() {
 
     if [ "$MODE" = "slowdns" ]; then
         if ! sh /usr/share/passwall-ssh/passwall-ssh-slowdns-apply.sh; then
-            write_log "SlowDNS configuration invalid. Check /etc/config/passwall-ssh-slowdns."
+            write_log "SlowDNS configuration invalid. Check profile '$PROFILE_NAME'."
             echo "ERROR" > "$STATE_FILE"
             return 1
         fi
@@ -251,9 +263,6 @@ _start() {
         return 1
     fi
 
-    SELECTED="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
-    PROFILE_NAME="$(uci -q get "passwall-ssh.$SELECTED.alias" 2>/dev/null)"
-    [ -n "$PROFILE_NAME" ] || PROFILE_NAME="$SELECTED"
     UPS_IP="$(ip route 2>/dev/null | awk '/default/ {print $3; exit}')"
     UPS_IF="$(ip route 2>/dev/null | awk '/default/ {print $5; exit}')"
 
@@ -303,17 +312,11 @@ reload() {
 }
 
 boot() {
-    MODE="$(uci -q get passwall-ssh.main.transport_mode 2>/dev/null)"
-    [ -n "$MODE" ] || MODE="ssh"
-
-    if [ "$MODE" = "slowdns" ]; then
-        ENABLE="$(uci -q get passwall-ssh-slowdns.SlowDNS.enabled 2>/dev/null)"
-    elif [ "$MODE" = "udpcustom" ]; then
-        ENABLE="$(uci -q get passwall-ssh-udpcustom.udp_custom.enabled 2>/dev/null)"
-    else
-        ENABLE="$(uci -q get passwall-ssh.main.enabled 2>/dev/null)"
+    if [ -f /etc/config/passwall-ssh-slowdns ] && [ -x /usr/share/passwall-ssh/migrate-config.sh ]; then
+        sh /usr/share/passwall-ssh/migrate-config.sh >/dev/null 2>&1 || true
     fi
 
+    ENABLE="$(uci -q get passwall-ssh.main.enabled 2>/dev/null)"
     if [ "$ENABLE" = "1" ]; then
         start
     else

@@ -19,18 +19,21 @@ RP_FILTER_BACKUP="/var/run/passwall-ssh-rp_filter.all"
 DNSMASQ_SERVERS_BAK="/var/run/pw_dnsmasq_servers.bak"
 DNSMASQ_NORESOLV_BAK="/var/run/pw_dnsmasq_noresolv.bak"
 
-MODE="$(uci -q get passwall-ssh.main.transport_mode 2>/dev/null)"
+SELECTED="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
+MODE=""
+if [ -n "$SELECTED" ]; then
+    MODE="$(uci -q get "passwall-ssh.$SELECTED.type" 2>/dev/null)"
+fi
+[ -n "$MODE" ] || MODE="$(uci -q get passwall-ssh.main.transport_mode 2>/dev/null)"
 [ -n "$MODE" ] || MODE="ssh"
 
 if [ "$MODE" = "udpcustom" ]; then
-    DIAL_HOST="$(uci -q get passwall-ssh-udpcustom.udp_custom.server 2>/dev/null)"
-    [ -n "$DIAL_HOST" ] || DIAL_HOST="$(uci -q get passwall-ssh-udpcustom.@udpcustom[0].server 2>/dev/null)"
+    DIAL_HOST="$(uci -q get "passwall-ssh.$SELECTED.server" 2>/dev/null)"
     [ -n "$DIAL_HOST" ] || DIAL_HOST="$(awk -F= '/^server=/{print $2; exit}' /var/run/passwall-ssh-udpcustom/udp-custom.conf 2>/dev/null)"
     UDPGW_PORT=""
     DNS_PROTO="TCP"
     DNS_SERVER="8.8.8.8"
 else
-    SELECTED="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
     SECTION="passwall-ssh.$SELECTED"
     HOST="$(uci -q get "$SECTION.host" 2>/dev/null)"
     PROXY_TYPE="$(uci -q get "$SECTION.proxy_type" 2>/dev/null)"
@@ -417,11 +420,6 @@ restore_dnsmasq() {
     fi
 }
 
-dns_resolve_a_ok() {
-    nslookup -type=a "$1" 127.0.0.1 2>/dev/null |
-        awk '/^Name:/{n=1} n && /^Address:[[:space:]]*[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$/{ok=1} END{exit !ok}'
-}
-
 launch_dnsproxy_instance() {
     local PROTO="$1"
     local SERVER="$2"
@@ -470,7 +468,9 @@ launch_dnsproxy_instance() {
 }
 
 start_dnsproxy() {
-    log "Starting DNSProxy Resolver ($DNS_PROTO -> $DNS_SERVER)"
+    if [ "$MODE" != "udpcustom" ]; then
+        log "Starting DNSProxy Resolver ($DNS_PROTO -> $DNS_SERVER)"
+    fi
 
     if ! launch_dnsproxy_instance "$DNS_PROTO" "$DNS_SERVER"; then
         fatal "DNSProxy failed to listen on port 5335!"
@@ -480,18 +480,6 @@ start_dnsproxy() {
     backup_and_set_dnsmasq
 
     if [ "$MODE" = "udpcustom" ]; then
-        log "Bypass Server IP: $NFT_IP_LIST"
-        if dns_resolve_a_ok github.com; then
-            echo "<font color=\"#00FFFF\">[$(date '+%Y-%m-%d %H:%M:%S')] NICE! DNS Tunnel OK ($DNS_PROTO -> $DNS_SERVER)</font>" >> "$LOG"
-        else
-            log "WARNING: $DNS_PROTO -> $DNS_SERVER failed (port 53 may be blocked); switching to DoH (8.8.8.8)..."
-            if launch_dnsproxy_instance "DoH" "8.8.8.8/dns-query" && dns_resolve_a_ok github.com; then
-                echo "<font color=\"#00FFFF\">[$(date '+%Y-%m-%d %H:%M:%S')] NICE! DNS Tunnel OK (DoH -> 8.8.8.8/dns-query)</font>" >> "$LOG"
-            else
-                log "WARNING: DNS test over tunnel did not respond yet; verify UDP Custom connection."
-            fi
-        fi
-
         if command -v curl >/dev/null 2>&1; then
             if curl -4 -sI -m 5 https://www.google.com >/dev/null 2>&1; then
                 echo "<font color=\"#00FFFF\">[$(date '+%Y-%m-%d %H:%M:%S')] NICE! HTTPS &amp; TCP Tunnel OK</font>" >> "$LOG"

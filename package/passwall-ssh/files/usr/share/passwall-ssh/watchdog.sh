@@ -122,7 +122,7 @@ handle_startup_events() {
     if [ -f "$NEED_RESTART_FILE" ]; then
         local DETAIL
         DETAIL="$(head -n 1 "$NEED_RESTART_FILE" 2>/dev/null)"
-        [ -n "$DETAIL" ] && log "[FAILURE] $DETAIL"
+        [ -n "$DETAIL" ] && echo "<font color=\"#FFFF00\">[$(date '+%Y-%m-%d %H:%M:%S')] [FAILURE] $DETAIL</font>" >> "$LOG"
         rm -f "$NEED_RESTART_FILE"
         trigger_restart "Restarting Service..."
     fi

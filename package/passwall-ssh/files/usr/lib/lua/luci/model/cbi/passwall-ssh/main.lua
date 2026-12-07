@@ -1,5 +1,11 @@
 local fs = require "nixio.fs"
 local sys = require "luci.sys"
+local json = require "luci.jsonc"
+
+if fs.stat("/etc/config/passwall-ssh-slowdns", "type") == "reg" and
+   fs.stat("/usr/share/passwall-ssh/migrate-config.sh", "type") == "reg" then
+    sys.call("sh /usr/share/passwall-ssh/migrate-config.sh >/dev/null 2>&1")
+end
 
 m = Map("passwall-ssh")
 
@@ -8,262 +14,65 @@ if not m.uci:get("passwall-ssh", "main") then
         enabled = "0",
         hostkey_pin = "0",
         allow_insecure = "0",
+		udp_allow_insecure = "0",
         dns_proto = "UDP",
-        dns_ip = "1.1.1.1"
+        dns_ip = "1.1.1.1",
+        debug_log = "0"
     })
     m.uci:save("passwall-ssh")
     m.uci:commit("passwall-ssh")
 end
 
--- SlowDNS has its own UCI package.
-local slowdns_conf_path = m.uci:get_confdir() .. "/passwall-ssh-slowdns"
-if fs.stat(slowdns_conf_path, "type") ~= "reg" then
-    fs.writefile(slowdns_conf_path, "config slowdns 'SlowDNS'\n")
+local active_profile_id = m.uci:get("passwall-ssh", "main", "selected_profile") or ""
+local active_profile = "No Profile"
+local active_mode = "ssh"
+local profile_types = {}
+local profile_names = {}
+
+m.uci:foreach("passwall-ssh", "profile", function(p)
+    local id = p['.name']
+    if id then
+        local ptype = p.type
+        if ptype ~= "slowdns" and ptype ~= "udpcustom" then
+            ptype = "ssh"
+        end
+        local alias = (p.alias and p.alias ~= "") and p.alias or id
+        profile_types[id] = ptype
+        profile_names[id] = alias
+    end
+end)
+
+if active_profile_id ~= "" and profile_names[active_profile_id] then
+    active_profile = profile_names[active_profile_id]
+    active_mode = profile_types[active_profile_id] or "ssh"
 end
 
-local slowdns_uci = require("luci.model.uci").cursor()
-slowdns_uci:load("passwall-ssh-slowdns")
-m.uci:load("passwall-ssh-slowdns")
-m:chain("passwall-ssh-slowdns")
-
--- UDP Custom has its own UCI package (section name MUST NOT contain '-' for rpcd/libuci).
-local udpcustom_conf_path = m.uci:get_confdir() .. "/passwall-ssh-udpcustom"
-local raw_udp_conf = fs.readfile(udpcustom_conf_path)
-if not raw_udp_conf then
-    fs.writefile(udpcustom_conf_path, table.concat({
-        "config udpcustom 'udp_custom'",
-        "\toption enabled '0'",
-        "\toption server ''",
-        "\toption ports '1-65535'",
-        "\toption sni ''",
-        "\toption allow_insecure '0'",
-        "\toption username ''",
-        "\toption password ''",
-        "\toption send_bps '2500000'",
-        "\toption recv_bps '1875000'",
-        "\toption receive_window_mib '16'",
-        "\toption connection_receive_window_mib '40'",
-        "\toption udp_idle_timeout_sec '30'",
-        "\toption disable_pmtud '0'",
-        "\toption debug_log '0'",
-        ""
-    }, "\n"))
-elseif raw_udp_conf:find("UDP%-Custom") then
-    raw_udp_conf = raw_udp_conf:gsub("(['\"])UDP%-Custom%1", "'udp_custom'")
-    raw_udp_conf = raw_udp_conf:gsub("UDP%-Custom", "udp_custom")
-    fs.writefile(udpcustom_conf_path, raw_udp_conf)
-end
-
-local udpcustom_uci = require("luci.model.uci").cursor()
-udpcustom_uci:load("passwall-ssh-udpcustom")
-m.uci:load("passwall-ssh-udpcustom")
-m:chain("passwall-ssh-udpcustom")
-
-local function format_mbps_from_bytes_per_sec(bytes_per_sec_str, default_bytes_per_sec)
-    local bytes_per_sec = tonumber(bytes_per_sec_str)
-    if not bytes_per_sec or bytes_per_sec < 0 then
-        bytes_per_sec = tonumber(default_bytes_per_sec)
-    end
-    local mbps = (bytes_per_sec * 8) / 1000000
-    if mbps == math.floor(mbps) then
-        return string.format("%.0f", mbps)
-    end
-    return (string.format("%.4f", mbps):gsub("0+$", ""):gsub("%.$", ""))
-end
-
-local function parse_mbps_to_bytes_per_sec(val, default_bytes_per_sec)
-    val = tostring(val or ""):gsub(",", "."):match("^%s*(.-)%s*$")
-    local mbps = tonumber(val)
-    if not mbps or mbps < 0 then
-        return default_bytes_per_sec
-    end
-    local bytes_per_sec = math.floor((mbps * 1000000 / 8) + 0.5)
-    if bytes_per_sec > 999999999999 then bytes_per_sec = 999999999999 end
-    return string.format("%.0f", bytes_per_sec)
-end
-
-m.on_before_save = function(self)
-    local requested_mode = luci.http.formvalue("transport_mode_selection")
-    if requested_mode ~= "slowdns" and requested_mode ~= "udpcustom" then
-        requested_mode = "ssh"
-    end
-
-    local stored_mode = self.uci:get("passwall-ssh", "main", "transport_mode") or "ssh"
-    if stored_mode ~= requested_mode then
-        self.uci:set("passwall-ssh", "main", "transport_mode", requested_mode)
-    end
-
-    if requested_mode == "slowdns" then
-        local function form_value(name, option)
-            local value = luci.http.formvalue(name)
-            if value == nil then
-                value = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", option)
-            end
-            return tostring(value or "")
-        end
-
-        local sd_enabled = luci.http.formvalue("slowdns_enabled") == "1" and "1" or "0"
-        local password = luci.http.formvalue("slowdns_SSH_PASSWORD")
-        if password == nil or password == "" then
-            password = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", "SSH_PASSWORD") or ""
-        end
-
-        local dns_resolver = form_value("slowdns_DNS_RESOLVER", "DNS_RESOLVER")
-        if dns_resolver == "" or dns_resolver:match("^https?://") then
-            dns_resolver = form_value("slowdns_DNS_UDP_IP", "DNS_UDP_IP")
-        end
-        if dns_resolver == "" or dns_resolver:match("^https?://") then dns_resolver = "1.1.1.1" end
-
-        local slowdns_values = {
-            enabled = sd_enabled,
-            DNS_RESOLVER = dns_resolver,
-            DNS_UDP_IP = dns_resolver,
-            Type_DNS = form_value("slowdns_Type_DNS", "Type_DNS"),
-            DNSTT_DOMAIN = form_value("slowdns_DNSTT_DOMAIN", "DNSTT_DOMAIN"),
-            DNSTT_SERVER_PUBLIC_KEY = form_value("slowdns_DNSTT_SERVER_PUBLIC_KEY", "DNSTT_SERVER_PUBLIC_KEY"),
-            SSH_USERNAME = form_value("slowdns_SSH_USERNAME", "SSH_USERNAME"),
-            SSH_PASSWORD = tostring(password)
-        }
-
-        if not self.uci:get("passwall-ssh-slowdns", "SlowDNS") then
-            self.uci:section("passwall-ssh-slowdns", "slowdns", "SlowDNS", {})
-        end
-
-        self.uci:delete("passwall-ssh-slowdns", "SlowDNS", "SSH_HOST")
-        self.uci:delete("passwall-ssh-slowdns", "SlowDNS", "SSH_PORT")
-
-        for option, value in pairs(slowdns_values) do
-            local current = self.uci:get("passwall-ssh-slowdns", "SlowDNS", option)
-            if current == nil or tostring(current) ~= tostring(value) then
-                self.uci:set("passwall-ssh-slowdns", "SlowDNS", option, value)
-            end
-        end
-    elseif requested_mode == "udpcustom" then
-        local function trim(val)
-            return tostring(val or ""):match("^%s*(.-)%s*$")
-        end
-
-        local function udp_form_value(name, option, default)
-            local value = luci.http.formvalue(name)
-            if value == nil then
-                value = udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", option)
-            end
-            if value == nil then
-                value = default or ""
-            end
-            return trim(value)
-        end
-
-        local function udp_bps_from_mbps_form(form_name, option, default_bps)
-            local raw_mbps = luci.http.formvalue(form_name)
-            if raw_mbps == nil then
-                local existing = udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", option)
-                if existing and tostring(existing):match("^%d+$") then
-                    return tostring(existing)
-                end
-                return default_bps
-            end
-            return parse_mbps_to_bytes_per_sec(raw_mbps, default_bps)
-        end
-
-        local function sanitize_int(val, default, min_val, max_val)
-            val = trim(val)
-            if val == "" or not val:match("^%d+$") then
-                return default
-            end
-            local n = tonumber(val)
-            if not n or n < min_val or n > max_val then
-                return default
-            end
-            return string.format("%.0f", n)
-        end
-
-        local form_submitted = (luci.http.formvalue("udpcustom_form_submit") == "1")
-        local enabled_val = udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", "enabled") or "0"
-        local insecure_val = udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", "allow_insecure") or "0"
-        local pmtud_val = udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", "disable_pmtud") or "0"
-        local debug_log_val = udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", "debug_log") or "0"
-        if form_submitted then
-            enabled_val = luci.http.formvalue("udpcustom_enabled") == "1" and "1" or "0"
-            insecure_val = luci.http.formvalue("udpcustom_allow_insecure") == "1" and "1" or "0"
-            pmtud_val = luci.http.formvalue("udpcustom_disable_pmtud") == "1" and "1" or "0"
-            debug_log_val = luci.http.formvalue("udpcustom_debug_log") == "1" and "1" or "0"
-        end
-
-        local password = luci.http.formvalue("udpcustom_password")
-        if password == nil or password == "" then
-            password = udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", "password") or ""
-        end
-
-        local ports_val = udp_form_value("udpcustom_ports", "ports", "1-65535")
-        if ports_val == "" then ports_val = "1-65535" end
-
-        local stream_window_val = sanitize_int(
-            udp_form_value("udpcustom_receive_window_mib", "receive_window_mib", "16"),
-            "16", 1, 16)
-        local connection_window_val = sanitize_int(
-            udp_form_value("udpcustom_connection_receive_window_mib",
-                "connection_receive_window_mib", "40"), "40", 1, 64)
-        if tonumber(connection_window_val) < tonumber(stream_window_val) then
-            connection_window_val = stream_window_val
-        end
-
-        local udp_values = {
-            enabled = enabled_val,
-            server = udp_form_value("udpcustom_server", "server", ""),
-            ports = ports_val,
-            sni = udp_form_value("udpcustom_sni", "sni", ""),
-            allow_insecure = insecure_val,
-            username = udp_form_value("udpcustom_username", "username", ""),
-            password = tostring(password),
-            send_bps = udp_bps_from_mbps_form("udpcustom_send_mbps", "send_bps", "2500000"),
-            recv_bps = udp_bps_from_mbps_form("udpcustom_recv_mbps", "recv_bps", "1875000"),
-            receive_window_mib = stream_window_val,
-            connection_receive_window_mib = connection_window_val,
-            udp_idle_timeout_sec = sanitize_int(
-                udp_form_value("udpcustom_udp_idle_timeout_sec", "udp_idle_timeout_sec", "30"), "30", 30, 300),
-            disable_pmtud = pmtud_val,
-            debug_log = debug_log_val
-        }
-
-        if not self.uci:get("passwall-ssh-udpcustom", "udp_custom") then
-            self.uci:section("passwall-ssh-udpcustom", "udpcustom", "udp_custom", {})
-        end
-
-        for option, value in pairs(udp_values) do
-            local current = self.uci:get("passwall-ssh-udpcustom", "udp_custom", option)
-            if current == nil or tostring(current) ~= tostring(value) then
-                local ok, set_err = self.uci:set("passwall-ssh-udpcustom", "udp_custom", option, value)
-                if not ok then
-                    m.errmessage = "Failed to write option " .. option .. ": " .. tostring(set_err or "unknown error")
-                end
-            end
-        end
-    end
-end
+local initial_service_state = fs.readfile("/tmp/etc/passwall-ssh.state") or ""
+initial_service_state = string.upper(initial_service_state:gsub("%s+", ""))
+if initial_service_state == "" then initial_service_state = "STOPPED" end
+local initial_service_active = (
+    initial_service_state == "STARTING" or
+    initial_service_state == "RUNNING" or
+    initial_service_state == "CONNECTED" or
+    initial_service_state == "STOPPING"
+)
 
 m.on_after_save = function(self)
     if luci.http.formvalue("custom_save_apply") ~= "1" then
         return
     end
 
-    local selected_mode = luci.http.formvalue("transport_mode_selection") or
-        self.uci:get("passwall-ssh", "main", "transport_mode") or "ssh"
+    local selected_id = self.uci:get("passwall-ssh", "main", "selected_profile") or ""
+    local selected_mode = "ssh"
+    if selected_id ~= "" then
+        local t = self.uci:get("passwall-ssh", selected_id, "type")
+        if t == "slowdns" or t == "udpcustom" then
+            selected_mode = t
+        end
+    end
 
-    if selected_mode == "slowdns" then
-        local ok, err = self.uci:commit("passwall-ssh-slowdns")
-        if not ok then
-            sys.call("logger -t passwall-ssh 'Failed to commit passwall-ssh-slowdns'")
-            m.errmessage = "Failed to save SlowDNS configuration: " .. tostring(err or "unknown error")
-            return
-        end
-    elseif selected_mode == "udpcustom" then
-        local ok, err = self.uci:commit("passwall-ssh-udpcustom")
-        if not ok then
-            sys.call("logger -t passwall-ssh 'Failed to commit passwall-ssh-udpcustom'")
-            m.errmessage = "Failed to save UDP Custom configuration: " .. tostring(err or "unknown error")
-            return
-        end
+    if self.uci:get("passwall-ssh", "main", "transport_mode") ~= selected_mode then
+        self.uci:set("passwall-ssh", "main", "transport_mode", selected_mode)
     end
 
     local ok_main, err_main = self.uci:commit("passwall-ssh")
@@ -273,15 +82,7 @@ m.on_after_save = function(self)
         return
     end
 
-    local mode_enabled = "0"
-    if selected_mode == "slowdns" then
-        mode_enabled = self.uci:get("passwall-ssh-slowdns", "SlowDNS", "enabled") or "0"
-    elseif selected_mode == "udpcustom" then
-        mode_enabled = self.uci:get("passwall-ssh-udpcustom", "udp_custom", "enabled") or "0"
-    else
-        mode_enabled = self.uci:get("passwall-ssh", "main", "enabled") or "0"
-    end
-
+    local mode_enabled = self.uci:get("passwall-ssh", "main", "enabled") or "0"
     sys.call("mkdir -p /tmp/etc")
     if mode_enabled == "1" then
         sys.call("echo STARTING > /tmp/etc/passwall-ssh.state")
@@ -291,52 +92,20 @@ m.on_after_save = function(self)
     sys.call("/etc/init.d/passwall-ssh enable >/dev/null 2>&1")
     sys.call("/etc/init.d/passwall-ssh restart >/dev/null 2>&1 &")
 
-    local active_tab = luci.http.formvalue("active_tab_selection") or ""
-    local allowed_tabs
-    if selected_mode == "slowdns" then
-        allowed_tabs = { slowdns = true, update = true, log = true }
-    elseif selected_mode == "udpcustom" then
-        allowed_tabs = { udpcustom = true, update = true, log = true }
-    else
-        allowed_tabs = { main = true, dns = true, config = true, update = true, log = true }
+    local active_tab = luci.http.formvalue("active_tab_selection") or "main"
+    local allowed_tabs = { main = true, config = true, update = true, log = true }
+    if selected_mode == "ssh" then
+        allowed_tabs.dns = true
     end
-
     if not allowed_tabs[active_tab] then
-        if selected_mode == "slowdns" then
-            active_tab = "slowdns"
-        elseif selected_mode == "udpcustom" then
-            active_tab = "udpcustom"
-        else
-            active_tab = "main"
-        end
+        active_tab = "main"
     end
 
     local page_url = luci.dispatcher.build_url("admin", "services", "passwall-ssh")
     luci.http.redirect(page_url .. "#tab=" .. active_tab)
 end
 
-local active_profile_id = m.uci:get("passwall-ssh", "main", "selected_profile")
-local ssh_profile_name = "No Profile"
-
-if active_profile_id and active_profile_id ~= "" then
-    ssh_profile_name = m.uci:get("passwall-ssh", active_profile_id, "alias") or active_profile_id
-end
-
-local active_transport_mode = m.uci:get("passwall-ssh", "main", "transport_mode") or "ssh"
-local active_profile = active_transport_mode == "slowdns" and "SlowDNS" or
-    (active_transport_mode == "udpcustom" and "UDP Custom" or ssh_profile_name)
-
-local initial_service_state = fs.readfile("/tmp/etc/passwall-ssh.state") or ""
-initial_service_state = string.upper(initial_service_state:gsub("%s+", ""))
-if initial_service_state == "" then initial_service_state = "STOPPED" end
-local initial_service_locked = (
-    initial_service_state == "STARTING" or
-    initial_service_state == "RUNNING" or
-    initial_service_state == "CONNECTED" or
-    initial_service_state == "STOPPING"
-)
-
-local function slowdns_html_escape(value)
+local function html_escape(value)
     value = tostring(value or "")
     value = value:gsub("&", "&amp;")
     value = value:gsub("<", "&lt;")
@@ -344,6 +113,12 @@ local function slowdns_html_escape(value)
     value = value:gsub('"', "&quot;")
     value = value:gsub("'", "&#39;")
     return value
+end
+
+local function mode_display_name(mode)
+    if mode == "slowdns" then return "SlowDNS" end
+    if mode == "udpcustom" then return "UDP Custom" end
+    return "SSH HTTP / TLS"
 end
 
 local function get_initial_local_ip()
@@ -378,6 +153,7 @@ local function get_initial_local_ip()
 end
 
 local initial_local_ip = get_initial_local_ip()
+local profile_types_json = (next(profile_types) ~= nil) and json.stringify(profile_types) or "{}"
 
 -- ==========================================
 -- TOP STATUS PANEL & CUSTOM TABS
@@ -386,22 +162,6 @@ local top_sec = m:section(SimpleSection)
 local header_ui = top_sec:option(DummyValue, "_header")
 header_ui.rawhtml = true
 header_ui.cfgvalue = function()
-    local initial_mode = active_transport_mode == "slowdns" and "slowdns" or
-        (active_transport_mode == "udpcustom" and "udpcustom" or "ssh")
-    local function uc(option, default)
-        local value = udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", option)
-        if value == nil or value == "" then value = default or "" end
-        return slowdns_html_escape(value)
-    end
-    local udp_enabled = udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", "enabled") or "0"
-    local udp_insecure = udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", "allow_insecure") or "0"
-    local udp_disable_pmtud = udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", "disable_pmtud") or "0"
-    local udp_debug_log = udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", "debug_log") or "0"
-    local udp_send_mbps = slowdns_html_escape(format_mbps_from_bytes_per_sec(
-        udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", "send_bps"), "2500000"))
-    local udp_recv_mbps = slowdns_html_escape(format_mbps_from_bytes_per_sec(
-        udpcustom_uci:get("passwall-ssh-udpcustom", "udp_custom", "recv_bps"), "1875000"))
-
     return [=[
     <style>
     .cbi-section-table { width: 100%; border-collapse: collapse; margin-top: 10px; background: transparent; border-radius: 4px; overflow: hidden; }
@@ -464,7 +224,7 @@ header_ui.cfgvalue = function()
         flex-wrap: wrap; gap: 8px; width: 100%; box-sizing: border-box;
     }
 
-    #stats-widget-container { justify-content: space-between !important; margin-bottom: 20px; display: flex; width: 100%; }
+    #stats-widget-container { justify-content: space-between !important; margin-bottom: 15px; display: flex; width: 100%; }
     .stats-col-left { display: flex; flex-direction: column; text-align: left; gap: 3px; flex: 1; min-width: 180px; }
     .stats-col-center { margin-left: 0; justify-content: center; flex: 1; display: flex; align-items: center; min-width: 160px; }
     .stats-col-right { display: flex; flex-direction: column; text-align: right; gap: 3px; flex: 1; min-width: 180px; }
@@ -544,178 +304,39 @@ header_ui.cfgvalue = function()
         gap: 6px;
         padding: 6px 12px;
         border-radius: 5px;
-        border: 1px solid rgba(128, 128, 128, 0.3);
-        background: rgba(128, 128, 128, 0.08);
-        color: inherit !important;
+        border: 1px solid #1689d7;
+        background: #1689d7;
+        color: #ffffff !important;
         text-decoration: none !important;
         font-size: 12px;
         font-weight: 600;
         transition: background-color .18s ease, border-color .18s ease, color .18s ease;
     }
     .github-release-link:hover {
-        background: #1689d7;
-        border-color: #1689d7;
+        background: #0875bd;
+        border-color: #0875bd;
         color: #ffffff !important;
     }
 
     .hide-main-fields #cbi-passwall-ssh-main-enabled,
-    .hide-main-fields #cbi-passwall-ssh-main-selected_profile,
-    .hide-main-fields #cbi-passwall-ssh-main-hostkey_pin,
-    .hide-main-fields #cbi-passwall-ssh-main-allow_insecure { display: none !important; }
+	.hide-main-fields #cbi-passwall-ssh-main-selected_profile,
+	.hide-main-fields #cbi-passwall-ssh-main-hostkey_pin,
+	.hide-main-fields #cbi-passwall-ssh-main-allow_insecure,
+	.hide-main-fields #cbi-passwall-ssh-main-udp_allow_insecure,
+	.hide-main-fields #cbi-passwall-ssh-main-debug_log { display: none !important; }
 
-    .hide-dns-fields #cbi-passwall-ssh-main-dns_proto,
-    .hide-dns-fields #cbi-passwall-ssh-main-dns_ip,
-    .hide-dns-fields #cbi-passwall-ssh-main-dns_url { display: none !important; }
+	.hide-dns-fields #cbi-passwall-ssh-main-dns_proto,
+	.hide-dns-fields #cbi-passwall-ssh-main-dns_ip,
+	.hide-dns-fields #cbi-passwall-ssh-main-dns_url { display: none !important; }
 
-    .hide-slowdns-fields #cbi-passwall-ssh-main-_slowdns_settings { display: none !important; }
-
-    #slowdns-settings-panel .cbi-value { display: flex; align-items: flex-start; }
-    #slowdns-settings-panel .cbi-value-title { width: 25%; min-width: 145px; }
-    #slowdns-settings-panel .cbi-value-field { flex: 1; min-width: 0; }
-    #slowdns-settings-panel input[type="text"],
-    #slowdns-settings-panel input[type="password"],
-    #slowdns-settings-panel select { width: 100%; max-width: 360px; box-sizing: border-box; }
-
-    /* ===== UDP CUSTOM FULL-WIDTH FORM ===== */
-    .pw-udpcustom-card {
-        width: 100%;
-        box-sizing: border-box;
-        margin-top: 12px;
-        padding: 18px 20px 10px 20px;
-        border: 1px solid rgba(128, 128, 128, 0.22);
-        border-radius: 6px;
-        background: rgba(128, 128, 128, 0.03);
-    }
-    .pw-udpcustom-banner {
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        flex-wrap: wrap;
-        gap: 10px;
-        padding: 12px 16px;
-        margin-bottom: 16px;
-        border-radius: 6px;
-        border: 1px solid rgba(128, 128, 128, 0.22);
-        border-left: 4px solid #1689d7;
-        background: rgba(128, 128, 128, 0.05);
-    }
-    .pw-udpcustom-title { font-size: 15px; font-weight: 700; margin: 0 0 2px 0; }
-    .pw-udpcustom-sub { font-size: 12.5px; opacity: 0.78; margin: 0; }
-    .pw-udpcustom-badge {
-        display: inline-flex;
-        align-items: center;
-        padding: 4px 10px;
-        border-radius: 999px;
-        font-size: 11.5px;
-        font-weight: 700;
-        background: rgba(22, 137, 215, 0.14);
-        color: #1689d7;
-        border: 1px solid rgba(22, 137, 215, 0.35);
-        white-space: nowrap;
-    }
-    .pw-udpcustom-divider {
-        border-top: 1px solid rgba(128, 128, 128, 0.18);
-        margin: 12px 0;
-        width: 100%;
-    }
-    .pw-adv-toggle-row {
-        display: flex;
-        align-items: center;
-        border-top: 1px solid rgba(128, 128, 128, 0.22);
-        margin: 14px 0 10px 0;
-        padding-top: 12px;
-        width: 100%;
-    }
-    .pw-adv-toggle-btn {
-        display: inline-flex;
-        align-items: center;
-        gap: 8px;
-        padding: 6px 12px;
-        border-radius: 4px;
-        border: 1px solid rgba(128, 128, 128, 0.28);
-        background: rgba(128, 128, 128, 0.08);
-        color: inherit;
-        font-size: 13px;
-        font-weight: 600;
-        cursor: pointer;
-        transition: background-color .18s ease, border-color .18s ease;
-    }
-    .pw-adv-toggle-btn:hover {
-        background: rgba(22, 137, 215, 0.12);
-        border-color: rgba(22, 137, 215, 0.45);
-    }
-    .pw-adv-arrow {
-        font-size: 11px;
-        display: inline-block;
-        width: 12px;
-        text-align: center;
-    }
-    #udpcustom-advanced-panel {
-        padding-top: 6px;
-    }
-    #udpcustom-settings-panel .cbi-value {
-        display: flex;
-        align-items: flex-start;
-        margin-bottom: 12px;
-    }
-    #udpcustom-settings-panel .cbi-value-title {
-        width: 25%;
-        min-width: 145px;
-        font-weight: 600;
-        padding-top: 6px;
-        text-align: left;
-    }
-    #udpcustom-settings-panel .cbi-value-field {
-        flex: 1;
-        min-width: 0;
-    }
-    #udpcustom-settings-panel input[type="text"],
-    #udpcustom-settings-panel input[type="password"] {
-        width: 100%;
-        max-width: 360px;
-        box-sizing: border-box;
-        border-radius: 4px;
-    }
-    #udpcustom-settings-panel input[type="checkbox"] {
-        margin-top: 7px;
-        cursor: pointer;
-    }
-    #udpcustom-settings-panel .cbi-value-description {
-        opacity: 0.72;
-        font-size: 12px;
-        margin-top: 4px;
-    }
-    #udpcustom-settings-panel .pw-pass-wrap {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        width: 100%;
-        max-width: 360px;
-        box-sizing: border-box;
-    }
-    #udpcustom-settings-panel .pw-pass-wrap input {
-        flex: 1 1 auto;
-        min-width: 0;
-        max-width: none !important;
-    }
-    #udpcustom-settings-panel .pw-pass-toggle {
-        flex: 0 0 auto;
-        padding: 5px 10px;
-        font-size: 12px;
-        font-weight: 600;
-        border-radius: 4px;
-        border: 1px solid rgba(128, 128, 128, 0.32);
-        background: rgba(128, 128, 128, 0.12);
-        color: inherit;
-        cursor: pointer;
-        line-height: 1.3;
-    }
-    #udpcustom-settings-panel .pw-pass-toggle:hover {
-        background: rgba(128, 128, 128, 0.22);
-    }
+	html.pw-mode-not-ssh #cbi-passwall-ssh-main-hostkey_pin,
+	html.pw-mode-not-ssh #cbi-passwall-ssh-main-allow_insecure,
+	html.pw-mode-not-ssh #tab_dns { display: none !important; }
+	html.pw-mode-not-udpcustom #cbi-passwall-ssh-main-udp_allow_insecure,
+	html.pw-mode-not-udpcustom #cbi-passwall-ssh-main-debug_log { display: none !important; }
 
     .cbi-button-reset { display: none !important; }
-    .slowdns-save-apply {
+    .pw-save-apply {
         min-width: 0; min-height: 0; padding: 6px 14px !important;
         font-size: 13px; line-height: 1.35; font-weight: 600;
         border-width: 1px; border-radius: 3px;
@@ -723,15 +344,6 @@ header_ui.cfgvalue = function()
     .save-apply-wrapper { display:flex; justify-content:flex-end; width:100%; margin:20px 0 10px 0; box-sizing: border-box; }
 
     @media screen and (max-width: 600px) {
-        .pw-udpcustom-card { padding: 12px 14px 8px 14px; }
-        #slowdns-settings-panel .cbi-value,
-        #udpcustom-settings-panel .cbi-value { display: block; }
-        #slowdns-settings-panel .cbi-value-title,
-        #udpcustom-settings-panel .cbi-value-title { width: auto; display: block; margin-bottom: 5px; padding-top: 0; text-align: left; }
-        #udpcustom-settings-panel .cbi-value-field { margin-left: 0 !important; width: 100%; }
-        #udpcustom-settings-panel input[type="text"],
-        #udpcustom-settings-panel input[type="password"],
-        #udpcustom-settings-panel .pw-pass-wrap { max-width: 100%; }
         #cbi-passwall-ssh-main .cbi-value-title { float: none; width: auto; text-align: left; display: block; margin-bottom: 5px; }
         #cbi-passwall-ssh-main .cbi-value-field { margin-left: 0 !important; width: 100%; }
         #cbi-passwall-ssh-main select,
@@ -739,15 +351,12 @@ header_ui.cfgvalue = function()
         .save-apply-wrapper { justify-content: center; }
     }
 
-    .slowdns-fields-view #cbi-passwall-ssh-main-enabled,
-    .slowdns-fields-view #cbi-passwall-ssh-main-selected_profile { display: none !important; }
-
-    .connection-mode-row {
+    .pw-info-strip {
         display: flex;
         align-items: center;
         justify-content: space-between;
         flex-wrap: wrap;
-        gap: 12px;
+        gap: 10px;
         margin: 0 0 14px 0;
         padding: 10px 15px;
         border: 1px solid rgba(128,128,128,.22);
@@ -768,87 +377,36 @@ header_ui.cfgvalue = function()
     }
     .local-ip-label { color: inherit; }
     .local-ip-val { color: #FAAF00; }
-    .connection-mode-center {
+    .active-mode-box {
         flex: 0 0 auto;
         display: flex;
         align-items: center;
         justify-content: center;
-        flex-wrap: wrap;
-        gap: 12px;
-        max-width: 100%;
-    }
-    .connection-mode-spacer {
-        flex: 1 1 0;
-        min-width: 0;
-    }
-    .connection-mode-title {
-        font-weight: bold;
+        gap: 8px;
         font-size: 13px;
-        white-space: nowrap;
+        font-weight: bold;
     }
-    #connection-mode-selector.mode-segmented {
+    .active-mode-badge {
         display: inline-flex;
         align-items: center;
-        flex-wrap: nowrap;
-        width: auto;
-        max-width: 100%;
-        gap: 4px;
-        padding: 4px;
-        border-radius: 8px;
-        background: rgba(128, 128, 128, 0.12);
-        border: 1px solid rgba(128, 128, 128, 0.28);
-        box-sizing: border-box;
-    }
-    #connection-mode-selector .mode-seg-btn {
-        appearance: none;
-        -webkit-appearance: none;
-        flex: 0 0 auto;
-        width: auto;
-        height: auto;
-        min-width: 0;
-        min-height: 0;
-        margin: 0;
-        border: none;
-        background: transparent;
-        color: inherit;
-        opacity: 0.78;
+        padding: 3px 10px;
+        border-radius: 999px;
         font-size: 12px;
         font-weight: 700;
-        letter-spacing: 0.3px;
-        padding: 7px 14px;
-        border-radius: 6px;
-        cursor: pointer;
-        transition: background-color .18s ease, color .18s ease, opacity .18s ease, box-shadow .18s ease;
-        white-space: nowrap;
-        line-height: 1.2;
-        box-sizing: border-box;
+        background: rgba(22, 137, 215, 0.14);
+        color: #1689d7;
+        border: 1px solid rgba(22, 137, 215, 0.35);
     }
-    #connection-mode-selector .mode-seg-btn:hover:not(:disabled):not(.active) {
-        opacity: 1;
-        background: rgba(128, 128, 128, 0.14);
+    .pw-info-spacer {
+        flex: 1 1 0;
+        min-width: 140px;
     }
-    #connection-mode-selector .mode-seg-btn.active {
-        background: #1689d7;
-        color: #ffffff;
-        opacity: 1;
-        box-shadow: 0 1px 4px rgba(0, 0, 0, 0.22);
-    }
-    .connection-mode-row.mode-locked { opacity: .62; }
-    #connection-mode-selector .mode-seg-btn:disabled {
-        cursor: not-allowed;
-        opacity: .65;
-    }
-    @media screen and (max-width: 960px) {
-        .connection-mode-row { flex-direction: column; justify-content: center; text-align: center; }
+
+    @media screen and (max-width: 768px) {
+        .pw-info-strip { flex-direction: column; justify-content: center; text-align: center; }
         .local-ip-box { flex: 0 0 auto; justify-content: center; min-width: 0; }
-        .connection-mode-center { flex: 0 0 auto; min-width: 0; }
-        .connection-mode-spacer { display: none; }
-    }
-    @media screen and (max-width: 480px) {
-        #connection-mode-selector .mode-seg-btn {
-            padding: 6px 10px;
-            font-size: 11px;
-        }
+        .active-mode-box { flex: 0 0 auto; justify-content: center; }
+        .pw-info-spacer { display: none; }
     }
 
     .cbi-map { padding-top: 0 !important; }
@@ -917,7 +475,7 @@ header_ui.cfgvalue = function()
             </div>
 
             <div class="profile-text stats-col-center">
-                <span class="p-name" data-ssh-profile="]=] .. slowdns_html_escape(ssh_profile_name) .. [=[">]=] .. slowdns_html_escape(active_profile) .. [=[</span> :
+                <span class="p-name">]=] .. html_escape(active_profile) .. [=[</span> :
                 <span class="p-status" id="profile-status" style="color:#888;">Checking...</span>
             </div>
 
@@ -933,28 +491,18 @@ header_ui.cfgvalue = function()
             </div>
         </div>
 
-        <!-- Connection Mode -->
-        <div class="connection-mode-row">
+        <!-- Local IP & Active Tunnel Strip (Tunnel Mode Centered) -->
+        <div class="pw-info-strip">
             <div class="local-ip-box">
                 <span class="local-ip-label">Local IP :</span>
-                <span class="local-ip-val" id="local-ip-val">]=] .. slowdns_html_escape(initial_local_ip) .. [=[</span>
+                <span class="local-ip-val" id="local-ip-val">]=] .. html_escape(initial_local_ip) .. [=[</span>
             </div>
-            <div class="connection-mode-center">
-                <span class="connection-mode-title">Connection Mode :</span>
-                <div class="mode-segmented" id="connection-mode-selector" role="group" aria-label="Connection Mode">
-                    <button type="button" class="mode-seg-btn" data-mode="ssh" ]=] ..
-                        (initial_service_locked and 'disabled="disabled"' or '') .. [=[>SSH HTTP</button>
-                    <button type="button" class="mode-seg-btn" data-mode="slowdns" ]=] ..
-                        (initial_service_locked and 'disabled="disabled"' or '') .. [=[>SLOWDNS</button>
-                    <button type="button" class="mode-seg-btn" data-mode="udpcustom" ]=] ..
-                        (initial_service_locked and 'disabled="disabled"' or '') .. [=[>UDP CUSTOM</button>
-                </div>
+            <div class="active-mode-box">
+                <span>Tunnel Mode :</span>
+                <span class="active-mode-badge" id="active-mode-badge">]=] .. html_escape(mode_display_name(active_mode)) .. [=[</span>
             </div>
-            <div class="connection-mode-spacer"></div>
-            <input type="hidden" id="transport-mode-selection"
-                name="transport_mode_selection" value="]=] .. initial_mode .. [=[" />
-            <input type="hidden" id="active-tab-selection"
-                name="active_tab_selection" value="]=] .. (initial_mode == "slowdns" and "slowdns" or (initial_mode == "udpcustom" and "udpcustom" or "main")) .. [=[" />
+            <div class="pw-info-spacer"></div>
+            <input type="hidden" id="active-tab-selection" name="active_tab_selection" value="main" />
         </div>
 
         <!-- TOOLBAR TABS -->
@@ -963,179 +511,9 @@ header_ui.cfgvalue = function()
                 <li id="tab_main" class="active"><a href="javascript:void(0)" onclick="switchTab('main')">Main</a></li>
                 <li id="tab_dns"><a href="javascript:void(0)" onclick="switchTab('dns')">DNS</a></li>
                 <li id="tab_config"><a href="javascript:void(0)" onclick="switchTab('config')">Profile</a></li>
-                <li id="tab_slowdns"><a href="javascript:void(0)" onclick="switchTab('slowdns')">SlowDNS</a></li>
-                <li id="tab_udpcustom"><a href="javascript:void(0)" onclick="switchTab('udpcustom')">UDP Custom</a></li>
                 <li id="tab_update"><a href="javascript:void(0)" onclick="switchTab('update')">App Update</a></li>
                 <li id="tab_log"><a href="javascript:void(0)" onclick="switchTab('log')">Log</a></li>
             </ul>
-        </div>
-
-        <!-- UDP Custom Settings (Full-Width) -->
-        <div id="udpcustom-container" class="pw-udpcustom-card" style="display: none;">
-            <div class="pw-udpcustom-banner">
-                <div>
-                    <div class="pw-udpcustom-title">UDP Custom Configuration</div>
-                    <p class="pw-udpcustom-sub">Configure UDP Custom server, port range, SNI, account credentials, and advanced transport tuning.</p>
-                </div>
-                <span class="pw-udpcustom-badge">UDP Custom</span>
-            </div>
-
-            <div id="udpcustom-settings-panel">
-                <input type="hidden" name="udpcustom_form_submit" value="1" />
-
-                <div class="cbi-value">
-                    <label class="cbi-value-title" for="udpcustom_enabled">Main Switch</label>
-                    <div class="cbi-value-field">
-                        <input type="checkbox" class="cbi-input-checkbox"
-                            id="udpcustom_enabled" name="udpcustom_enabled" value="1"]=] ..
-                            (udp_enabled == "1" and ' checked="checked"' or "") .. [=[ />
-                    </div>
-                </div>
-
-                <div class="pw-udpcustom-divider"></div>
-
-                <div class="cbi-value">
-                    <label class="cbi-value-title" for="udpcustom_server">Server :</label>
-                    <div class="cbi-value-field">
-                        <input type="text" class="cbi-input-text" id="udpcustom_server"
-                            name="udpcustom_server" value="]=] .. uc("server") .. [=["
-                            placeholder="sg.example.com or 104.2.3.4" autocomplete="off" />
-                    </div>
-                </div>
-
-                <div class="cbi-value">
-                    <label class="cbi-value-title" for="udpcustom_ports">Port :</label>
-                    <div class="cbi-value-field">
-                        <input type="text" class="cbi-input-text" id="udpcustom_ports"
-                            name="udpcustom_ports" value="]=] .. uc("ports", "1-65535") .. [=["
-                            placeholder="1-65535" autocomplete="off" />
-                        <div class="cbi-value-description">Single port (e.g. 36712), comma-separated list, or port range such as 1-65535.</div>
-                    </div>
-                </div>
-
-                <div class="cbi-value">
-                    <label class="cbi-value-title" for="udpcustom_sni">SNI :</label>
-                    <div class="cbi-value-field">
-                        <input type="text" class="cbi-input-text" id="udpcustom_sni"
-                            name="udpcustom_sni" value="]=] .. uc("sni") .. [=["
-                            placeholder="Optional - leave blank to use Server" autocomplete="off" />
-                    </div>
-                </div>
-
-                <div class="cbi-value">
-                    <label class="cbi-value-title" for="udpcustom_allow_insecure">Allow Insecure</label>
-                    <div class="cbi-value-field">
-                        <input type="checkbox" class="cbi-input-checkbox"
-                            id="udpcustom_allow_insecure" name="udpcustom_allow_insecure" value="1"]=] ..
-                            (udp_insecure == "1" and ' checked="checked"' or "") .. [=[ />
-                        <div class="cbi-value-description">Skip TLS/QUIC certificate verification (enable only for self-signed certificates).</div>
-                    </div>
-                </div>
-
-                <div class="pw-udpcustom-divider"></div>
-
-                <div class="cbi-value">
-                    <label class="cbi-value-title" for="udpcustom_username">Username :</label>
-                    <div class="cbi-value-field">
-                        <input type="text" class="cbi-input-text" id="udpcustom_username"
-                            name="udpcustom_username" value="]=] .. uc("username") .. [=["
-                            placeholder="UDP Custom username" autocomplete="off" />
-                    </div>
-                </div>
-
-                <div class="cbi-value">
-                    <label class="cbi-value-title" for="udpcustom_password">Password :</label>
-                    <div class="cbi-value-field">
-                        <div class="pw-pass-wrap">
-                            <input type="password" class="cbi-input-text" id="udpcustom_password"
-                                name="udpcustom_password" value="]=] .. uc("password") .. [=[" autocomplete="new-password"
-                                placeholder="Enter password" />
-                            <button type="button" class="pw-pass-toggle" onclick="toggleUdpPassword(this)">Show</button>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- Collapsible Advanced Settings -->
-                <div class="pw-adv-toggle-row">
-                    <button type="button" class="pw-adv-toggle-btn" id="udpcustom-adv-toggle"
-                        onclick="toggleUdpAdvanced()" aria-expanded="false">
-                        <span class="pw-adv-arrow" id="udpcustom-adv-arrow">&#9654;</span>
-                        <span>Advanced Settings</span>
-                    </button>
-                </div>
-
-                <div id="udpcustom-advanced-panel" style="display: none;">
-                    <div class="cbi-value">
-                        <label class="cbi-value-title" for="udpcustom_send_mbps">Upload Limit (Mbps) :</label>
-                        <div class="cbi-value-field">
-                            <input type="text" inputmode="decimal" class="cbi-input-text"
-                                id="udpcustom_send_mbps" name="udpcustom_send_mbps"
-                                value="]=] .. udp_send_mbps .. [=[" placeholder="20" />
-                            <div class="cbi-value-description">Upload bandwidth limit in Mbps. Default: 20 Mbps.</div>
-                        </div>
-                    </div>
-
-                    <div class="cbi-value">
-                        <label class="cbi-value-title" for="udpcustom_recv_mbps">Download Limit (Mbps) :</label>
-                        <div class="cbi-value-field">
-                            <input type="text" inputmode="decimal" class="cbi-input-text"
-                                id="udpcustom_recv_mbps" name="udpcustom_recv_mbps"
-                                value="]=] .. udp_recv_mbps .. [=[" placeholder="15" />
-                            <div class="cbi-value-description">Download bandwidth limit in Mbps. Default: 15 Mbps.</div>
-                        </div>
-                    </div>
-
-                    <div class="cbi-value">
-                        <label class="cbi-value-title" for="udpcustom_receive_window_mib">Stream Receive Window (MiB) :</label>
-                        <div class="cbi-value-field">
-                            <input type="text" inputmode="numeric" pattern="[0-9]*" class="cbi-input-text"
-                                id="udpcustom_receive_window_mib" name="udpcustom_receive_window_mib"
-                                value="]=] .. uc("receive_window_mib", "16") .. [=[" placeholder="16" />
-                            <div class="cbi-value-description">QUIC flow-control limit for each stream carrying a proxied TCP connection. Allowed: 1-16 MiB. Default: 16 MiB.</div>
-                        </div>
-                    </div>
-
-                    <div class="cbi-value">
-                        <label class="cbi-value-title" for="udpcustom_connection_receive_window_mib">Connection Receive Window (MiB) :</label>
-                        <div class="cbi-value-field">
-                            <input type="text" inputmode="numeric" pattern="[0-9]*" class="cbi-input-text"
-                                id="udpcustom_connection_receive_window_mib" name="udpcustom_connection_receive_window_mib"
-                                value="]=] .. uc("connection_receive_window_mib", "40") .. [=[" placeholder="40" />
-                            <div class="cbi-value-description">Aggregate QUIC flow-control limit shared by all streams in this connection. Allowed: 1-64 MiB; must be at least the per-stream window. Default: 40 MiB.</div>
-                        </div>
-                    </div>
-
-                    <div class="cbi-value">
-                        <label class="cbi-value-title" for="udpcustom_udp_idle_timeout_sec">UDP Idle Timeout (sec) :</label>
-                        <div class="cbi-value-field">
-                            <input type="text" inputmode="numeric" pattern="[0-9]*" class="cbi-input-text"
-                                id="udpcustom_udp_idle_timeout_sec" name="udpcustom_udp_idle_timeout_sec"
-                                value="]=] .. uc("udp_idle_timeout_sec", "30") .. [=[" placeholder="30" />
-                            <div class="cbi-value-description">Allowed: 30-300 seconds before closing inactive UDP associations (default: 30).</div>
-                        </div>
-                    </div>
-
-                    <div class="cbi-value">
-                        <label class="cbi-value-title" for="udpcustom_disable_pmtud">Disable PMTUD</label>
-                        <div class="cbi-value-field">
-                            <input type="checkbox" class="cbi-input-checkbox"
-                                id="udpcustom_disable_pmtud" name="udpcustom_disable_pmtud" value="1"]=] ..
-                                (udp_disable_pmtud == "1" and ' checked="checked"' or "") .. [=[ />
-                            <div class="cbi-value-description">Disable Path MTU Discovery on the QUIC UDP socket (enable only if packets stall due to MTU issues).</div>
-                        </div>
-                    </div>
-
-                    <div class="cbi-value">
-                        <label class="cbi-value-title" for="udpcustom_debug_log">Debug Logging</label>
-                        <div class="cbi-value-field">
-                            <input type="checkbox" class="cbi-input-checkbox"
-                                id="udpcustom_debug_log" name="udpcustom_debug_log" value="1"]=] ..
-                                (udp_debug_log == "1" and ' checked="checked"' or "") .. [=[ />
-                            <div class="cbi-value-description">Show detailed UDP Custom diagnostic output in the LuCI Log tab. Keep disabled during normal use.</div>
-                        </div>
-                    </div>
-                </div>
-            </div>
         </div>
 
         <!-- App Update Container -->
@@ -1180,32 +558,36 @@ header_ui.cfgvalue = function()
         const GET_APP_INFO_URL = ']=] .. luci.dispatcher.build_url("admin", "services", "passwall-ssh", "get_app_info") .. [=[';
         const GET_UPDATE_STATUS_URL = ']=] .. luci.dispatcher.build_url("admin", "services", "passwall-ssh", "get_update_status") .. [=[';
         const DO_APP_UPDATE_URL = ']=] .. luci.dispatcher.build_url("admin", "services", "passwall-ssh", "do_app_update") .. [=[';
+        const PROFILE_TYPES = ]=] .. profile_types_json .. [=[;
+		const INITIAL_MODE = ']=] .. active_mode .. [=[';
 
-        window.isFetchingIP = false;
-        var startTimeEpoch = 0;
-        var timerInterval = null;
-        var latestDownloadUrl = "";
-        var updateReady = false;
-        var serviceLocked = ]=] .. (initial_service_locked and "true" or "false") .. [=[;
+     (function applyInitialModeClass() {
+         var root = document.documentElement;
+         root.classList.toggle('pw-mode-not-ssh', INITIAL_MODE !== 'ssh');
+         root.classList.toggle('pw-mode-not-udpcustom', INITIAL_MODE !== 'udpcustom');
+     })();
 
-        window.toggleUdpPassword = function(btn) {
-            var input = document.getElementById('udpcustom_password');
-            if (!input) return;
-            var isHidden = (input.type === 'password');
-            input.type = isHidden ? 'text' : 'password';
-            if (btn) btn.textContent = isHidden ? 'Hide' : 'Show';
-        };
+     window.isFetchingIP = false;
+     var startTimeEpoch = 0;
+     var timerInterval = null;
+     var latestDownloadUrl = "";
+     var updateReady = false;
+     var currentTab = 'main';
+     var isTunnelActive = ]=] .. (initial_service_active and "true" or "false") .. [=[;
+     var runningTunnelMode = INITIAL_MODE;
 
-        window.toggleUdpAdvanced = function() {
-            var panel = document.getElementById('udpcustom-advanced-panel');
-            var btn = document.getElementById('udpcustom-adv-toggle');
-            var arrow = document.getElementById('udpcustom-adv-arrow');
-            if (!panel) return;
-            var isOpen = (panel.style.display !== 'none');
-            panel.style.display = isOpen ? 'none' : 'block';
-            if (btn) btn.setAttribute('aria-expanded', isOpen ? 'false' : 'true');
-            if (arrow) arrow.innerHTML = isOpen ? '&#9654;' : '&#9660;';
-        };
+     function modeLabel(mode) {
+         if (mode === 'slowdns') return 'SlowDNS';
+         if (mode === 'udpcustom') return 'UDP Custom';
+         return 'SSH HTTP / TLS';
+     }
+
+     function updateTunnelModeBadge() {
+         var badge = document.getElementById('active-mode-badge');
+         if (!badge) return;
+         var displayMode = isTunnelActive ? runningTunnelMode : getSelectedProfileType();
+         badge.textContent = modeLabel(displayMode);
+     }
 
         function formatBytes(bytes) {
             bytes = parseInt(bytes);
@@ -1312,6 +694,33 @@ header_ui.cfgvalue = function()
             return el;
         }
 
+        function getSelectedProfileType() {
+            var sel = document.querySelector('#cbi-passwall-ssh-main-selected_profile select');
+            if (!sel) return INITIAL_MODE;
+            if (!sel.value) return 'ssh';
+            var t = PROFILE_TYPES[sel.value];
+            if (t === 'slowdns' || t === 'udpcustom') return t;
+            return 'ssh';
+        }
+
+        function syncProfileModeUI() {
+         var mode = getSelectedProfileType();
+         var root = document.documentElement;
+         root.classList.toggle('pw-mode-not-ssh', mode !== 'ssh');
+         root.classList.toggle('pw-mode-not-udpcustom', mode !== 'udpcustom');
+
+         updateTunnelModeBadge();
+
+         var tabDns = document.getElementById('tab_dns');
+         if (tabDns) {
+             tabDns.style.display = (mode === 'ssh') ? '' : 'none';
+         }
+
+         if (currentTab === 'dns' && mode !== 'ssh') {
+             switchTab('main');
+         }
+		}
+
         function loadAppInfo() {
             fetch(GET_APP_INFO_URL)
                 .then(function(res) { return res.json(); })
@@ -1349,54 +758,17 @@ header_ui.cfgvalue = function()
                 .catch(function(e) { console.log("Failed to load update status"); });
         }
 
-        function selectedTransportMode() {
-            var modeInput = document.getElementById('transport-mode-selection');
-            if (!modeInput) return 'ssh';
-            if (modeInput.value === 'slowdns' || modeInput.value === 'udpcustom') {
-                return modeInput.value;
-            }
-            return 'ssh';
-        }
-
-        function updateModeLock(state, core) {
-            var normalized = String(state || '').toUpperCase();
-            var locked = (
-                normalized === 'STARTING' ||
-                normalized === 'RUNNING' ||
-                normalized === 'CONNECTED' ||
-                normalized === 'STOPPING'
-            ) || core === '1';
-            serviceLocked = !!locked;
-
-            var modeRow = document.querySelector('.connection-mode-row');
-            var buttons = document.querySelectorAll('#connection-mode-selector .mode-seg-btn');
-            Array.prototype.forEach.call(buttons, function(btn) {
-                btn.disabled = serviceLocked;
-                btn.title = serviceLocked
-                    ? 'Stop Passwall-SSH and wait until STOPPED before changing mode.'
-                    : 'Select ' + btn.textContent + ' mode.';
-                btn.setAttribute('aria-disabled', serviceLocked ? 'true' : 'false');
-            });
-            if (modeRow) {
-                modeRow.classList.toggle('mode-locked', serviceLocked);
-            }
-        }
-
         function switchTab(tabName) {
-            var mode = selectedTransportMode();
-            var slowDnsMode = (mode === 'slowdns');
-            var sshMode = (mode === 'ssh');
-            var udpCustomMode = (mode === 'udpcustom');
-            var visibleTabs = slowDnsMode
-                ? ['slowdns', 'update', 'log']
-                : (udpCustomMode
-                    ? ['udpcustom', 'update', 'log']
-                    : ['main', 'dns', 'config', 'update', 'log']);
+            var mode = getSelectedProfileType();
+            var visibleTabs = (mode === 'ssh')
+                ? ['main', 'dns', 'config', 'update', 'log']
+                : ['main', 'config', 'update', 'log'];
 
             if (visibleTabs.indexOf(tabName) === -1) {
-                tabName = slowDnsMode ? 'slowdns' : (udpCustomMode ? 'udpcustom' : 'main');
+                tabName = 'main';
             }
 
+            currentTab = tabName;
             try { sessionStorage.setItem('passwall_active_tab', tabName); } catch (e) {}
 
             var activeTabInput = document.getElementById('active-tab-selection');
@@ -1410,43 +782,7 @@ header_ui.cfgvalue = function()
                 window.location.hash = tabHash;
             }
 
-            var slowDnsPanel = document.getElementById('slowdns-settings-panel');
-            if (slowDnsPanel) {
-                var slowDnsInputs = slowDnsPanel.querySelectorAll('input, select');
-                Array.prototype.forEach.call(slowDnsInputs, function(input) {
-                    input.disabled = !slowDnsMode;
-                });
-            }
-
-            var udpCustomPanel = document.getElementById('udpcustom-settings-panel');
-            if (udpCustomPanel) {
-                var udpInputs = udpCustomPanel.querySelectorAll('input, select');
-                Array.prototype.forEach.call(udpInputs, function(input) {
-                    input.disabled = !udpCustomMode;
-                });
-            }
-
-            var secMain = findSection('marker-main');
-            if (secMain) {
-                var mainInputs = secMain.querySelectorAll('input, select');
-                Array.prototype.forEach.call(mainInputs, function(input) {
-                    if (slowDnsPanel && slowDnsPanel.contains(input)) return;
-                    if (input.id === 'transport-mode-selection') return;
-                    if (input.name === 'transport_mode_selection') return;
-                    input.disabled = !sshMode;
-                });
-            }
-
-            var profileName = document.querySelector('.p-name');
-            if (profileName) {
-                profileName.textContent = slowDnsMode
-                    ? 'SlowDNS'
-                    : (udpCustomMode
-                        ? 'UDP Custom'
-                        : (profileName.getAttribute('data-ssh-profile') || 'No Profile'));
-            }
-
-            ['main', 'dns', 'config', 'slowdns', 'udpcustom', 'update', 'log'].forEach(function(t) {
+            ['main', 'dns', 'config', 'update', 'log'].forEach(function(t) {
                 var tab = document.getElementById('tab_' + t);
                 if (!tab) return;
                 tab.classList.remove('active');
@@ -1456,29 +792,25 @@ header_ui.cfgvalue = function()
             var activeTab = document.getElementById('tab_' + tabName);
             if (activeTab) activeTab.classList.add('active');
 
+            var secMain = findSection('marker-main');
             var secConfig = findSection('marker-config');
-            var secUdpCustom = document.getElementById('udpcustom-container');
             var secLog = document.getElementById('log-container');
             var secUpdate = document.getElementById('update-container');
             var saveWrap = document.querySelector('.save-apply-wrapper');
 
             if (secMain) {
-                var showMainSection = (tabName === 'main' || tabName === 'dns' || tabName === 'slowdns');
+                var showMainSection = (tabName === 'main' || tabName === 'dns');
                 secMain.style.display = showMainSection ? 'block' : 'none';
-                secMain.classList.remove('hide-main-fields', 'hide-dns-fields',
-                                         'hide-slowdns-fields', 'slowdns-fields-view');
+                secMain.classList.remove('hide-main-fields', 'hide-dns-fields');
 
                 if (tabName === 'main') {
-                    secMain.classList.add('hide-dns-fields', 'hide-slowdns-fields');
+                    secMain.classList.add('hide-dns-fields');
                 } else if (tabName === 'dns') {
-                    secMain.classList.add('hide-main-fields', 'hide-slowdns-fields');
-                } else if (tabName === 'slowdns') {
-                    secMain.classList.add('hide-main-fields', 'hide-dns-fields');
+                    secMain.classList.add('hide-main-fields');
                 }
             }
 
-            if (secConfig) secConfig.style.display = (tabName === 'config' && sshMode) ? 'block' : 'none';
-            if (secUdpCustom) secUdpCustom.style.display = (tabName === 'udpcustom' && udpCustomMode) ? 'block' : 'none';
+            if (secConfig) secConfig.style.display = (tabName === 'config') ? 'block' : 'none';
             if (saveWrap) saveWrap.style.display = 'flex';
 
             if (secLog) {
@@ -1491,32 +823,6 @@ header_ui.cfgvalue = function()
                 if (tabName === 'update') loadAppInfo();
             }
         }
-
-        window.switchMode = function(mode) {
-            if (mode !== 'ssh' && mode !== 'slowdns' && mode !== 'udpcustom') return;
-
-            var modeInput = document.getElementById('transport-mode-selection');
-            var buttons = document.querySelectorAll('#connection-mode-selector .mode-seg-btn');
-
-            if (serviceLocked) {
-                var savedMode = selectedTransportMode();
-                Array.prototype.forEach.call(buttons, function(btn) {
-                    btn.classList.toggle('active', btn.getAttribute('data-mode') === savedMode);
-                    btn.setAttribute('aria-pressed', btn.getAttribute('data-mode') === savedMode ? 'true' : 'false');
-                });
-                switchTab(savedMode === 'slowdns' ? 'slowdns' : (savedMode === 'udpcustom' ? 'udpcustom' : 'main'));
-                return;
-            }
-
-            if (modeInput) modeInput.value = mode;
-            Array.prototype.forEach.call(buttons, function(btn) {
-                var isActive = (btn.getAttribute('data-mode') === mode);
-                btn.classList.toggle('active', isActive);
-                btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
-            });
-
-            switchTab(mode === 'slowdns' ? 'slowdns' : (mode === 'udpcustom' ? 'udpcustom' : 'main'));
-        };
 
         window.handleAppUpdate = function() {
             if (!updateReady) return;
@@ -1605,8 +911,19 @@ header_ui.cfgvalue = function()
 
                     if (parts.length >= 1) {
                         updateServiceBadge('status-core', parts[0]);
-                        updateModeLock(parts[10] || '', parts[0]);
-
+						
+					var svcState = String(parts[10] || '').toUpperCase();
+                     isTunnelActive = (
+                         svcState === 'STARTING' ||
+                         svcState === 'RUNNING' ||
+                         svcState === 'CONNECTED' ||
+                         svcState === 'STOPPING'
+                     ) || (parts[0] === '1');
+                     if (parts.length > 12 && parts[12]) {
+                         runningTunnelMode = parts[12];
+                     }
+                     updateTunnelModeBadge();
+						
                         if (parts.length > 11 && parts[11] !== undefined) {
                             var localIpEl = document.getElementById("local-ip-val");
                             if (localIpEl) localIpEl.textContent = parts[11] || "Offline";
@@ -1614,13 +931,7 @@ header_ui.cfgvalue = function()
 
                         if (parts[3]) {
                             var pName = document.querySelector('.p-name');
-                            var curMode = selectedTransportMode();
-                            if (pName) {
-                                pName.setAttribute('data-ssh-profile', parts[3]);
-                                pName.textContent = (curMode === 'slowdns')
-                                    ? 'SlowDNS'
-                                    : (curMode === 'udpcustom' ? 'UDP Custom' : parts[3]);
-                            }
+                            if (pName) pName.textContent = parts[3];
                         }
 
                         var rxVal = (parts.length > 4) ? parseInt(parts[4]) : 0;
@@ -1753,57 +1064,36 @@ header_ui.cfgvalue = function()
             }
         };
 
-        function updateSlowDnsDnsFields() {
-            var resolverInput = document.getElementById('slowdns_DNS_RESOLVER');
-            var resolverHelp = document.getElementById('slowdns-dns-help');
-            var qtypeRow = document.getElementById('slowdns-qtype-row');
-
-            if (qtypeRow) qtypeRow.style.display = '';
-            if (resolverInput) resolverInput.placeholder = '1.1.1.1 or resolver.example:53';
-            if (resolverHelp) resolverHelp.textContent = 'Enter an IPv4 DNS resolver address or hostname. Port 53 is used when omitted.';
-        }
-
-        document.addEventListener('DOMContentLoaded', function() {
-            var initialMode = selectedTransportMode();
-            var requestedTab = '';
-            var tabHashMatch = (window.location.hash || '').match(/^#tab=(main|dns|config|slowdns|udpcustom|update|log)$/);
+        function initPasswallUI() {
+            var requestedTab = 'main';
+            var tabHashMatch = (window.location.hash || '').match(/^#tab=(main|dns|config|update|log)$/);
             if (tabHashMatch) {
                 requestedTab = tabHashMatch[1];
             } else {
-                try { requestedTab = sessionStorage.getItem('passwall_active_tab') || ''; } catch (e) {}
+                try { requestedTab = sessionStorage.getItem('passwall_active_tab') || 'main'; } catch (e) {}
             }
 
-            var modeButtons = document.querySelectorAll('#connection-mode-selector .mode-seg-btn');
-            Array.prototype.forEach.call(modeButtons, function(btn) {
-                btn.addEventListener('click', function() {
-                    if (serviceLocked) {
-                        window.switchMode(selectedTransportMode());
-                        return;
-                    }
-                    window.switchMode(this.getAttribute('data-mode'));
-                });
-            });
-
-            var udpPanel = document.getElementById('udpcustom-settings-panel');
-            if (udpPanel) {
-                udpPanel.addEventListener('keydown', function(e) {
-                    if (e.key === 'Enter' && e.target && e.target.tagName === 'INPUT' &&
-                        e.target.type !== 'button' && e.target.type !== 'submit') {
-                        e.preventDefault();
-                        var btn = document.querySelector('.save-apply-wrapper button');
-                        if (btn) cbi_submit(btn, 'custom_save_apply');
-                    }
-                });
+            var profileSel = document.querySelector('#cbi-passwall-ssh-main-selected_profile select');
+            if (profileSel && profileSel.dataset.pwBound !== '1') {
+                profileSel.dataset.pwBound = '1';
+                profileSel.addEventListener('change', syncProfileModeUI);
+                profileSel.addEventListener('input', syncProfileModeUI);
             }
 
-            window.switchMode(initialMode);
-            if (requestedTab) switchTab(requestedTab);
-            updateSlowDnsDnsFields();
+            syncProfileModeUI();
+            switchTab(requestedTab);
+        }
+
+        document.addEventListener('DOMContentLoaded', function() {
+            initPasswallUI();
             checkServicesLoop();
             window.forceCheckIP();
             startConnTimer();
             checkUpdateStatus();
         });
+
+        window.addEventListener('load', syncProfileModeUI);
+        window.addEventListener('pageshow', initPasswallUI);
 
         setInterval(checkServicesLoop, 3000);
         setInterval(updateLog, 2000);
@@ -1826,8 +1116,15 @@ sel.default = ""
 sel:value("", "-- Select Profile --")
 m.uci:foreach("passwall-ssh", "profile", function(p)
     if p['.name'] then
-        local display_name = p.alias or p['.name']
-        sel:value(p['.name'], display_name)
+        local ptype = p.type
+        local badge = "[SSH]"
+        if ptype == "slowdns" then
+            badge = "[SlowDNS]"
+        elseif ptype == "udpcustom" then
+            badge = "[UDP]"
+        end
+        local display_name = (p.alias and p.alias ~= "") and p.alias or p['.name']
+        sel:value(p['.name'], badge .. " " .. display_name)
     end
 end)
 
@@ -1840,6 +1137,16 @@ allow_insecure = s:option(Flag, "allow_insecure", translate("Allow Insecure"),
     translate("Skip TLS certificate verification when connecting over TLS (enable only for self-signed or mismatched certificates)."))
 allow_insecure.default = "0"
 allow_insecure.rmempty = false
+
+udp_allow_insecure = s:option(Flag, "udp_allow_insecure", translate("Allow Insecure"),
+    translate("Skip TLS/QUIC certificate verification for UDP Custom (enable only for self-signed or mismatched certificates)."))
+udp_allow_insecure.default = "0"
+udp_allow_insecure.rmempty = false
+
+debug_log = s:option(Flag, "debug_log", translate("Debug Logging"),
+    translate("Show detailed UDP Custom diagnostic output in the LuCI Log tab. Keep disabled during normal use."))
+debug_log.default = "0"
+debug_log.rmempty = false
 
 dns_proto = s:option(ListValue, "dns_proto", translate("DNS Protocol"))
 dns_proto:value("UDP", "UDP")
@@ -1868,158 +1175,8 @@ dns_url:value("dns.google/dns-query", "Google")
 dns_url:value("dns.quad9.net/dns-query", "Quad9")
 dns_url.default = "cloudflare-dns.com/dns-query"
 
-local function write_ssh_option_only(option)
-    local original_write = option.write
-    local original_remove = option.remove
-
-    option.write = function(self, section, value)
-        local submitted_mode = luci.http.formvalue("transport_mode_selection")
-        if submitted_mode ~= "ssh" then
-            return
-        end
-
-        local current_value = m.uci:get("passwall-ssh", section, self.option)
-        if current_value ~= nil and tostring(current_value) == tostring(value) then
-            return
-        end
-
-        if original_write then
-            return original_write(self, section, value)
-        end
-    end
-
-    option.remove = function(self, section)
-        local submitted_mode = luci.http.formvalue("transport_mode_selection")
-        if submitted_mode ~= "ssh" then
-            return
-        end
-        if original_remove then
-            return original_remove(self, section)
-        end
-    end
-end
-
-write_ssh_option_only(enabled)
-write_ssh_option_only(sel)
-write_ssh_option_only(hostkey_pin)
-write_ssh_option_only(allow_insecure)
-write_ssh_option_only(dns_proto)
-write_ssh_option_only(dns_ip)
-write_ssh_option_only(dns_url)
-
 -- ==========================================
--- SLOWDNS SETTINGS
--- ==========================================
-slowdns_settings = s:option(DummyValue, "_slowdns_settings")
-slowdns_settings.rawhtml = true
-slowdns_settings.cfgvalue = function()
-    local function sd(option, default)
-        local value = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", option)
-        if value == nil then value = default or "" end
-        return slowdns_html_escape(value)
-    end
-
-    local enabled_value = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", "enabled") or "0"
-    local enabled_checked = enabled_value == "1" and ' checked="checked"' or ""
-    local selected_qtype = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", "Type_DNS") or "AUTO"
-    local selected_dns_resolver = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", "DNS_RESOLVER")
-    if not selected_dns_resolver or selected_dns_resolver == "" or selected_dns_resolver:match("^https?://") then
-        selected_dns_resolver = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", "DNS_UDP_IP") or "1.1.1.1"
-    end
-
-    local function qtype_option(value, label)
-        local selected = selected_qtype == value and ' selected="selected"' or ""
-        return '<option value="' .. value .. '"' .. selected .. '>' .. label .. '</option>'
-    end
-
-    return [=[
-        <div id="slowdns-settings-panel">
-            <input type="hidden" name="slowdns_form_submit" value="1" />
-
-            <div class="cbi-value">
-                <label class="cbi-value-title" for="slowdns_enabled">Main Switch</label>
-                <div class="cbi-value-field">
-                    <input type="checkbox" class="cbi-input-checkbox"
-                        id="slowdns_enabled" name="slowdns_enabled" value="1"]=] ..
-                        enabled_checked .. [=[ />
-                </div>
-            </div>
-
-            <div class="cbi-value">
-                <label class="cbi-value-title" for="slowdns_DNS_RESOLVER">UDP DNS Resolver :</label>
-                <div class="cbi-value-field">
-                    <input type="text" class="cbi-input-text"
-                        id="slowdns_DNS_RESOLVER" name="slowdns_DNS_RESOLVER"
-                        value="]=] .. slowdns_html_escape(selected_dns_resolver) .. [=["
-                        placeholder="1.1.1.1" />
-                    <div class="cbi-value-description" id="slowdns-dns-help">Enter an IPv4 DNS resolver address or hostname. Port 53 is used when omitted.</div>
-                </div>
-            </div>
-
-            <div class="cbi-value" id="slowdns-qtype-row">
-                <label class="cbi-value-title" for="slowdns_Type_DNS">QTYPE :</label>
-                <div class="cbi-value-field">
-                    <select class="cbi-input-select" id="slowdns_Type_DNS" name="slowdns_Type_DNS">
-                        ]=] ..
-                        qtype_option("AUTO", "AUTO") ..
-                        qtype_option("NS", "NS") ..
-                        qtype_option("TXT", "TXT") ..
-                        qtype_option("MX", "MX") ..
-                        qtype_option("CNAME", "CNAME") ..
-                        qtype_option("NULL", "NULL") ..
-                        qtype_option("SRV", "SRV") ..
-                        [=[
-                    </select>
-                </div>
-            </div>
-
-            <div class="cbi-value">
-                <label class="cbi-value-title" for="slowdns_DNSTT_DOMAIN">Name Server :</label>
-                <div class="cbi-value-field">
-                    <input type="text" class="cbi-input-text"
-                        id="slowdns_DNSTT_DOMAIN" name="slowdns_DNSTT_DOMAIN"
-                        value="]=] .. sd("DNSTT_DOMAIN") .. [=["
-                        placeholder="ns-slowdns.example.com" />
-                </div>
-            </div>
-
-            <div class="cbi-value">
-                <label class="cbi-value-title" for="slowdns_DNSTT_SERVER_PUBLIC_KEY">Public Key :</label>
-                <div class="cbi-value-field">
-                    <input type="text" class="cbi-input-text"
-                        id="slowdns_DNSTT_SERVER_PUBLIC_KEY" name="slowdns_DNSTT_SERVER_PUBLIC_KEY"
-                        value="]=] .. sd("DNSTT_SERVER_PUBLIC_KEY") .. [=["
-                        placeholder="/root/server.pub or 64-char hex public key" />
-                </div>
-            </div>
-
-            <div class="cbi-value">
-                <label class="cbi-value-title" for="slowdns_SSH_USERNAME">Username :</label>
-                <div class="cbi-value-field">
-                    <input type="text" class="cbi-input-text"
-                        id="slowdns_SSH_USERNAME" name="slowdns_SSH_USERNAME"
-                        value="]=] .. sd("SSH_USERNAME") .. [=["
-                        placeholder="SSH Username" />
-                </div>
-            </div>
-
-            <div class="cbi-value">
-                <label class="cbi-value-title" for="slowdns_SSH_PASSWORD">Password :</label>
-                <div class="cbi-value-field">
-                    <input type="text" class="cbi-input-text"
-                        id="slowdns_SSH_PASSWORD" name="slowdns_SSH_PASSWORD"
-                        value="]=] .. sd("SSH_PASSWORD") .. [=["
-                        placeholder="SSH Password"
-                        autocomplete="off" />
-                </div>
-            </div>
-
-        </div>
-    ]=]
-end
-
--- ==========================================
--- SECTION CONFIG (Profile List)
+-- SECTION CONFIG (Unified Profile List)
 -- ==========================================
 conf = m:section(TypedSection, "profile", "<span id='marker-config'></span>")
 conf.template = "cbi/tblsection"
@@ -2041,10 +1198,7 @@ function conf.remove(self, section)
     m.uci:commit("passwall-ssh")
 
     if deleted_active and was_enabled == "1" then
-        local mode = m.uci:get("passwall-ssh", "main", "transport_mode") or "ssh"
-        if mode ~= "slowdns" then
-            sys.call("/etc/init.d/passwall-ssh stop >/dev/null 2>&1 &")
-        end
+        sys.call("/etc/init.d/passwall-ssh stop >/dev/null 2>&1 &")
     end
 
     luci.http.redirect(luci.dispatcher.build_url("admin", "services", "passwall-ssh") .. "#tab=config")
@@ -2053,15 +1207,29 @@ end
 conf.extedit = luci.dispatcher.build_url("admin", "services", "passwall-ssh", "edit", "%s")
 
 function conf.create(self, section)
-    local uuid = sys.exec("cat /proc/sys/kernel/random/uuid 2>/dev/null") or "1a2b3c4d"
+    local uuid = sys.exec("cat /proc/sys/kernel/random/uuid 2>/dev/null"):gsub("%s+", "")
+    if uuid == "" then
+        math.randomseed(os.time())
+        uuid = string.format("%04x%04x", os.time() % 65536, math.random(0, 65535))
+    end
     local random_id = "p_" .. string.sub(uuid, 1, 8)
 
-    m.uci:section("passwall-ssh", "profile", random_id)
+    m.uci:section("passwall-ssh", "profile", random_id, {
+        type = "ssh"
+    })
 
     m.uci:save("passwall-ssh")
     m.uci:commit("passwall-ssh")
 
     luci.http.redirect(luci.dispatcher.build_url("admin", "services", "passwall-ssh", "edit", random_id))
+end
+
+type_list = conf:option(DummyValue, "type", "Type")
+function type_list.cfgvalue(self, section)
+    local t = m.uci:get("passwall-ssh", section, "type") or "ssh"
+    if t == "slowdns" then return "SlowDNS" end
+    if t == "udpcustom" then return "UDP Custom" end
+    return "SSH HTTP"
 end
 
 name_list = conf:option(DummyValue, "alias", "Name")
@@ -2070,19 +1238,45 @@ function name_list.cfgvalue(self, section)
 end
 
 host_list = conf:option(DummyValue, "host", "Address")
-host_port_list = conf:option(DummyValue, "host_port", "Port")
-username_list = conf:option(DummyValue, "username", "Username")
+function host_list.cfgvalue(self, section)
+    local t = m.uci:get("passwall-ssh", section, "type") or "ssh"
+    if t == "slowdns" then
+        return m.uci:get("passwall-ssh", section, "dnstt_domain") or "-"
+    elseif t == "udpcustom" then
+        return m.uci:get("passwall-ssh", section, "server") or "-"
+    end
+    return m.uci:get("passwall-ssh", section, "host") or "-"
+end
 
--- Dedicated page-level Save & Apply button (shown on all tabs including Log).
+host_port_list = conf:option(DummyValue, "host_port", "Port / Info")
+function host_port_list.cfgvalue(self, section)
+    local t = m.uci:get("passwall-ssh", section, "type") or "ssh"
+    if t == "slowdns" then
+        return m.uci:get("passwall-ssh", section, "dns_transport") or "UDP"
+    elseif t == "udpcustom" then
+        return m.uci:get("passwall-ssh", section, "ports") or "1-65535"
+    end
+    return m.uci:get("passwall-ssh", section, "host_port") or "-"
+end
+
+username_list = conf:option(DummyValue, "username", "Username")
+function username_list.cfgvalue(self, section)
+    return m.uci:get("passwall-ssh", section, "username") or "-"
+end
+
+-- Dedicated page-level Save & Apply button
 local action_sec = m:section(SimpleSection)
 local save_apply = action_sec:option(DummyValue, "_save_apply")
 save_apply.rawhtml = true
 save_apply.cfgvalue = function()
     return [[
         <div class="save-apply-wrapper">
-            <button type="button" class="cbi-button cbi-button-apply slowdns-save-apply"
+            <button type="button" class="cbi-button cbi-button-apply pw-save-apply"
                 onclick="cbi_submit(this, 'custom_save_apply')">Save &amp; Apply</button>
         </div>
+        <script type="text/javascript">
+            if (typeof syncProfileModeUI === 'function') syncProfileModeUI();
+        </script>
     ]]
 end
 

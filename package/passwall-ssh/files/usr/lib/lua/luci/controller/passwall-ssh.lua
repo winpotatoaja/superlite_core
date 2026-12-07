@@ -35,7 +35,7 @@ local function write_file(path, data)
 end
 
 -- ==========================================
--- HELPER: DETEKSI OS & ARSITEKTUR LENGKAP
+-- HELPER: OS & ARCHITECTURE DETECTION
 -- ==========================================
 local function get_system_info()
     local sys = require "luci.sys"
@@ -111,7 +111,7 @@ function action_get_app_info()
 end
 
 -- ==========================================
--- BACA CACHE UPDATE & AUTO-CHECK DENGAN NOTIF
+-- READ UPDATE CACHE & BACKGROUND AUTO-CHECK
 -- ==========================================
 function action_get_update_status()
     local sys = require "luci.sys"
@@ -163,7 +163,7 @@ function action_get_update_status()
 end
 
 -- ==========================================
--- FUNGSI CHECK UPDATE
+-- BACKGROUND UPDATE CHECK
 -- ==========================================
 function do_background_update_check()
     local sys = require "luci.sys"
@@ -218,28 +218,43 @@ function action_do_app_update()
     local fs = require "nixio.fs"
     local dl_url = luci.http.formvalue("url") or ""
 
-    local is_local_file = (fs.stat(dl_url, "type") == "reg")
+    local is_local_file = (fs.stat(dl_url, "type") == "reg") and not dl_url:match("['\"`$\\;|&<>()]")
     local is_valid_http = dl_url:match("^https?://") and not dl_url:match("[%s\"'`$\\;|&<>()]")
 
     if not is_local_file and not is_valid_http then
         luci.http.prepare_content("application/json")
-        luci.http.write_json({ status = "error", message = "URL update tidak valid" })
+        luci.http.write_json({ status = "error", message = "Invalid update URL" })
         return
     end
 
     local sys_info = get_system_info()
     local ext = sys_info.pkg_ext
 
-    local sh_script = string.format([[#!/bin/sh
-URL='%s'
-EXT='%s'
+    local sh_header = string.format("#!/bin/sh\nURL='%s'\nEXT='%s'\n", dl_url, ext)
+    local sh_body = [===[
 PKG_FILE="/tmp/passwall_update_pkg.${EXT}"
 LOG_FILE="/tmp/etc/passwall-ssh.log"
+META_DIR="/tmp/pw_pkg_meta"
+OPKG_UPD_LOG="/tmp/pw_opkg_upd.log"
+OPKG_INST_LOG="/tmp/pw_opkg_inst.log"
 
+cd / || true
 mkdir -p /tmp/etc
-echo "=== [UPDATE] Memulai Proses Update ===" > "$LOG_FILE"
+echo "=== [UPDATE] Starting Update Process ===" > "$LOG_FILE"
 
-# 1. Download / Copy Package
+cleanup_temp() {
+    rm -rf "$META_DIR"
+    rm -f "$PKG_FILE" "$OPKG_UPD_LOG" "$OPKG_INST_LOG" /tmp/do_pw_update.sh
+}
+
+abort_before_stop() {
+    echo "<font color=\"#FF0000\">$*</font>" >> "$LOG_FILE"
+    rm -f /tmp/passwall-ssh.bak /tmp/passwall-ssh-slowdns.bak
+    cleanup_temp
+    exit 1
+}
+
+# 1. Download / Copy Package (while current network/VPN is still active)
 rm -f /tmp/passwall_update_pkg*
 if [ -f "$URL" ]; then
     cp -f "$URL" "$PKG_FILE"
@@ -249,54 +264,230 @@ else
 fi
 
 if [ ! -s "$PKG_FILE" ]; then
-    echo "ERROR: Download gagal atau file kosong" >> "$LOG_FILE"
-    exit 1
+    abort_before_stop "ERROR: Download failed or package file is empty."
 fi
 
-# 2. Backup Config Settingan & Cek Status Aktif
-echo "Membackup konfigurasi..." >> "$LOG_FILE"
-cp -f /etc/config/passwall-ssh /tmp/passwall-ssh.bak 2>/dev/null
-cp -f /etc/config/passwall-ssh-slowdns /tmp/passwall-ssh-slowdns.bak 2>/dev/null
-cp -f /etc/config/passwall-ssh-udpcustom /tmp/passwall-ssh-udpcustom.bak 2>/dev/null
-ENABLED=$(uci -q get passwall-ssh.main.enabled || echo "0")
-SD_ENABLED=$(uci -q get passwall-ssh-slowdns.SlowDNS.enabled || echo "0")
-UC_ENABLED=$(uci -q get passwall-ssh-udpcustom.udp_custom.enabled || echo "0")
+# 2. Check & Install Missing Dependencies BEFORE stopping running VPN/network
+echo "Checking required dependencies..." >> "$LOG_FILE"
+MISSING_DEPS=""
 
-# 3. Stop Service Lama
-echo "Menghentikan service lama..." >> "$LOG_FILE"
+if [ "$EXT" = "apk" ] || command -v apk >/dev/null 2>&1; then
+    DEPS=$(apk adbdump --format json "$PKG_FILE" 2>/dev/null | /usr/bin/lua -e '
+        local ok, json = pcall(require, "luci.jsonc")
+        if not ok then return end
+        local d = json.parse(io.read("*a") or "")
+        local info = (d and d.info) or (d and d.packages and d.packages[1])
+        if not info then return end
+        local self_prov = {}
+        if type(info.provides) == "table" then
+            for _, p in ipairs(info.provides) do
+                p = tostring(p):gsub("[=<>!~].*$", "")
+                if p ~= "" then self_prov[p] = true end
+            end
+        end
+        if type(info.depends) == "table" then
+            for _, v in ipairs(info.depends) do
+                v = tostring(v):gsub("[=<>!~].*$", "")
+                if v ~= "" and v ~= "libc" and not v:match("^so:libc%.so")
+                   and not self_prov[v] and not v:match("^/") then
+                    print(v)
+                end
+            end
+        end
+    ' 2>/dev/null || true)
+
+    for dep in $DEPS; do
+        if ! apk info -e "$dep" >/dev/null 2>&1 &&
+           ! apk list --installed --providers "$dep" 2>/dev/null | grep -q '\[installed\]'; then
+            MISSING_DEPS="$MISSING_DEPS $dep"
+        fi
+    done
+
+    MISSING_DEPS="${MISSING_DEPS# }"
+    if [ -n "$MISSING_DEPS" ]; then
+        echo "Missing dependencies detected: $MISSING_DEPS" >> "$LOG_FILE"
+        echo "Updating apk repositories (apk update)..." >> "$LOG_FILE"
+        if ! apk update >> "$LOG_FILE" 2>&1; then
+            abort_before_stop "ERROR: apk update failed. Please check your internet connection or repositories. Update aborted."
+        fi
+        echo "Installing missing dependencies ($MISSING_DEPS)..." >> "$LOG_FILE"
+        if ! apk add $MISSING_DEPS >> "$LOG_FILE" 2>&1; then
+            abort_before_stop "ERROR: Failed to install required dependencies ($MISSING_DEPS). Update aborted."
+        fi
+        echo "Dependencies installed successfully." >> "$LOG_FILE"
+    else
+        echo "All required dependencies are already installed." >> "$LOG_FILE"
+    fi
+else
+    opkg_is_installed() {
+        awk -v target="$1" '
+            BEGIN { RS=""; FS="\n" }
+            {
+                pkg=""; prov=""; inst=0;
+                for (i=1; i<=NF; i++) {
+                    if ($i ~ /^Package:[[:space:]]*/) { pkg=$i; sub(/^Package:[[:space:]]*/, "", pkg); }
+                    else if ($i ~ /^Provides:[[:space:]]*/) { prov=$i; sub(/^Provides:[[:space:]]*/, "", prov); }
+                    else if ($i ~ /^Status:.*installed/) { inst=1; }
+                }
+                if (inst) {
+                    if (pkg == target) { found=1; exit }
+                    if (prov != "") {
+                        n = split(prov, a, /[[:space:]]*,[[:space:]]*/);
+                        for (j=1; j<=n; j++) {
+                            if (a[j] == target) { found=1; exit }
+                        }
+                    }
+                }
+            }
+            END { exit !found }
+        ' /usr/lib/opkg/status 2>/dev/null
+    }
+
+    rm -rf "$META_DIR"
+    mkdir -p "$META_DIR"
+    CTRL_MEMBER="$(tar -tzf "$PKG_FILE" 2>/dev/null | grep -E '^(\./)?control\.tar\.gz$' | head -n 1)"
+    DEPS=""
+    if [ -n "$CTRL_MEMBER" ]; then
+        tar -xzf "$PKG_FILE" -C "$META_DIR" "$CTRL_MEMBER" 2>/dev/null || true
+        if [ -f "$META_DIR/$CTRL_MEMBER" ]; then
+            tar -xzf "$META_DIR/$CTRL_MEMBER" -C "$META_DIR" 2>/dev/null || true
+        elif [ -f "$META_DIR/control.tar.gz" ]; then
+            tar -xzf "$META_DIR/control.tar.gz" -C "$META_DIR" 2>/dev/null || true
+        fi
+        if [ -f "$META_DIR/control" ]; then
+            DEPS="$(awk '
+                /^Depends:/ {
+                    sub(/^Depends:[[:space:]]*/, "");
+                    gsub(/\([^)]*\)/, "");
+                    gsub(/,/, " ");
+                    print;
+                    exit;
+                }
+            ' "$META_DIR/control")"
+        fi
+    fi
+    rm -rf "$META_DIR"
+
+    for dep in $DEPS; do
+        case "$dep" in
+            ""|libc|kernel) continue ;;
+        esac
+        if ! opkg_is_installed "$dep"; then
+            MISSING_DEPS="$MISSING_DEPS $dep"
+        fi
+    done
+
+    MISSING_DEPS="${MISSING_DEPS# }"
+    if [ -n "$MISSING_DEPS" ]; then
+        echo "Missing dependencies detected: $MISSING_DEPS" >> "$LOG_FILE"
+        echo "Updating opkg feeds (opkg update)..." >> "$LOG_FILE"
+        opkg update > "$OPKG_UPD_LOG" 2>&1
+        UPD_RC=$?
+        cat "$OPKG_UPD_LOG" >> "$LOG_FILE"
+        UPD_FAILED=0
+        if [ $UPD_RC -ne 0 ] || grep -qE "Failed to download|Collected errors:" "$OPKG_UPD_LOG"; then
+            UPD_FAILED=1
+            echo "<font color=\"#FFA500\">WARNING: opkg update encountered errors. Attempting dependency installation...</font>" >> "$LOG_FILE"
+        fi
+        rm -f "$OPKG_UPD_LOG"
+
+        echo "Installing missing dependencies ($MISSING_DEPS)..." >> "$LOG_FILE"
+        opkg install $MISSING_DEPS > "$OPKG_INST_LOG" 2>&1
+        DEP_RC=$?
+        cat "$OPKG_INST_LOG" >> "$LOG_FILE"
+        if [ $DEP_RC -ne 0 ] || grep -q "Collected errors:" "$OPKG_INST_LOG"; then
+            rm -f "$OPKG_INST_LOG"
+            if [ $UPD_FAILED -eq 1 ]; then
+                abort_before_stop "ERROR: opkg update and dependency installation ($MISSING_DEPS) failed. Check your internet connection or opkg feeds. Update aborted."
+            else
+                abort_before_stop "ERROR: Failed to install required dependencies ($MISSING_DEPS). Update aborted."
+            fi
+        fi
+        rm -f "$OPKG_INST_LOG"
+        echo "Dependencies installed successfully." >> "$LOG_FILE"
+    else
+        echo "All required dependencies are already installed." >> "$LOG_FILE"
+    fi
+fi
+
+# 3. Backup Existing Configuration & Check Active Status
+echo "Backing up configuration..." >> "$LOG_FILE"
+cp -f /etc/config/passwall-ssh /tmp/passwall-ssh.bak 2>/dev/null
+[ -f /etc/config/passwall-ssh-slowdns ] && cp -f /etc/config/passwall-ssh-slowdns /tmp/passwall-ssh-slowdns.bak 2>/dev/null
+ENABLED=$(uci -q get passwall-ssh.main.enabled || echo "0")
+SD_ENABLED=$(uci -q get passwall-ssh-slowdns.SlowDNS.enabled 2>/dev/null || echo "0")
+
+# 4. Stop Running Service
+echo "Stopping running service..." >> "$LOG_FILE"
 if [ -x "/etc/init.d/passwall-ssh" ]; then
     /etc/init.d/passwall-ssh stop >/dev/null 2>&1
     /etc/init.d/firewall restart >/dev/null 2>&1
 fi
 
-sleep 6
+sleep 3
 
-# 4. Install Package
-echo "Mengekstrak dan Menginstal Package..." >> "$LOG_FILE"
-INSTALL_STATUS=0
+# 5. Remove standalone udp-custom package if present to avoid file conflicts
 if [ "$EXT" = "apk" ] || command -v apk >/dev/null 2>&1; then
-    apk add --repositories-file /dev/null --no-network --allow-untrusted --force-overwrite "$PKG_FILE" >> "$LOG_FILE" 2>&1
-    INSTALL_STATUS=$?
+    if apk info -e udp-custom >/dev/null 2>&1; then
+        echo "Removing standalone udp-custom package (now integrated)..." >> "$LOG_FILE"
+        apk del udp-custom >> "$LOG_FILE" 2>&1 || true
+    fi
 else
-    opkg install --force-overwrite "$PKG_FILE" >> "$LOG_FILE" 2>&1
-    INSTALL_STATUS=$?
-fi
-
-if [ $INSTALL_STATUS -ne 0 ]; then
-    if grep -q "Installing file to" "$LOG_FILE"; then
-        echo "Warning: Error pada script post-upgrade apk (127). Diabaikan karena file sukses terinstal." >> "$LOG_FILE"
-        INSTALL_STATUS=0
-    else
-        echo "ERROR: Install gagal dengan kode $INSTALL_STATUS" >> "$LOG_FILE"
-        [ -f /tmp/passwall-ssh.bak ] && cp -f /tmp/passwall-ssh.bak /etc/config/passwall-ssh
-        [ -f /tmp/passwall-ssh-slowdns.bak ] && cp -f /tmp/passwall-ssh-slowdns.bak /etc/config/passwall-ssh-slowdns
-        [ -f /tmp/passwall-ssh-udpcustom.bak ] && cp -f /tmp/passwall-ssh-udpcustom.bak /etc/config/passwall-ssh-udpcustom
-        exit 1
+    if opkg status udp-custom 2>/dev/null | grep -q "Status:.*installed"; then
+        echo "Removing standalone udp-custom package (now integrated)..." >> "$LOG_FILE"
+        opkg remove udp-custom >> "$LOG_FILE" 2>&1 || true
     fi
 fi
 
-# 5. Restore Config & Hapus Notifikasi
-echo "Mengembalikan konfigurasi..." >> "$LOG_FILE"
+# 6. Install Package Offline
+echo "Extracting and installing package offline..." >> "$LOG_FILE"
+INSTALL_STATUS=0
+if [ "$EXT" = "apk" ] || command -v apk >/dev/null 2>&1; then
+    APK_OPTS="--repositories-file /dev/null --no-network --allow-untrusted --force-overwrite"
+    if apk add --help 2>&1 | grep -q -- "--force-no-chroot"; then
+        APK_OPTS="$APK_OPTS --force-no-chroot"
+    fi
+    apk add $APK_OPTS "$PKG_FILE" >> "$LOG_FILE" 2>&1
+    INSTALL_STATUS=$?
+    if [ $INSTALL_STATUS -ne 0 ] && grep -q "Installing file to" "$LOG_FILE"; then
+        echo "Warning: apk post-upgrade script returned error ($INSTALL_STATUS); ignored because files were installed successfully." >> "$LOG_FILE"
+        INSTALL_STATUS=0
+    fi
+else
+    opkg install --force-overwrite "$PKG_FILE" > "$OPKG_INST_LOG" 2>&1
+    INSTALL_STATUS=$?
+    cat "$OPKG_INST_LOG" >> "$LOG_FILE"
+    if grep -q "Collected errors:" "$OPKG_INST_LOG"; then
+        INSTALL_STATUS=1
+    fi
+    rm -f "$OPKG_INST_LOG"
+fi
+
+if [ $INSTALL_STATUS -ne 0 ]; then
+    echo "<font color=\"#FF0000\">ERROR: Offline package installation failed (exit code $INSTALL_STATUS).</font>" >> "$LOG_FILE"
+    [ -f /tmp/passwall-ssh.bak ] && cp -f /tmp/passwall-ssh.bak /etc/config/passwall-ssh
+    [ -f /tmp/passwall-ssh-slowdns.bak ] && cp -f /tmp/passwall-ssh-slowdns.bak /etc/config/passwall-ssh-slowdns
+    rm -f /tmp/passwall-ssh.bak /tmp/passwall-ssh-slowdns.bak
+    cleanup_temp
+    if { [ "$ENABLED" = "1" ] || [ "$SD_ENABLED" = "1" ]; } && [ -x "/etc/init.d/passwall-ssh" ]; then
+        echo "Update failed. Restarting previous service..." >> "$LOG_FILE"
+        /etc/init.d/passwall-ssh restart >/dev/null 2>&1 &
+    fi
+    exit 1
+fi
+
+# 7. Apply new init.d script if apk/opkg saved it as .apk-new / -opkg
+if [ -f /etc/init.d/passwall-ssh.apk-new ]; then
+    mv -f /etc/init.d/passwall-ssh.apk-new /etc/init.d/passwall-ssh
+    chmod +x /etc/init.d/passwall-ssh
+fi
+if [ -f /etc/init.d/passwall-ssh-opkg ]; then
+    mv -f /etc/init.d/passwall-ssh-opkg /etc/init.d/passwall-ssh
+    chmod +x /etc/init.d/passwall-ssh
+fi
+
+# 8. Restore Configuration & Migrate to Unified Profile Format
+echo "Restoring and migrating configuration..." >> "$LOG_FILE"
 if [ -f /tmp/passwall-ssh.bak ]; then
     cp -f /tmp/passwall-ssh.bak /etc/config/passwall-ssh
     rm -f /tmp/passwall-ssh.bak
@@ -305,36 +496,38 @@ if [ -f /tmp/passwall-ssh-slowdns.bak ]; then
     cp -f /tmp/passwall-ssh-slowdns.bak /etc/config/passwall-ssh-slowdns
     rm -f /tmp/passwall-ssh-slowdns.bak
 fi
-if [ -f /tmp/passwall-ssh-udpcustom.bak ]; then
-    cp -f /tmp/passwall-ssh-udpcustom.bak /etc/config/passwall-ssh-udpcustom
-    rm -f /tmp/passwall-ssh-udpcustom.bak
+
+if [ -x /usr/share/passwall-ssh/migrate-config.sh ]; then
+    sh /usr/share/passwall-ssh/migrate-config.sh >> "$LOG_FILE" 2>&1 || true
 fi
 
-# Menghapus file cache status notifikasi supaya tombol menghilang
+ENABLED=$(uci -q get passwall-ssh.main.enabled || echo "0")
 rm -f /etc/passwall-ssh_update.json
 
-# 6. Bersihkan cache
-rm -f "$PKG_FILE" /tmp/do_pw_update.sh /etc/config/passwall-ssh-opkg /etc/config/passwall-ssh.apk-new /etc/config/passwall-ssh-slowdns.apk-new /etc/config/passwall-ssh-udpcustom-opkg /etc/config/passwall-ssh-udpcustom.apk-new
+# 9. Clean up caches & leftover package config files
+rm -f /etc/config/passwall-ssh-opkg /etc/config/passwall-ssh.apk-new \
+    /etc/config/passwall-ssh-slowdns-opkg /etc/config/passwall-ssh-slowdns.apk-new
+cleanup_temp
 rm -rf /tmp/luci-indexcache /tmp/luci-modulecache /tmp/luci-indexcache.*
 
-# 7. Start kembali jika sebelumnya aktif
-if { [ "$ENABLED" = "1" ] || [ "$SD_ENABLED" = "1" ] || [ "$UC_ENABLED" = "1" ]; } && [ -x "/etc/init.d/passwall-ssh" ]; then
-    echo "Menjalankan ulang service..." >> "$LOG_FILE"
+# 10. Restart service if it was previously enabled
+if { [ "$ENABLED" = "1" ] || [ "$SD_ENABLED" = "1" ]; } && [ -x "/etc/init.d/passwall-ssh" ]; then
+    echo "Restarting service..." >> "$LOG_FILE"
     /etc/init.d/passwall-ssh enable >/dev/null 2>&1
     /etc/init.d/passwall-ssh restart >/dev/null 2>&1 &
 fi
 
-echo "=== [UPDATE] Berhasil Diselesaikan ===" >> "$LOG_FILE"
+echo "=== [UPDATE] Update Completed Successfully ===" >> "$LOG_FILE"
 exit 0
-]], dl_url, ext)
+]===]
 
     local f = io.open("/tmp/do_pw_update.sh", "w")
     if f then
-        f:write(sh_script)
+        f:write(sh_header .. sh_body)
         f:close()
     else
         luci.http.prepare_content("application/json")
-        luci.http.write_json({ status = "error", message = "Gagal membuat script update" })
+        luci.http.write_json({ status = "error", message = "Failed to create update script" })
         return
     end
 
@@ -344,7 +537,7 @@ exit 0
     if ret == 0 then
         luci.http.write_json({ status = "success" })
     else
-        luci.http.write_json({ status = "error", message = "Update gagal. Silahkan periksa Log." })
+        luci.http.write_json({ status = "error", message = "Update failed. Please check the Log tab." })
     end
 end
 
@@ -353,17 +546,12 @@ function action_check_services()
     local fs = require "nixio.fs"
     local uci = require "luci.model.uci".cursor()
 
-    local active_mode = uci:get("passwall-ssh", "main", "transport_mode") or "ssh"
+    local active_profile_id = uci:get("passwall-ssh", "main", "selected_profile")
+    local active_mode = "ssh"
     local active_profile = "No Profile"
-    if active_mode == "slowdns" then
-        active_profile = "SlowDNS"
-    elseif active_mode == "udpcustom" then
-        active_profile = "UDP Custom"
-    else
-        local active_profile_id = uci:get("passwall-ssh", "main", "selected_profile")
-        if active_profile_id and active_profile_id ~= "" then
-            active_profile = uci:get("passwall-ssh", active_profile_id, "alias") or active_profile_id
-        end
+    if active_profile_id and active_profile_id ~= "" and uci:get("passwall-ssh", active_profile_id) then
+        active_mode = uci:get("passwall-ssh", active_profile_id, "type") or "ssh"
+        active_profile = uci:get("passwall-ssh", active_profile_id, "alias") or active_profile_id
     end
 
     sys.exec("mkdir -p /tmp/state/passwall-ssh")
@@ -375,14 +563,27 @@ function action_check_services()
         else
             core_pid = sys.exec("pidof udp-custom 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
         end
+    elseif core_pid == "" and active_mode == "slowdns" then
+        core_pid = sys.exec("pidof dnstt-client 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
+        if core_pid == "" then
+            local sd_pid = read_file("/var/run/passwall-ssh-slowdns.pid")
+            if sd_pid:match("^%d+$") and fs.stat("/proc/" .. sd_pid, "type") == "dir" then
+                core_pid = sd_pid
+            end
+        end
     end
+
     local tun_pid = sys.exec("pidof badvpn-tun2socks 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
     if tun_pid == "" then
         local t_pid = read_file("/var/run/passwall-ssh-tun2socks.pid")
+        if t_pid == "" then
+            t_pid = read_file("/var/run/passwall-ssh-slowdns/tun2socks.pid")
+        end
         if t_pid:match("^%d+$") and fs.stat("/proc/" .. t_pid, "type") == "dir" then
             tun_pid = t_pid
         end
     end
+
     local iface = "tun0"
     local iface_up = sys.call("ip link show tun0 >/dev/null 2>&1") == 0
     local core = (core_pid ~= "" and tun_pid ~= "" and iface_up) and "1" or "0"
@@ -463,7 +664,7 @@ function action_check_services()
 
     local local_ip_info = get_local_ip_info(sys):gsub(",", "")
     luci.http.prepare_content("text/plain")
-    luci.http.write(core .. ",0,0," .. active_profile .. "," .. rx .. "," .. tx .. "," .. start_time .. "," .. last_conn .. "," .. last_rx .. "," .. last_tx .. "," .. service_state .. "," .. local_ip_info)
+    luci.http.write(core .. ",0,0," .. active_profile .. "," .. rx .. "," .. tx .. "," .. start_time .. "," .. last_conn .. "," .. last_rx .. "," .. last_tx .. "," .. service_state .. "," .. local_ip_info .. "," .. active_mode)
 end
 
 function action_check_conn()
@@ -508,8 +709,10 @@ function action_get_log()
     end
 
     local uci = require("luci.model.uci").cursor()
-    local debug_log = uci:get("passwall-ssh-udpcustom", "udp_custom", "debug_log") or "0"
-    if debug_log == "1" then
+    local active_id = uci:get("passwall-ssh", "main", "selected_profile") or ""
+    local active_mode = (active_id ~= "") and (uci:get("passwall-ssh", active_id, "type") or "ssh") or "ssh"
+    local debug_log = uci:get("passwall-ssh", "main", "debug_log") or "0"
+    if debug_log == "1" and active_mode == "udpcustom" then
         local corelog = io.open("/var/run/passwall-ssh-udpcustom/udp-custom.log", "r")
         if corelog then
             local lines = {}

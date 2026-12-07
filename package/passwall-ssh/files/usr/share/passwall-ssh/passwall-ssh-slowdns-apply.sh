@@ -1,8 +1,8 @@
 #!/bin/sh
-# Validate SlowDNS settings directly from the dedicated UCI package.
+# Validate SlowDNS settings from the selected unified profile in passwall-ssh.
 
-UCI_PACKAGE="passwall-ssh-slowdns"
-UCI_SECTION="SlowDNS"
+UCI_PACKAGE="passwall-ssh"
+UCI_SECTION=""
 LOG="/tmp/etc/passwall-ssh.log"
 
 log_error() {
@@ -35,62 +35,131 @@ main() {
         return 1
     }
 
-    SLOWDNS_ENABLED=$(uci_value enabled)
-    DNS_RESOLVER=$(uci_value DNS_RESOLVER)
-    DNS_UDP_IP=$(uci_value DNS_UDP_IP)
-    DNS_QTYPE=$(uci_value Type_DNS)
-    DNSTT_DOMAIN=$(uci_value DNSTT_DOMAIN)
-    DNSTT_SERVER_PUBLIC_KEY=$(uci_value DNSTT_SERVER_PUBLIC_KEY)
-    SSH_USERNAME=$(uci_value SSH_USERNAME)
-    SSH_PASSWORD=$(uci_value SSH_PASSWORD)
-
+    SLOWDNS_ENABLED=$(uci -q get "$UCI_PACKAGE.main.enabled" 2>/dev/null)
     [ "$SLOWDNS_ENABLED" = "1" ] || {
-        log_error "SlowDNS is disabled in the main settings."
+        log_error "Passwall-SSH is disabled in the main settings."
         return 1
     }
 
-    [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="$DNS_UDP_IP"
+    UCI_SECTION=$(uci -q get "$UCI_PACKAGE.main.selected_profile" 2>/dev/null)
+    if [ -z "$UCI_SECTION" ] || ! uci -q show "$UCI_PACKAGE.$UCI_SECTION" >/dev/null 2>&1; then
+        log_error "No valid SlowDNS profile is selected."
+        return 1
+    fi
+
+    PROFILE_TYPE=$(uci_value type)
+    [ "$PROFILE_TYPE" = "slowdns" ] || {
+        log_error "Selected profile '$UCI_SECTION' is not a SlowDNS profile."
+        return 1
+    }
+
+    DNS_TRANSPORT=$(uci_value dns_transport)
+    DNS_RESOLVER=$(uci_value dns_resolver)
+    DNS_QTYPE=$(uci_value type_dns)
+    DNSTT_DOMAIN=$(uci_value dnstt_domain)
+    DNSTT_SERVER_PUBLIC_KEY=$(uci_value dnstt_server_public_key)
+    SSH_USERNAME=$(uci_value username)
+    SSH_PASSWORD=$(uci_value password)
+
+    [ -n "$DNS_TRANSPORT" ] || DNS_TRANSPORT="UDP"
+    DNS_TRANSPORT=$(printf '%s' "$DNS_TRANSPORT" | tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="1.1.1.1"
-    case "$DNS_RESOLVER" in
-        *:*)
-            DNS_HOST=${DNS_RESOLVER%:*}
-            DNS_PORT=${DNS_RESOLVER##*:}
-            ;;
-        *)
-            DNS_HOST="$DNS_RESOLVER"
-            DNS_PORT="53"
-            ;;
-    esac
-    host_ok "$DNS_HOST" || {
-        log_error "The UDP DNS resolver must be an IPv4 address or hostname (optionally followed by :port)."
-        return 1
-    }
-    valid_port "$DNS_PORT" || {
-        log_error "The UDP DNS port must be between 1 and 65535."
-        return 1
-    }
 
-    [ -n "$DNS_QTYPE" ] || DNS_QTYPE="AUTO"
-    case "$DNS_QTYPE" in
-        AUTO|Auto|auto) DNS_QTYPE="AUTO" ;;
-        NS|ns) DNS_QTYPE="NS" ;;
-        TXT|txt) DNS_QTYPE="TXT" ;;
-        MX|mx) DNS_QTYPE="MX" ;;
-        CNAME|cname) DNS_QTYPE="CNAME" ;;
-        NULL|null) DNS_QTYPE="NULL" ;;
-        SRV|srv) DNS_QTYPE="SRV" ;;
+    case "$DNS_TRANSPORT" in
+        UDP)
+            case "$DNS_RESOLVER" in
+                *:*)
+                    DNS_HOST=${DNS_RESOLVER%:*}
+                    DNS_PORT=${DNS_RESOLVER##*:}
+                    ;;
+                *)
+                    DNS_HOST="$DNS_RESOLVER"
+                    DNS_PORT="53"
+                    ;;
+            esac
+            host_ok "$DNS_HOST" || {
+                log_error "The UDP DNS resolver must be a valid IPv4 address or hostname (optionally followed by :port)."
+                return 1
+            }
+            valid_port "$DNS_PORT" || {
+                log_error "The UDP DNS port must be between 1 and 65535."
+                return 1
+            }
+            [ -n "$DNS_QTYPE" ] || DNS_QTYPE="AUTO"
+            case "$DNS_QTYPE" in
+                AUTO|Auto|auto) DNS_QTYPE="auto" ;;
+                NS|ns) DNS_QTYPE="ns" ;;
+                TXT|txt) DNS_QTYPE="txt" ;;
+                MX|mx) DNS_QTYPE="mx" ;;
+                CNAME|cname) DNS_QTYPE="cname" ;;
+                NULL|null) DNS_QTYPE="null" ;;
+                SRV|srv) DNS_QTYPE="srv" ;;
+                *)
+                    log_error "Unsupported QTYPE: $DNS_QTYPE. Choose AUTO, NS, TXT, MX, CNAME, NULL, or SRV."
+                    return 1
+                    ;;
+            esac
+            ;;
+        DOH)
+            case "$DNS_RESOLVER" in
+                https://*) ;;
+                *)
+                    log_error "The DoH resolver must be a complete HTTPS URL, for example https://cloudflare-dns.com/dns-query."
+                    return 1
+                    ;;
+            esac
+            DNS_AUTHORITY=${DNS_RESOLVER#https://}
+            DNS_AUTHORITY=${DNS_AUTHORITY%%/*}
+            DNS_AUTHORITY=${DNS_AUTHORITY%%\?*}
+            DNS_AUTHORITY=${DNS_AUTHORITY%%#*}
+            DNS_HOST=${DNS_AUTHORITY%%:*}
+            host_ok "$DNS_HOST" || {
+                log_error "The DoH URL contains an empty or invalid hostname."
+                return 1
+            }
+            case "$DNS_AUTHORITY" in
+                *:*)
+                    DNS_PORT=${DNS_AUTHORITY##*:}
+                    valid_port "$DNS_PORT" || {
+                        log_error "The port in the DoH URL must be between 1 and 65535."
+                        return 1
+                    }
+                    ;;
+            esac
+            ;;
+        DOT)
+            case "$DNS_RESOLVER" in
+                *:*)
+                    DNS_HOST=${DNS_RESOLVER%:*}
+                    DNS_PORT=${DNS_RESOLVER##*:}
+                    ;;
+                *)
+                    DNS_HOST="$DNS_RESOLVER"
+                    DNS_PORT="853"
+                    DNS_RESOLVER="$DNS_HOST:853"
+                    ;;
+            esac
+            host_ok "$DNS_HOST" || {
+                log_error "The DoT resolver must be a hostname or IPv4 address (optionally followed by :853)."
+                return 1
+            }
+            valid_port "$DNS_PORT" || {
+                log_error "The DoT port must be between 1 and 65535."
+                return 1
+            }
+            ;;
         *)
-            log_error "Unsupported QTYPE: $DNS_QTYPE. Choose AUTO, NS, TXT, MX, CNAME, NULL, or SRV."
+            log_error "DNS transport '$DNS_TRANSPORT' is not supported. Choose UDP, DoH, or DoT."
             return 1
             ;;
     esac
 
-    [ -n "$DNSTT_DOMAIN" ] || {
-        log_error "Name Server (DNSTT domain) is required."
+[ -n "$DNSTT_DOMAIN" ] || {
+        log_error "Name Server (SlowDNS domain) is required."
         return 1
     }
     printf '%s\n' "$DNSTT_DOMAIN" | grep -qE '^[A-Za-z0-9.-]+$' || {
-        log_error "The Name Server (DNSTT domain) contains invalid characters."
+        log_error "The Name Server (SlowDNS domain) contains invalid characters."
         return 1
     }
 

@@ -45,18 +45,8 @@ if [ -f /etc/config/passwall-ssh-slowdns ]; then
     OLD_SD_EN="$(uci -q get passwall-ssh-slowdns.SlowDNS.enabled 2>/dev/null)"
 
     SD_TRANS="$(uci -q get passwall-ssh-slowdns.SlowDNS.DNS_TRANSPORT 2>/dev/null)"
-    SD_UDP_RES="$(uci -q get passwall-ssh-slowdns.SlowDNS.DNS_UDP_IP 2>/dev/null)"
     SD_RES="$(uci -q get passwall-ssh-slowdns.SlowDNS.DNS_RESOLVER 2>/dev/null)"
-    case "$SD_TRANS" in
-        ""|UDP|udp)
-            case "$SD_RES" in
-                https://*|http://*) SD_RES="$SD_UDP_RES" ;;
-            esac
-            ;;
-        *)
-            SD_RES="$SD_UDP_RES"
-            ;;
-    esac
+    [ -n "$SD_RES" ] || SD_RES="$(uci -q get passwall-ssh-slowdns.SlowDNS.DNS_UDP_IP 2>/dev/null)"
     [ -n "$SD_RES" ] || SD_RES='1.1.1.1'
     SD_QTYPE="$(uci -q get passwall-ssh-slowdns.SlowDNS.Type_DNS 2>/dev/null)"
     [ -n "$SD_QTYPE" ] || SD_QTYPE='AUTO'
@@ -64,6 +54,12 @@ if [ -f /etc/config/passwall-ssh-slowdns ]; then
     SD_PUB="$(uci -q get passwall-ssh-slowdns.SlowDNS.DNSTT_SERVER_PUBLIC_KEY 2>/dev/null)"
     SD_USER="$(uci -q get passwall-ssh-slowdns.SlowDNS.SSH_USERNAME 2>/dev/null)"
     SD_PASS="$(uci -q get passwall-ssh-slowdns.SlowDNS.SSH_PASSWORD 2>/dev/null)"
+
+    case "$SD_TRANS" in
+        DoH|DOH|doh) SD_TRANS="DoH" ;;
+        DoT|DOT|dot) SD_TRANS="DoT" ;;
+        *) SD_TRANS="UDP" ;;
+    esac
 
     # Migrasi tetap dijalankan walau enabled='0' asalkan minimal salah satu field
     # SlowDNS (domain / pubkey / username / password) sudah pernah diisi (bukan 'xxx')
@@ -83,6 +79,7 @@ if [ -f /etc/config/passwall-ssh-slowdns ]; then
             uci -q set "passwall-ssh.$SD_PROF_ID=profile"
             uci -q set "passwall-ssh.$SD_PROF_ID.type=slowdns"
             uci -q set "passwall-ssh.$SD_PROF_ID.alias=SlowDNS"
+            uci -q set "passwall-ssh.$SD_PROF_ID.dns_transport=$SD_TRANS"
             uci -q set "passwall-ssh.$SD_PROF_ID.dns_resolver=$SD_RES"
             uci -q set "passwall-ssh.$SD_PROF_ID.type_dns=$SD_QTYPE"
             is_filled "$SD_DOM" && uci -q set "passwall-ssh.$SD_PROF_ID.dnstt_domain=$SD_DOM"
@@ -114,36 +111,6 @@ if [ -f /etc/config/passwall-ssh-slowdns ]; then
     rm -f /etc/config/passwall-ssh-slowdns /etc/config/passwall-ssh-slowdns-opkg /etc/config/passwall-ssh-slowdns.apk-new
     MIGRATED=1
 fi
-
-# 4. Normalize existing unified SlowDNS profiles to UDP-only settings.
-for sec in $(uci -q show passwall-ssh 2>/dev/null | sed -n 's/^passwall-ssh\.\([^.=]*\)=profile$/\1/p'); do
-    [ "$(uci -q get "passwall-ssh.$sec.type" 2>/dev/null)" = "slowdns" ] || continue
-
-    OLD_TRANSPORT="$(uci -q get "passwall-ssh.$sec.dns_transport" 2>/dev/null)"
-    RESOLVER="$(uci -q get "passwall-ssh.$sec.dns_resolver" 2>/dev/null)"
-    UDP_RESOLVER="$(uci -q get "passwall-ssh.$sec.DNS_UDP_IP" 2>/dev/null)"
-
-    case "$OLD_TRANSPORT" in
-        ""|UDP|udp)
-            case "$RESOLVER" in
-                https://*|http://*) RESOLVER="$UDP_RESOLVER" ;;
-            esac
-            ;;
-        *)
-            RESOLVER="$UDP_RESOLVER"
-            ;;
-    esac
-    [ -n "$RESOLVER" ] || RESOLVER="1.1.1.1"
-
-    if [ "$RESOLVER" != "$(uci -q get "passwall-ssh.$sec.dns_resolver" 2>/dev/null)" ]; then
-        uci -q set "passwall-ssh.$sec.dns_resolver=$RESOLVER"
-        MIGRATED=1
-    fi
-    if [ -n "$OLD_TRANSPORT" ]; then
-        uci -q delete "passwall-ssh.$sec.dns_transport"
-        MIGRATED=1
-    fi
-done
 
 if [ "$MIGRATED" = "1" ]; then
     uci -q commit passwall-ssh

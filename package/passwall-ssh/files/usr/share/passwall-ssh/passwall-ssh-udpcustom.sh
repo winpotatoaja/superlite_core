@@ -1,8 +1,8 @@
 #!/bin/sh
 set -eu
 
-UCI_PACKAGE="passwall-ssh-udpcustom"
-UCI_SECTION="udp_custom"
+UCI_PACKAGE="passwall-ssh"
+UCI_SECTION="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null || true)"
 UDP_BIN="/usr/bin/udp-custom"
 ROUTING_SCRIPT="/usr/share/passwall-ssh/passwall-ssh.sh"
 RUN_DIR="/var/run/passwall-ssh-udpcustom"
@@ -23,7 +23,7 @@ STOPPING=0
 SERVER=""
 PORTS=""
 SNI=""
-ALLOW_INSECURE=""
+ALLOW_INSECURE=$(uci -q get "$UCI_PACKAGE.main.udp_allow_insecure" 2>/dev/null || true)
 USERNAME=""
 PASSWORD=""
 SEND_BPS=""
@@ -43,6 +43,11 @@ log() {
 
 log_error() {
     printf '<font color="#FF5555">[%s] UDP Custom ERROR: %s</font>\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
+}
+
+log_hint() {
+    printf '<font color="#FFA500">[%s] UDP Custom HINT: %s</font>\n' \
         "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
 }
 
@@ -196,6 +201,26 @@ append_core_log_tail() {
     done || true
 }
 
+diagnose_core_failure() {
+    [ -s "$CORE_LOG" ] || return 0
+
+    if grep -Eiq 'ERR_CRYPTO|certificate|x509|verify failed|unknown ca|self[- ]signed|handshake_failure|bad_certificate|tls:' "$CORE_LOG" 2>/dev/null; then
+        if [ "$ALLOW_INSECURE" != "true" ]; then
+            log_hint "TLS/QUIC certificate verification failed. Please enable 'Allow Insecure' in the Main tab or verify your SNI configuration."
+        else
+            log_hint "TLS/QUIC handshake failed despite 'Allow Insecure' being enabled. Please verify your Server, Port, and SNI settings."
+        fi
+        return 0
+    fi
+
+    if grep -Eiq 'authentication failed|auth failed|unauthorized|invalid username|wrong password|invalid password' "$CORE_LOG" 2>/dev/null; then
+        log_hint "Server authentication failed. Please verify the Username and Password in your UDP Custom profile."
+        return 0
+    fi
+
+    return 0
+}
+
 stop_core() {
     if [ ! -f "$PID_FILE" ]; then
         rm -f "$CONFIG_FILE" "$SERVER_IPS_FILE"
@@ -236,15 +261,28 @@ write_runtime_config() {
         return 1
     }
 
+    UCI_SECTION=$(uci -q get "$UCI_PACKAGE.main.selected_profile" 2>/dev/null || true)
+    if [ -z "$UCI_SECTION" ] || ! uci -q show "$UCI_PACKAGE.$UCI_SECTION" >/dev/null 2>&1; then
+        log_error "No valid UDP Custom profile is selected."
+        return 1
+    fi
+
+    _ptype=$(uci_value type)
+    if [ "$_ptype" != "udpcustom" ]; then
+        log_error "Selected profile '$UCI_SECTION' is not a UDP Custom profile."
+        return 1
+    fi
+
     SERVER=$(uci_value server)
     PORTS=$(uci_value ports)
-    SNI=$(uci_value sni)
-    ALLOW_INSECURE=$(uci_value allow_insecure)
+    SNI=$(uci_value uc_sni)
+    [ -n "$SNI" ] || SNI=$(uci_value sni)
+    ALLOW_INSECURE=$(uci -q get "$UCI_PACKAGE.main.allow_insecure" 2>/dev/null || true)
     USERNAME=$(uci_value username)
     PASSWORD=$(uci_value password)
     SEND_BPS=$(uci_value send_bps)
     RECV_BPS=$(uci_value recv_bps)
-    DEBUG_LOG=$(uci_value debug_log)
+    DEBUG_LOG=$(uci -q get "$UCI_PACKAGE.main.debug_log" 2>/dev/null || true)
     RECEIVE_WINDOW_MIB=$(uci_value receive_window_mib)
     CONNECTION_RECEIVE_WINDOW_MIB=$(uci_value connection_receive_window_mib)
     UDP_IDLE_TIMEOUT_SEC=$(uci_value udp_idle_timeout_sec)
@@ -405,6 +443,7 @@ start_core_and_routing() {
         if ! pid_running "$_pid"; then
             log_error "Core exited during startup."
             append_core_log_tail
+            diagnose_core_failure
             rm -f "$PID_FILE"
             return 1
         fi
@@ -424,6 +463,7 @@ start_core_and_routing() {
     if [ "$_socks_ready" != "1" ]; then
         log_error "Timed out waiting for local SOCKS5 listener $SOCKS_ADDR."
         append_core_log_tail
+        diagnose_core_failure
         stop_core
         return 1
     fi
@@ -452,12 +492,18 @@ supervise_loop() {
 
     _retries=0
     while [ "$STOPPING" = "0" ]; do
-        _en=$(uci_value enabled)
-        if [ "$_en" != "1" ]; then
+        _en=$(uci -q get "$UCI_PACKAGE.main.enabled" 2>/dev/null || true)
+        _sel=$(uci -q get "$UCI_PACKAGE.main.selected_profile" 2>/dev/null || true)
+        _mode=""
+        if [ -n "$_sel" ]; then
+            _mode=$(uci -q get "$UCI_PACKAGE.$_sel.type" 2>/dev/null || true)
+        fi
+        if [ "$_en" != "1" ] || [ "$_mode" != "udpcustom" ]; then
             stop_all
             write_status "STOPPED"
             exit 0
         fi
+        UCI_SECTION="$_sel"
 
         write_status "STARTING"
 
@@ -491,6 +537,7 @@ supervise_loop() {
                 if ! pid_running "$_core_pid"; then
                     log_error "udp-custom process stopped unexpectedly!"
                     append_core_log_tail
+                    diagnose_core_failure
                     break
                 fi
 
