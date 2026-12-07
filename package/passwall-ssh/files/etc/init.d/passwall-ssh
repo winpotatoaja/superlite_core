@@ -16,21 +16,58 @@ ROUTE_START_PID_FILE="/var/run/passwall-ssh-route-start.pid"
 SLOWDNS_SUPERVISOR_PID="/var/run/passwall-ssh-slowdns.pid"
 UDPCUSTOM_SCRIPT="/usr/share/passwall-ssh/passwall-ssh-udpcustom.sh"
 LOCK="/var/run/passwall-ssh.control.lock"
+LOCK_PID_FILE="$LOCK/pid"
 
 acquire_lock() {
     local count=0
+    local owner=""
+
     while ! mkdir "$LOCK" 2>/dev/null; do
+        owner="$(cat "$LOCK_PID_FILE" 2>/dev/null)"
+
+        case "$owner" in
+            ""|*[!0-9]*)
+                # A new lock briefly exists before its owner PID is written.
+                # Reclaim only an empty lock after several checks.
+                count=$((count+1))
+                if [ "$count" -ge 5 ] && [ ! -s "$LOCK_PID_FILE" ]; then
+                    rmdir "$LOCK" 2>/dev/null || true
+                    count=0
+                fi
+                ;;
+            *)
+                # Never remove a live owner's lock. Reclaim only stale PIDs.
+                if ! kill -0 "$owner" 2>/dev/null; then
+                    rm -f "$LOCK_PID_FILE"
+                    rmdir "$LOCK" 2>/dev/null || true
+                    count=0
+                fi
+                ;;
+        esac
+
         sleep 1
         count=$((count+1))
-        if [ "$count" -ge 10 ]; then
-            rmdir "$LOCK" 2>/dev/null
+        if [ "$count" -ge 30 ]; then
+            return 1
         fi
     done
-    trap 'rmdir "$LOCK" 2>/dev/null' EXIT
+
+    if ! printf '%s\n' "$" > "$LOCK_PID_FILE"; then
+        rmdir "$LOCK" 2>/dev/null || true
+        return 1
+    fi
+
+    trap 'release_lock' EXIT
+    return 0
 }
 
 release_lock() {
-    rmdir "$LOCK" 2>/dev/null
+    local owner=""
+    owner="$(cat "$LOCK_PID_FILE" 2>/dev/null)"
+    if [ "$owner" = "$" ]; then
+        rm -f "$LOCK_PID_FILE"
+        rmdir "$LOCK" 2>/dev/null || true
+    fi
     trap - EXIT
 }
 
@@ -131,6 +168,23 @@ stop_legacy_processes() {
 
 _stop() {
     local FORCE_CLEANUP="$1"
+    local SLOWDNS_ACTIVE=0
+    local SELECTED_PROFILE=""
+    local SELECTED_MODE=""
+
+    SELECTED_PROFILE="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
+    if [ -n "$SELECTED_PROFILE" ]; then
+        SELECTED_MODE="$(uci -q get "passwall-ssh.$SELECTED_PROFILE.type" 2>/dev/null)"
+    fi
+
+    # Remember SlowDNS ownership before stop_slowdns_supervisor removes its PID file.
+    if [ "$SELECTED_MODE" = "slowdns" ] ||
+       [ -f "$SLOWDNS_SUPERVISOR_PID" ] ||
+       [ -f /var/run/passwall-ssh-slowdns/routing.resources ] ||
+       [ -f /etc/passwall-ssh-slowdns.dnsmasq.bak ]; then
+        SLOWDNS_ACTIVE=1
+    fi
+
     echo "STOPPING" > "$STATE_FILE"
 
     UDPCUSTOM_CLEANED=0
@@ -151,13 +205,31 @@ _stop() {
         mv /tmp/state/passwall-ssh/current_conn /usr/share/passwall-ssh/last_conn 2>/dev/null || true
     fi
 
-    # Skip redundant cleanup if UDP Custom supervisor already ran passwall-ssh.sh stop.
-    if { [ "$FORCE_CLEANUP" = "1" ] && [ "$UDPCUSTOM_CLEANED" != "1" ]; } ||
-       [ "$ROUTE_START_ACTIVE" = "1" ] ||
-       [ -f /var/run/passwall-ssh-tun2socks.pid ] ||
-       [ -f /var/run/pw_dnsproxy.pid ] ||
-       [ -f "$UDPCUSTOM_PID_FILE" ] ||
-       ip link show tun0 >/dev/null 2>&1; then
+    # SlowDNS owns its tun0, routing, DNSProxy, and restoration lifecycle.
+    # Do not run the generic SSH cleanup over the same tunnel a second time.
+    local LEGACY_SSH_CLEANUP=0
+    if [ "$SLOWDNS_ACTIVE" = "1" ]; then
+        # During a profile switch, still clean independently-owned resources
+        # left by the regular SSH engine. tun0 alone is not a safe marker here.
+        if [ "$ROUTE_START_ACTIVE" = "1" ] ||
+           [ -f /var/run/passwall-ssh-tun2socks.pid ] ||
+           [ -f /var/run/pw_dnsproxy.pid ] ||
+           [ -f /var/run/passwall-ssh-rp_filter.all ] ||
+           [ -f /var/run/pw_dnsmasq_servers.bak ] ||
+           [ -f /var/run/pw_dnsmasq_noresolv.bak ] ||
+           nft list table inet tunfw >/dev/null 2>&1; then
+            LEGACY_SSH_CLEANUP=1
+        fi
+    elif { [ "$FORCE_CLEANUP" = "1" ] && [ "$UDPCUSTOM_CLEANED" != "1" ]; } ||
+         [ "$ROUTE_START_ACTIVE" = "1" ] ||
+         [ -f /var/run/passwall-ssh-tun2socks.pid ] ||
+         [ -f /var/run/pw_dnsproxy.pid ] ||
+         [ -f "$UDPCUSTOM_PID_FILE" ] ||
+         ip link show tun0 >/dev/null 2>&1; then
+        LEGACY_SSH_CLEANUP=1
+    fi
+
+    if [ "$LEGACY_SSH_CLEANUP" = "1" ]; then
         sh /usr/share/passwall-ssh/passwall-ssh.sh stop >/dev/null 2>&1 || true
     fi
 
