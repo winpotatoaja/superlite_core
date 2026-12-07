@@ -212,9 +212,3 @@ func TestHandlePreservesResponseAfterLocalHalfClose(t *testing.T) {
 }
 
 
-func (rt *blockingHTTPRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	close(rt.started)
-	<-req.Context().Done()
-	return nil, req.Context().Err()
-}
-

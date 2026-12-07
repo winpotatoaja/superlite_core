@@ -49,15 +49,6 @@ jobs:
         working-directory: Slow-Dns
         run: go mod download
 
-      - name: Upload tidied module metadata for review
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: slowdns-tidied-module-files
-          path: |
-            Slow-Dns/go.mod
-            Slow-Dns/go.sum
-
       - name: Run tests with race detector
         working-directory: Slow-Dns
         run: go test -race ./...
