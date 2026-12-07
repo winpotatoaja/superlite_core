@@ -28,6 +28,9 @@ const (
 	pollLimit               = 16
 
 	httpCustomAutoProbeInterval = 2 * time.Second
+
+	// Give KCP a short chance to enqueue its ACK before sending a redundant NS poll.
+	httpCustomNSPollACKGrace = 100 * time.Microsecond
 )
 
 // DNSPacketConn provides the UDP DNS framing used by HTTP Custom SlowDNS.
@@ -178,6 +181,57 @@ func takeHTTPcustomPacketForSelectedPoll(
 		return packet, 0, false, true
 	default:
 		return nil, 0, false, false
+	}
+}
+
+// shouldWaitHTTPcustomNSPollACK limits the ACK grace period to explicit NS
+// transfers after receiving KCP PUSH data. Auto and other carriers keep their
+// existing polling behavior.
+func shouldWaitHTTPcustomNSPollACK(autoQType bool, qtype uint16, request httpCustomPollRequest) bool {
+	return !autoQType &&
+		qtype == httpCustomQTypeNS &&
+		request.source == httpCustomPollFromRX &&
+		request.receivedPushSegments > 0
+}
+
+// waitHTTPcustomOutgoingForPoll waits briefly for an ACK packet to become
+// available after an NS response. The wait is bounded and can be interrupted
+// by connection shutdown.
+func waitHTTPcustomOutgoingForPoll(
+	outgoing <-chan []byte,
+	done <-chan struct{},
+	grace time.Duration,
+) (packet []byte, rescued, stopped bool, waited time.Duration) {
+	if grace <= 0 {
+		return nil, false, false, 0
+	}
+	select {
+	case <-done:
+		return nil, false, true, 0
+	default:
+	}
+
+	started := time.Now()
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+
+	select {
+	case packet := <-outgoing:
+		select {
+		case <-done:
+			return nil, false, true, time.Since(started)
+		default:
+		}
+		return packet, true, false, time.Since(started)
+	case <-done:
+		return nil, false, true, time.Since(started)
+	case <-timer.C:
+		select {
+		case <-done:
+			return nil, false, true, time.Since(started)
+		default:
+		}
+		return nil, false, false, time.Since(started)
 	}
 }
 
@@ -609,6 +663,21 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 				if verboseLogging && selectedPoll.source == httpCustomPollFromRX &&
 					selectedPoll.receivedPushSegments > 0 {
 					c.pollStats.rxPushPollRescuedByOutgoing.Add(1)
+				}
+			} else if shouldWaitHTTPcustomNSPollACK(c.autoQType, c.qtype, selectedPoll) {
+				ackPacket, rescuedAfterGrace, stopped, waited :=
+					waitHTTPcustomOutgoingForPoll(outgoing, c.QueuePacketConn.Done(), httpCustomNSPollACKGrace)
+				if verboseLogging {
+					c.pollStats.recordNSACKGraceWait(waited, rescuedAfterGrace)
+				}
+				if stopped {
+					return nil
+				}
+				if rescuedAfterGrace {
+					p = ackPacket
+					if verboseLogging {
+						c.pollStats.rxPushPollRescuedAfterACKGrace.Add(1)
+					}
 				}
 			}
 		}
