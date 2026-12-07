@@ -100,56 +100,8 @@ main() {
                     ;;
             esac
             ;;
-        DOH)
-            case "$DNS_RESOLVER" in
-                https://*) ;;
-                *)
-                    log_error "The DoH resolver must be a complete HTTPS URL, for example https://cloudflare-dns.com/dns-query."
-                    return 1
-                    ;;
-            esac
-            DNS_AUTHORITY=${DNS_RESOLVER#https://}
-            DNS_AUTHORITY=${DNS_AUTHORITY%%/*}
-            DNS_AUTHORITY=${DNS_AUTHORITY%%\?*}
-            DNS_AUTHORITY=${DNS_AUTHORITY%%#*}
-            DNS_HOST=${DNS_AUTHORITY%%:*}
-            host_ok "$DNS_HOST" || {
-                log_error "The DoH URL contains an empty or invalid hostname."
-                return 1
-            }
-            case "$DNS_AUTHORITY" in
-                *:*)
-                    DNS_PORT=${DNS_AUTHORITY##*:}
-                    valid_port "$DNS_PORT" || {
-                        log_error "The port in the DoH URL must be between 1 and 65535."
-                        return 1
-                    }
-                    ;;
-            esac
-            ;;
-        DOT)
-            case "$DNS_RESOLVER" in
-                *:*)
-                    DNS_HOST=${DNS_RESOLVER%:*}
-                    DNS_PORT=${DNS_RESOLVER##*:}
-                    ;;
-                *)
-                    DNS_HOST="$DNS_RESOLVER"
-                    DNS_PORT="853"
-                    DNS_RESOLVER="$DNS_HOST:853"
-                    ;;
-            esac
-            host_ok "$DNS_HOST" || {
-                log_error "The DoT resolver must be a hostname or IPv4 address (optionally followed by :853)."
-                return 1
-            }
-            valid_port "$DNS_PORT" || {
-                log_error "The DoT port must be between 1 and 65535."
-                return 1
-            }
-            ;;
         *)
-            log_error "DNS transport '$DNS_TRANSPORT' is not supported. Choose UDP, DoH, or DoT."
+            log_error "The current SlowDNS core supports UDP DNS transport only."
             return 1
             ;;
     esac

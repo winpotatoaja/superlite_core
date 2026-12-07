@@ -23,8 +23,6 @@ endef
 
 define Package/passwall-ssh/conffiles
 /etc/config/passwall-ssh
-/etc/config/passwall-ssh-slowdns
-/etc/config/passwall-ssh-udpcustom
 endef
 
 define Build/Compile

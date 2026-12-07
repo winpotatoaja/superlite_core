@@ -406,14 +406,6 @@ header.cfgvalue = function()
 
             var resolverPh = '1.1.1.1';
             var resolverHelp = 'Enter the UDP DNS resolver IPv4 address - IP:Port (defaults to port 53 if omitted).';
-            if (sdTrans === 'DoH') {
-                resolverPh = 'https://cloudflare-dns.com/dns-query';
-                resolverHelp = 'Enter a full DoH HTTPS URL, e.g. https://cloudflare-dns.com/dns-query.';
-            } else if (sdTrans === 'DoT') {
-                resolverPh = '1.1.1.1:853 or one.one.one.one:853';
-                resolverHelp = 'Enter the DoT host:port address. Defaults to port 853 if omitted.';
-            }
-
             var resolverRow = document.querySelector('.cbi-value[id$="-dns_resolver"]');
             if (resolverRow) {
                 var descr = resolverRow.querySelector('.cbi-value-description');
@@ -650,8 +642,6 @@ only_for_type(host_port, "ssh")
 -- ==========================================
 sd_dns_transport = s:option(ListValue, "dns_transport", "DNS Transport :")
 sd_dns_transport:value("UDP", "UDP")
-sd_dns_transport:value("DoH", "DoH (HTTPS)")
-sd_dns_transport:value("DoT", "DoT (TLS)")
 sd_dns_transport.default = "UDP"
 sd_dns_transport:depends("type", "slowdns")
 only_for_type(sd_dns_transport, "slowdns")

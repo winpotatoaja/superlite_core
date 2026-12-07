@@ -56,8 +56,17 @@ if [ -f /etc/config/passwall-ssh-slowdns ]; then
     SD_PASS="$(uci -q get passwall-ssh-slowdns.SlowDNS.SSH_PASSWORD 2>/dev/null)"
 
     case "$SD_TRANS" in
-        DoH|DOH|doh) SD_TRANS="DoH" ;;
-        DoT|DOT|dot) SD_TRANS="DoT" ;;
+        DoH|DOH|doh)
+            SD_TRANS="UDP"
+            SD_RES="1.1.1.1"
+            ;;
+        DoT|DOT|dot)
+            SD_TRANS="UDP"
+            case "$SD_RES" in
+                *:853) SD_RES=${SD_RES%:853} ;;
+                *:*) SD_RES="1.1.1.1" ;;
+            esac
+            ;;
         *) SD_TRANS="UDP" ;;
     esac
 

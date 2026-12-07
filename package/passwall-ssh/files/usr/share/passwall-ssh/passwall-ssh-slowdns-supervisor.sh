@@ -9,13 +9,13 @@ STATUS="/tmp/etc/passwall-ssh.state"
 LOG="/tmp/etc/passwall-ssh.log"
 SSH_LOG="$RUN/ssh-debug.log"
 SSH_OUTPUT_LOG="$RUN/ssh-output.log"
-DNSTT_LOG="$RUN/dnstt.log"
+DNSTT_LOG="$RUN/slowdns.log"
 
-DNSTT_BIN="/usr/bin/dnstt-client"
+DNSTT_BIN="/usr/bin/slowdns"
 DNSTT_LOCAL_PORT="2222"
 DNSTT_LOCAL_ADDR="127.0.0.1:$DNSTT_LOCAL_PORT"
-DNSTT_NOISE_TIMEOUT="20s"
-DNSTT_START_TIMEOUT=25
+DNSTT_NOISE_TIMEOUT="60s"
+DNSTT_START_TIMEOUT=65
 
 TUN_DEV="tun0"
 TUN_IP="172.25.0.1/30"
@@ -186,10 +186,6 @@ read_config() {
                     DNS_UDP_PORT="53"
                     ;;
             esac
-            ipv4_ok "$DNS_RESOLVER_HOST" || {
-                CONFIG_ERROR="UDP resolver must be a valid IPv4 address (optional :port)"
-                return 1
-            }
             valid_port "$DNS_UDP_PORT" || {
                 CONFIG_ERROR="UDP port must be between 1 and 65535"
                 return 1
@@ -209,58 +205,8 @@ read_config() {
                     ;;
             esac
             ;;
-        DOH)
-            case "$DNS_RESOLVER" in
-                https://*) ;;
-                *)
-                    CONFIG_ERROR="DoH resolver must be a complete HTTPS URL"
-                    return 1
-                    ;;
-            esac
-            _authority=${DNS_RESOLVER#https://}
-            _authority=${_authority%%/*}
-            _authority=${_authority%%\?*}
-            _authority=${_authority%%#*}
-            DNS_RESOLVER_HOST=${_authority%%:*}
-            printf '%s\n' "$DNS_RESOLVER_HOST" | grep -qE '^[A-Za-z0-9.-]+$' || {
-                CONFIG_ERROR="DoH URL contains an invalid hostname"
-                return 1
-            }
-            DNS_UDP_PORT="443"
-            case "$_authority" in
-                *:*)
-                    _port=${_authority##*:}
-                    valid_port "$_port" || {
-                        CONFIG_ERROR="DoH URL port must be between 1 and 65535"
-                        return 1
-                    }
-                    DNS_UDP_PORT="$_port"
-                    ;;
-            esac
-            ;;
-        DOT)
-            case "$DNS_RESOLVER" in
-                *:*)
-                    DNS_RESOLVER_HOST=${DNS_RESOLVER%:*}
-                    DNS_UDP_PORT=${DNS_RESOLVER##*:}
-                    ;;
-                *)
-                    DNS_RESOLVER_HOST="$DNS_RESOLVER"
-                    DNS_UDP_PORT="853"
-                    DNS_RESOLVER="$DNS_RESOLVER_HOST:853"
-                    ;;
-            esac
-            printf '%s\n' "$DNS_RESOLVER_HOST" | grep -qE '^[A-Za-z0-9.-]+$' || {
-                CONFIG_ERROR="DoT resolver must be a hostname or IPv4 address (optional :port)"
-                return 1
-            }
-            valid_port "$DNS_UDP_PORT" || {
-                CONFIG_ERROR="DoT port must be between 1 and 65535"
-                return 1
-            }
-            ;;
         *)
-            CONFIG_ERROR="Unsupported DNS transport: $DNS_TRANSPORT"
+            CONFIG_ERROR="The current SlowDNS core supports UDP DNS transport only"
             return 1
             ;;
     esac
@@ -1006,8 +952,11 @@ routing_watchdog() {
 }
 
 start_dnstt_client() {
+    if [ ! -x "$DNSTT_BIN" ] && [ -x /tmp/slowdns ]; then
+        DNSTT_BIN="/tmp/slowdns"
+    fi
     if [ ! -x "$DNSTT_BIN" ]; then
-        log_error "SlowDNS client binary $DNSTT_BIN was not found or is not executable."
+        log_error "SlowDNS binary $DNSTT_BIN was not found or is not executable. Copy the built slowdns binary to /usr/bin/slowdns or /tmp/slowdns."
         return 1
     fi
     if [ -f "$DNSTT_SERVER_PUBLIC_KEY" ]; then
@@ -1022,21 +971,14 @@ start_dnstt_client() {
 
     : > "$DNSTT_LOG"
 
-    case "$DNS_TRANSPORT" in
-        UDP)
-            "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -httpcustom -qtype "$DNS_QTYPE" -kcp-window 512 -udp "$DNS_UDP_IP:$DNS_UDP_PORT" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
-            ;;
-        DOH)
-            "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -doh "$DNS_RESOLVER" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
-            ;;
-        DOT)
-            "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -dot "$DNS_RESOLVER" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
-            ;;
-        *)
-            log_error "Unsupported DNS transport: $DNS_TRANSPORT"
-            return 1
-            ;;
-    esac
+    "$DNSTT_BIN" \
+        -noise-timeout "$DNSTT_NOISE_TIMEOUT" \
+        -qtype "$DNS_QTYPE" \
+        -kcp-window 512 \
+        -udp "$DNS_UDP_IP:$DNS_UDP_PORT" \
+        "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" \
+        "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" \
+        >> "$DNSTT_LOG" 2>&1 &
 
     DNSTT_PID=$!
     sleep 1
