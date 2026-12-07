@@ -1,32 +1,40 @@
 name: SlowDNS Integration Benchmark
 
 on:
-  workflow_dispatch:
-    inputs:
-      qtype:
-        description: "HTTP Custom DNS RR carrier to test"
-        type: choice
-        required: true
-        default: ns
-        options:
-          - ns
-          - txt
-          - 'null'
-          - auto
+  # Run only when this benchmark workflow is intentionally updated on the
+  # audit branch. The matrix executes one QTYPE at a time.
+  push:
+    branches:
+      - fix/slow-dns-audit
+    paths:
+      - ".github/workflows/slowdns-integration-benchmark.yml"
 
 permissions:
   contents: read
 
 jobs:
   slowdns-integration:
-    name: SlowDNS + SSH + SOCKS5 60-second benchmark
+    name: SlowDNS ${{ matrix.test_id }} + SSH + SOCKS5 60-second benchmark
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - qtype: ns
+            test_id: ns-baseline
+          - qtype: txt
+            test_id: txt
+          - qtype: 'null'
+            test_id: null
+          - qtype: ns
+            test_id: ns-repeat
     env:
       SLOWDNS_DOMAIN: ns-ten.duduls.my.id
       SLOWDNS_RESOLVER: 8.8.8.8
       SLOWDNS_USERNAME: yah
-      SLOWDNS_QTYPE: ${{ inputs.qtype || 'auto' }}
+      SLOWDNS_QTYPE: ${{ matrix.qtype }}
       SLOWDNS_PUBKEY: ${{ secrets.SLOWDNS_PUBKEY }}
       SLOWDNS_PASSWORD: ${{ secrets.SLOWDNS_PASSWORD }}
 
@@ -380,7 +388,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: slowdns-integration-${{ github.run_id }}
+          name: slowdns-integration-${{ github.run_id }}-${{ matrix.test_id }}
           path: artifacts/
           if-no-files-found: warn
           retention-days: 7
