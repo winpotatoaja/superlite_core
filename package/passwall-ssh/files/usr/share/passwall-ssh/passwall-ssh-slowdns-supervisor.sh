@@ -1282,6 +1282,11 @@ else
             END_STATUS="ERROR"
             break
         else
+            if [ "$DNS_TRANSPORT" = "DOT" ]; then
+                DNSTT_START_TIMEOUT=90
+            else
+                DNSTT_START_TIMEOUT=25
+            fi
             if [ "$DNS_RESOLVER_LOGGED" != "1" ]; then
                 log "NameServer: $DNSTT_DOMAIN"
                 log "DNS Resolver: $DNS_TRANSPORT ($DNS_RESOLVER)"
