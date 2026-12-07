@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/refraction-networking/utls"
+	utls "github.com/refraction-networking/utls"
 	"github.com/xtaci/smux"
 	"www.bamsoftware.com/git/dnstt.git/dns"
 	"www.bamsoftware.com/git/dnstt.git/turbotunnel"
