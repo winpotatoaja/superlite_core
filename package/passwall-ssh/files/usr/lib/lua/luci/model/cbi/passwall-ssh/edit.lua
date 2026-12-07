@@ -401,18 +401,7 @@ header.cfgvalue = function()
 
         function setupPlaceholders() {
             var t = getCurrentType();
-            var sdTransSel = getOptionSelect('dns_transport');
-            var sdTrans = sdTransSel ? sdTransSel.value : 'UDP';
-
             var resolverPh = '1.1.1.1';
-            var resolverHelp = 'Enter the UDP DNS resolver IPv4 address - IP:Port (defaults to port 53 if omitted).';
-            var resolverRow = document.querySelector('.cbi-value[id$="-dns_resolver"]');
-            if (resolverRow) {
-                var descr = resolverRow.querySelector('.cbi-value-description');
-                if (descr && descr.textContent !== resolverHelp) {
-                    descr.textContent = resolverHelp;
-                }
-            }
 
             var userPh = (t === 'slowdns') ? 'SSH Username' : (t === 'udpcustom' ? 'UDP Custom username' : 'passwall');
             var passPh = (t === 'slowdns') ? 'SSH Password' : (t === 'udpcustom' ? 'Enter password' : 'your_password');
@@ -530,7 +519,7 @@ header.cfgvalue = function()
         }
 
         function bindSelectEvents() {
-            ['type', 'proxy_type', 'tls_type', 'dns_transport'].forEach(function(key) {
+            ['type', 'proxy_type', 'tls_type'].forEach(function(key) {
                 var sel = getOptionSelect(key);
                 if (sel && sel.dataset.pwBound !== '1') {
                     sel.dataset.pwBound = '1';
@@ -640,14 +629,7 @@ only_for_type(host_port, "ssh")
 -- ==========================================
 -- 2. SLOWDNS FIELDS
 -- ==========================================
-sd_dns_transport = s:option(ListValue, "dns_transport", "DNS Transport :")
-sd_dns_transport:value("UDP", "UDP")
-sd_dns_transport.default = "UDP"
-sd_dns_transport:depends("type", "slowdns")
-only_for_type(sd_dns_transport, "slowdns")
-
-sd_dns_resolver = s:option(Value, "dns_resolver", "DNS Resolver :",
-    "Enter the UDP DNS resolver IPv4 address - IP:Port (defaults to port 53 if omitted).")
+sd_dns_resolver = s:option(Value, "dns_resolver", "DNS Resolver :")
 sd_dns_resolver.default = "1.1.1.1"
 sd_dns_resolver:depends("type", "slowdns")
 only_for_type(sd_dns_resolver, "slowdns")
@@ -661,7 +643,7 @@ sd_type_dns:value("CNAME", "CNAME")
 sd_type_dns:value("NULL", "NULL")
 sd_type_dns:value("SRV", "SRV")
 sd_type_dns.default = "AUTO"
-sd_type_dns:depends({ type = "slowdns", dns_transport = "UDP" })
+sd_type_dns:depends("type", "slowdns")
 only_for_type(sd_type_dns, "slowdns")
 
 sd_domain = s:option(Value, "dnstt_domain", "Name Server :")
@@ -880,7 +862,7 @@ local SSH_ONLY_OPTS = {
     "tls_type", "sni", "udpgw_port", "payload"
 }
 local SLOWDNS_ONLY_OPTS = {
-    "dns_transport", "dns_resolver", "type_dns",
+    "dns_resolver", "type_dns",
     "dnstt_domain", "dnstt_server_public_key"
 }
 local UDPCUSTOM_ONLY_OPTS = {
@@ -906,6 +888,8 @@ function m.on_before_save(self)
     if t ~= "ssh" then clear_opts(SSH_ONLY_OPTS) end
     if t ~= "slowdns" then clear_opts(SLOWDNS_ONLY_OPTS) end
     if t ~= "udpcustom" then clear_opts(UDPCUSTOM_ONLY_OPTS) end
+    -- dns_transport is obsolete; the SlowDNS core always uses UDP.
+    self.uci:delete("passwall-ssh", config_name, "dns_transport")
 end
 
 function m.on_after_commit(self)
