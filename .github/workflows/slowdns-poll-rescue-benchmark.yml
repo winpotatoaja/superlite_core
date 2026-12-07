@@ -1,13 +1,12 @@
 name: SlowDNS NS ACK-Grace A-B-A Benchmark
 
 on:
-  # Intentional benchmark trigger: update this workflow on the audit branch.
+  workflow_dispatch:
   push:
     branches:
       - fix/slow-dns-audit
     paths:
-      - ".github/workflows/slowdns-ns-ack-grace-benchmark.yml"
-
+      - ".github/workflows/slowdns-poll-rescue-benchmark.yml"
 permissions:
   contents: read
 
