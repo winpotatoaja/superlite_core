@@ -126,6 +126,21 @@ func selectHTTPcustomKCPProfile(name string) (httpCustomKCPProfile, error) {
 	}
 }
 
+// selectKCPACKNoDelay changes only the ACK flush behavior. "profile" keeps
+// the value selected by the existing native or conservative KCP profile.
+func selectKCPACKNoDelay(profile httpCustomKCPProfile, override string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(override)) {
+	case "", "profile":
+		return profile.ackNoDelay, nil
+	case "true", "1", "yes", "on":
+		return true, nil
+	case "false", "0", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("unsupported KCP ACK no-delay value %q (choose profile, true, or false)", override)
+	}
+}
+
 func selectKCPWindow(requested int) (int, error) {
 	if requested == 0 {
 		return 512, nil
@@ -161,7 +176,7 @@ func noiseClientWithTimeout(conn net.Conn, pubkey []byte, timeout time.Duration)
 	return rw, nil
 }
 
-func run(pubkey []byte, domain dns.Name, localAddr *net.TCPAddr, remoteAddr net.Addr, pconn net.PacketConn, qtype uint16, kcpWindow int, kcpProfile string, noiseHandshakeTimeout time.Duration) error {
+func run(pubkey []byte, domain dns.Name, localAddr *net.TCPAddr, remoteAddr net.Addr, pconn net.PacketConn, qtype uint16, kcpWindow int, kcpProfile, kcpAckNoDelay string, noiseHandshakeTimeout time.Duration) error {
 	defer pconn.Close()
 
 	var autoQTypeController interface {
@@ -216,12 +231,16 @@ func run(pubkey []byte, domain dns.Name, localAddr *net.TCPAddr, remoteAddr net.
 	if profileErr != nil {
 		return profileErr
 	}
+	ackNoDelay, ackNoDelayErr := selectKCPACKNoDelay(profile, kcpAckNoDelay)
+	if ackNoDelayErr != nil {
+		return ackNoDelayErr
+	}
 	conn.SetNoDelay(profile.nodelay, profile.interval, profile.fastresend, profile.nocwnd)
-	conn.SetACKNoDelay(profile.ackNoDelay)
+	conn.SetACKNoDelay(ackNoDelay)
 	conn.SetWriteDelay(profile.writeDelay)
-	log.Printf("KCP profile: HTTP Custom %s nodelay=%d interval=%d fastresend=%d nc=%d ackNoDelay=%t writeDelay=%t",
+	log.Printf("KCP profile: HTTP Custom %s nodelay=%d interval=%d fastresend=%d nc=%d ackNoDelay=%t ackNoDelayMode=%s writeDelay=%t",
 		profile.name, profile.nodelay, profile.interval, profile.fastresend,
-		profile.nocwnd, profile.ackNoDelay, profile.writeDelay)
+		profile.nocwnd, ackNoDelay, strings.TrimSpace(kcpAckNoDelay), profile.writeDelay)
 	kcpWindow, err = selectKCPWindow(kcpWindow)
 	if err != nil {
 		return err
@@ -302,7 +321,7 @@ var verboseLogging bool
 // reconstructed command line used by shadowsocks-style plugin invocation.
 func appendSSPluginFeatureFlags(args []string, pluginOptions string) []string {
 	var qtypeOption, kcpWindowOption string
-	var kcpProfileOption, noiseTimeoutOption, verboseOption string
+	var kcpProfileOption, kcpAckNoDelayOption, noiseTimeoutOption, verboseOption string
 	for _, option := range strings.Split(pluginOptions, ";") {
 		parts := strings.SplitN(option, "=", 2)
 		if len(parts) != 2 {
@@ -316,6 +335,8 @@ func appendSSPluginFeatureFlags(args []string, pluginOptions string) []string {
 			kcpWindowOption = value
 		case "kcp-profile":
 			kcpProfileOption = value
+		case "kcp-ack-no-delay":
+			kcpAckNoDelayOption = value
 		case "noise-timeout":
 			noiseTimeoutOption = value
 		case "verbose":
@@ -330,6 +351,9 @@ func appendSSPluginFeatureFlags(args []string, pluginOptions string) []string {
 	}
 	if kcpProfileOption != "" {
 		args = append(args, "-kcp-profile", kcpProfileOption)
+	}
+	if kcpAckNoDelayOption != "" {
+		args = append(args, "-kcp-ack-no-delay", kcpAckNoDelayOption)
 	}
 	if noiseTimeoutOption != "" {
 		args = append(args, "-noise-timeout", noiseTimeoutOption)
@@ -401,6 +425,7 @@ func main() {
 	var slowDNSQType string
 	var kcpWindow int
 	var kcpProfile string
+	var kcpAckNoDelay string
 	var noiseHandshakeTimeout time.Duration
 
 	flag.Usage = func() {
@@ -420,6 +445,7 @@ The only supported transport is UDP with HTTP Custom DNS framing.
 	flag.StringVar(&slowDNSQType, "qtype", "auto", "HTTP Custom RR mode: auto, ns, cname, null, mx, txt, or srv")
 	flag.IntVar(&kcpWindow, "kcp-window", 512, "KCP send/receive window (1..4096)")
 	flag.StringVar(&kcpProfile, "kcp-profile", "native", "HTTP Custom KCP profile: native (default) or conservative")
+	flag.StringVar(&kcpAckNoDelay, "kcp-ack-no-delay", "profile", "override only KCP ACK no-delay: profile (default), true, or false")
 	flag.DurationVar(&noiseHandshakeTimeout, "noise-timeout", 60*time.Second, "Noise NK handshake timeout; use 0 to disable")
 	flag.BoolVar(&verboseLogging, "verbose", false, "enable verbose HTTP Custom and KCP packet diagnostics")
 	flag.Parse()
@@ -432,8 +458,13 @@ The only supported transport is UDP with HTTP Custom DNS framing.
 		fmt.Fprintln(os.Stderr, "the -udp IPv4 resolver address is required")
 		os.Exit(2)
 	}
-	if _, err := selectHTTPcustomKCPProfile(kcpProfile); err != nil {
+	profile, err := selectHTTPcustomKCPProfile(kcpProfile)
+	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid -kcp-profile: %v\n", err)
+		os.Exit(2)
+	}
+	if _, err := selectKCPACKNoDelay(profile, kcpAckNoDelay); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid -kcp-ack-no-delay: %v\n", err)
 		os.Exit(2)
 	}
 	qtype, err := parseHTTPcustomQType(slowDNSQType)
@@ -503,7 +534,7 @@ The only supported transport is UDP with HTTP Custom DNS framing.
 	httpCustomQueueSize := queueSizeForKCPWindow(kcpWindow)
 	log.Printf("HTTP Custom packet queue capacity: %d incoming/outgoing", httpCustomQueueSize)
 	pconn = NewHTTPcustomDNSPacketConnWithQueueSize(pconn, remoteAddr, domain, qtype, httpCustomQueueSize)
-	if err := run(pubkey, domain, localAddr, remoteAddr, pconn, qtype, kcpWindow, kcpProfile, noiseHandshakeTimeout); err != nil {
+	if err := run(pubkey, domain, localAddr, remoteAddr, pconn, qtype, kcpWindow, kcpProfile, kcpAckNoDelay, noiseHandshakeTimeout); err != nil {
 		log.Fatal(err)
 	}
 }
