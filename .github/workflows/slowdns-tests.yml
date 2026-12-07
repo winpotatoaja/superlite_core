@@ -8,12 +8,18 @@ on:
       - ".github/workflows/slowdns-tests.yml"
       - "Slow-Dns/**"
       - "package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh"
+      - "package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-apply.sh"
+      - "package/passwall-ssh/files/usr/share/passwall-ssh/migrate-config.sh"
+      - "package/passwall-ssh/files/usr/lib/lua/luci/model/cbi/passwall-ssh/main.lua"
   pull_request:
     branches:
       - main
     paths:
       - "Slow-Dns/**"
       - "package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh"
+      - "package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-apply.sh"
+      - "package/passwall-ssh/files/usr/share/passwall-ssh/migrate-config.sh"
+      - "package/passwall-ssh/files/usr/lib/lua/luci/model/cbi/passwall-ssh/main.lua"
   workflow_dispatch:
 
 permissions:
@@ -50,3 +56,9 @@ jobs:
       - name: Build dnstt-client
         working-directory: Slow-Dns
         run: go build -trimpath -o /tmp/dnstt-client ./dnstt-client
+
+      - name: Validate SlowDNS shell scripts
+        run: |
+          sh -n package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh
+          sh -n package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-apply.sh
+          sh -n package/passwall-ssh/files/usr/share/passwall-ssh/migrate-config.sh

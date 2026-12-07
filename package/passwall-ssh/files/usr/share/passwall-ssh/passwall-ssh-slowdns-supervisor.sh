@@ -65,7 +65,6 @@ LAN_SUBNET=""
 WAN_GW=""
 WAN_IF=""
 WAN_IP=""
-DNS_TRANSPORT="UDP"
 DNS_RESOLVER=""
 DNS_RESOLVER_HOST=""
 DNS_RESOLVER_IPS=""
@@ -159,119 +158,55 @@ read_config() {
         return 1
     fi
 
-    DNS_TRANSPORT=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dns_transport" 2>/dev/null)
     DNS_RESOLVER=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dns_resolver" 2>/dev/null)
     _legacy_dns_ip=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.DNS_UDP_IP" 2>/dev/null)
     DNS_QTYPE=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.type_dns" 2>/dev/null)
-    DNSTT_DOMAIN=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dnstt_domain" 2>/dev/null)
-    DNSTT_SERVER_PUBLIC_KEY=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dnstt_server_public_key" 2>/dev/null)
-    SSH_USERNAME=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.username" 2>/dev/null)
-    SSH_PASSWORD=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.password" 2>/dev/null)
 
-    [ -n "$DNS_TRANSPORT" ] || DNS_TRANSPORT="UDP"
-    DNS_TRANSPORT=$(printf '%s' "$DNS_TRANSPORT" | tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="$_legacy_dns_ip"
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="1.1.1.1"
     [ -n "$DNS_QTYPE" ] || DNS_QTYPE="AUTO"
 
-    case "$DNS_TRANSPORT" in
-        UDP)
-            case "$DNS_RESOLVER" in
-                *:*)
-                    DNS_RESOLVER_HOST=${DNS_RESOLVER%:*}
-                    DNS_UDP_PORT=${DNS_RESOLVER##*:}
-                    ;;
-                *)
-                    DNS_RESOLVER_HOST="$DNS_RESOLVER"
-                    DNS_UDP_PORT="53"
-                    ;;
-            esac
-            ipv4_ok "$DNS_RESOLVER_HOST" || {
-                CONFIG_ERROR="UDP resolver must be a valid IPv4 address (optional :port)"
-                return 1
-            }
-            valid_port "$DNS_UDP_PORT" || {
-                CONFIG_ERROR="UDP port must be between 1 and 65535"
-                return 1
-            }
-            DNS_RESOLVER="$DNS_RESOLVER_HOST:$DNS_UDP_PORT"
-            case "$DNS_QTYPE" in
-                AUTO|auto) DNS_QTYPE="auto" ;;
-                NS|ns) DNS_QTYPE="ns" ;;
-                TXT|txt) DNS_QTYPE="txt" ;;
-                MX|mx) DNS_QTYPE="mx" ;;
-                CNAME|cname) DNS_QTYPE="cname" ;;
-                NULL|null) DNS_QTYPE="null" ;;
-                SRV|srv) DNS_QTYPE="srv" ;;
-                *)
-                    CONFIG_ERROR="Unsupported QTYPE: $DNS_QTYPE"
-                    return 1
-                    ;;
-            esac
-            ;;
-        DOH)
-            case "$DNS_RESOLVER" in
-                https://*) ;;
-                *)
-                    CONFIG_ERROR="DoH resolver must be a complete HTTPS URL"
-                    return 1
-                    ;;
-            esac
-            _authority=${DNS_RESOLVER#https://}
-            _authority=${_authority%%/*}
-            _authority=${_authority%%\?*}
-            _authority=${_authority%%#*}
-            DNS_RESOLVER_HOST=${_authority%%:*}
-            printf '%s\n' "$DNS_RESOLVER_HOST" | grep -qE '^[A-Za-z0-9.-]+$' || {
-                CONFIG_ERROR="DoH URL contains an invalid hostname"
-                return 1
-            }
-            DNS_UDP_PORT="443"
-            case "$_authority" in
-                *:*)
-                    _port=${_authority##*:}
-                    valid_port "$_port" || {
-                        CONFIG_ERROR="DoH URL port must be between 1 and 65535"
-                        return 1
-                    }
-                    DNS_UDP_PORT="$_port"
-                    ;;
-            esac
-            ;;
-        DOT)
-            case "$DNS_RESOLVER" in
-                *:*)
-                    DNS_RESOLVER_HOST=${DNS_RESOLVER%:*}
-                    DNS_UDP_PORT=${DNS_RESOLVER##*:}
-                    ;;
-                *)
-                    DNS_RESOLVER_HOST="$DNS_RESOLVER"
-                    DNS_UDP_PORT="853"
-                    DNS_RESOLVER="$DNS_RESOLVER_HOST:853"
-                    ;;
-            esac
-            printf '%s\n' "$DNS_RESOLVER_HOST" | grep -qE '^[A-Za-z0-9.-]+$' || {
-                CONFIG_ERROR="DoT resolver must be a hostname or IPv4 address (optional :port)"
-                return 1
-            }
-            valid_port "$DNS_UDP_PORT" || {
-                CONFIG_ERROR="DoT port must be between 1 and 65535"
-                return 1
-            }
+    case "$DNS_RESOLVER" in
+        *:*)
+            DNS_RESOLVER_HOST=${DNS_RESOLVER%:*}
+            DNS_UDP_PORT=${DNS_RESOLVER##*:}
             ;;
         *)
-            CONFIG_ERROR="Unsupported DNS transport: $DNS_TRANSPORT"
+            DNS_RESOLVER_HOST="$DNS_RESOLVER"
+            DNS_UDP_PORT="53"
+            ;;
+    esac
+
+    printf '%s\n' "$DNS_RESOLVER_HOST" | grep -qE '^[A-Za-z0-9.-]+$' || {
+        CONFIG_ERROR="UDP resolver must be an IPv4 address or hostname (optional :port)"
+        return 1
+    }
+    valid_port "$DNS_UDP_PORT" || {
+        CONFIG_ERROR="UDP port must be between 1 and 65535"
+        return 1
+    }
+
+    case "$DNS_QTYPE" in
+        AUTO|auto) DNS_QTYPE="auto" ;;
+        NS|ns) DNS_QTYPE="ns" ;;
+        TXT|txt) DNS_QTYPE="txt" ;;
+        MX|mx) DNS_QTYPE="mx" ;;
+        CNAME|cname) DNS_QTYPE="cname" ;;
+        NULL|null) DNS_QTYPE="null" ;;
+        SRV|srv) DNS_QTYPE="srv" ;;
+        *)
+            CONFIG_ERROR="Unsupported QTYPE: $DNS_QTYPE"
             return 1
             ;;
     esac
 
     DNS_RESOLVER_IPS=$(resolve_ipv4_list "$DNS_RESOLVER_HOST") || {
-        CONFIG_ERROR="Failed to resolve DNS endpoint '$DNS_RESOLVER_HOST' to an IPv4 address"
+        CONFIG_ERROR="Failed to resolve UDP DNS resolver '$DNS_RESOLVER_HOST' to an IPv4 address"
         return 1
     }
     DNS_UDP_IP=$(printf '%s\n' "$DNS_RESOLVER_IPS" | head -n 1)
     ipv4_ok "$DNS_UDP_IP" || {
-        CONFIG_ERROR="DNS endpoint has no valid IPv4 address"
+        CONFIG_ERROR="UDP DNS resolver has no valid IPv4 address"
         return 1
     }
 
@@ -774,17 +709,11 @@ add rule inet $NFT_TABLE output ip daddr $TUN_NET accept
 add rule inet $NFT_TABLE output ip daddr 224.0.0.0/4 accept
 add rule inet $NFT_TABLE output ip daddr 255.255.255.255 accept
 EOF
-        # Bypass ONLY the exact SlowDNS transport protocol/port on output so tunneled DNS to 8.8.8.8 does not leak.
+        # Bypass only the UDP DNS endpoint used by the DNSTT client.
         for _resolver_ip in $DNS_RESOLVER_IPS; do
-            if [ "$DNS_TRANSPORT" = "UDP" ]; then
-                cat <<EOF
+            cat <<EOF
 add rule inet $NFT_TABLE output ip daddr $_resolver_ip udp dport $DNS_UDP_PORT accept
 EOF
-            else
-                cat <<EOF
-add rule inet $NFT_TABLE output ip daddr $_resolver_ip tcp dport $DNS_UDP_PORT accept
-EOF
-            fi
         done
 
         if [ -n "$LAN_SUBNET" ]; then
@@ -1022,21 +951,7 @@ start_dnstt_client() {
 
     : > "$DNSTT_LOG"
 
-    case "$DNS_TRANSPORT" in
-        UDP)
-            "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -httpcustom -qtype "$DNS_QTYPE" -kcp-window 512 -udp "$DNS_UDP_IP:$DNS_UDP_PORT" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
-            ;;
-        DOH)
-            "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -doh "$DNS_RESOLVER" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
-            ;;
-        DOT)
-            "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -dot "$DNS_RESOLVER" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
-            ;;
-        *)
-            log_error "Unsupported DNS transport: $DNS_TRANSPORT"
-            return 1
-            ;;
-    esac
+    "$DNSTT_BIN" -noise-timeout "$DNSTT_NOISE_TIMEOUT" -qtype "$DNS_QTYPE" -kcp-window 512 -udp "$DNS_UDP_IP:$DNS_UDP_PORT" "$_key_option" "$DNSTT_SERVER_PUBLIC_KEY" "$DNSTT_DOMAIN" "$DNSTT_LOCAL_ADDR" >> "$DNSTT_LOG" 2>&1 &
 
     DNSTT_PID=$!
     sleep 1
@@ -1282,14 +1197,9 @@ else
             END_STATUS="ERROR"
             break
         else
-            if [ "$DNS_TRANSPORT" = "DOT" ]; then
-                DNSTT_START_TIMEOUT=90
-            else
-                DNSTT_START_TIMEOUT=25
-            fi
             if [ "$DNS_RESOLVER_LOGGED" != "1" ]; then
                 log "NameServer: $DNSTT_DOMAIN"
-                log "DNS Resolver: $DNS_TRANSPORT ($DNS_RESOLVER)"
+                log "UDP DNS Resolver: $DNS_RESOLVER"
                 DNS_RESOLVER_LOGGED=1
             fi
             log "Connecting to server"

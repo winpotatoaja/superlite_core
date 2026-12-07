@@ -2,8 +2,6 @@ package main
 
 import (
 	"bytes"
-	"crypto/rand"
-	"encoding/base32"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -21,48 +19,19 @@ const (
 	autoHandshakeReplayLimit = 4
 	autoHandshakeReplayQueue = 32
 
-	// How many bytes of random padding to insert into queries.
 	numPadding = 3
-	// In an otherwise empty polling query, insert even more random padding,
-	// to reduce the chance of a cache hit. Cannot be greater than 31,
-	// because the prefix codes indicating padding start at 224.
 	numPaddingForPoll = 8
 
-	// sendLoop sends an empty polling query after a period without a send.
-	// Standard DNSTT starts at initPollDelay; HTTP Custom starts at
-	// httpCustomInitPollDelay. The interval doubles on timeout, up to
-	// maxPollDelay for standard DNSTT or httpCustomMaxPollDelay for HTTP Custom.
-	// Sending data or an immediate poll resets it to the mode's initial delay.
-	initPollDelay                   = 500 * time.Millisecond
-	httpCustomInitPollDelay         = 125 * time.Millisecond
-	maxPollDelay                    = 10 * time.Second
-	httpCustomMaxPollDelay = 1 * time.Second
-	pollDelayMultiplier              = 2.0
-
-	// A limit on the number of empty poll requests we may send in a burst
-	// as a result of receiving data.
-	pollLimit = 16
+	httpCustomInitPollDelay = 125 * time.Millisecond
+	httpCustomMaxPollDelay  = 1 * time.Second
+	pollDelayMultiplier     = 2.0
+	pollLimit               = 16
 
 	httpCustomAutoProbeInterval = 2 * time.Second
 )
 
-// base32Encoding is a base32 encoding without padding.
-var base32Encoding = base32.StdEncoding.WithPadding(base32.NoPadding)
-
-// DNSPacketConn provides a packet-sending and -receiving interface over various
-// forms of DNS. It handles the details of how packets and padding are encoded
-// as a DNS name in the Question section of an upstream query, and as a TXT RR
-// in downstream responses.
-//
-// DNSPacketConn does not handle the mechanics of actually sending and receiving
-// encoded DNS messages. That is rather the responsibility of some other
-// net.PacketConn such as net.UDPConn, HTTPPacketConn, or TLSPacketConn, one of
-// which must be provided to NewDNSPacketConn.
-//
-// We don't have a need to match up a query and a response by ID. Queries and
-// responses are vehicles for carrying data and for our purposes don't need to
-// be correlated. When sending a query, we generate a random ID, and when
-// receiving a response, we ignore the ID.
+// DNSPacketConn provides the UDP DNS framing used by HTTP Custom SlowDNS.
+// KCP datagrams are encoded into DNS question/answer carriers over UDP.
 type httpCustomReplayPacket struct {
 	packet []byte
 	qtype  uint16
@@ -71,7 +40,6 @@ type httpCustomReplayPacket struct {
 type DNSPacketConn struct {
 	clientID   turbotunnel.ClientID
 	domain     dns.Name
-	httpCustom           bool
 	qtype                uint16
 	autoQType            bool
 	autoQTypeCurrent     atomic.Uint32
@@ -99,60 +67,37 @@ type DNSPacketConn struct {
 	*turbotunnel.QueuePacketConn
 }
 
-// NewDNSPacketConn creates a new DNSPacketConn. transport, through its WriteTo
-// and ReadFrom methods, handles the actual sending and receiving the DNS
-// messages encoded by DNSPacketConn. addr is the address to be passed to
-// transport.WriteTo whenever a message needs to be sent.
+// DNSPacketConn encodes KCP datagrams into UDP HTTP Custom DNS messages.
 const defaultHTTPcustomQueueSize = 512
 
-func NewDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name) *DNSPacketConn {
-	return NewDNSPacketConnWithQueueSize(transport, addr, domain, turbotunnel.QueueSize)
-}
-
-// NewDNSPacketConnWithQueueSize scales the local packet queues with a custom
-// KCP window while preserving the upstream-compatible default constructor.
-func NewDNSPacketConnWithQueueSize(transport net.PacketConn, addr net.Addr, domain dns.Name, queueSize int) *DNSPacketConn {
-	return newDNSPacketConn(transport, addr, domain, false, dns.RRTypeTXT, queueSize)
-}
-
-// NewHTTPcustomDNSPacketConn creates a DNSPacketConn using HTTP Custom SlowDNS
-// framing and the selected DNS resource-record carrier. A qtype of zero enables
-// automatic RR probing. The KCP, Noise NK, and smux stack remains unchanged.
+// NewHTTPcustomDNSPacketConn creates a UDP HTTP Custom transport.
 func NewHTTPcustomDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, qtype uint16) *DNSPacketConn {
 	return NewHTTPcustomDNSPacketConnWithQueueSize(transport, addr, domain, qtype, defaultHTTPcustomQueueSize)
 }
 
 // NewHTTPcustomDNSPacketConnWithQueueSize sizes both packet queues for the
-// selected KCP window. The standard DNSTT constructor keeps its upstream size.
+// selected KCP window. A qtype of zero enables Auto-QTYPE probing.
 func NewHTTPcustomDNSPacketConnWithQueueSize(transport net.PacketConn, addr net.Addr, domain dns.Name, qtype uint16, queueSize int) *DNSPacketConn {
-	return newDNSPacketConn(transport, addr, domain, true, qtype, queueSize)
-}
-
-func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, httpCustom bool, qtype uint16, queueSize int) *DNSPacketConn {
-	// ClientID is the stable 8-byte session prefix in the QNAME for both
-	// standard DNSTT and native HTTP Custom-compatible framing.
-	clientID := turbotunnel.NewClientID()
-	autoQType := httpCustom && qtype == 0
+	autoQType := qtype == 0
 	if autoQType {
 		qtype = httpCustomAutoQTypes[0]
 	}
+	clientID := turbotunnel.NewClientID()
 	c := &DNSPacketConn{
 		clientID:        clientID,
 		domain:          domain,
 		transport:       transport,
-		httpCustom:      httpCustom,
 		qtype:           qtype,
 		autoQType:       autoQType,
-		pollChan:           make(chan struct{}, pollLimit),
-		QueuePacketConn:    turbotunnel.NewQueuePacketConnWithQueueSize(clientID, 0, queueSize),
+		pollChan:        make(chan struct{}, pollLimit),
+		QueuePacketConn: turbotunnel.NewQueuePacketConnWithQueueSize(clientID, 0, queueSize),
 	}
 	if autoQType {
 		c.autoQTypeCurrent.Store(uint32(qtype))
 		c.autoHandshakeKeys = make(map[string]struct{}, autoHandshakeReplayLimit)
 		c.autoReplayChan = make(chan httpCustomReplayPacket, autoHandshakeReplayQueue)
 		c.autoQTypeStop = make(chan struct{})
-		log.Printf("HTTPCustom AUTO enabled; probing NS, TXT, CNAME, SRV, MX, NULL every %s",
-			httpCustomAutoProbeInterval)
+		log.Printf("HTTPCustom AUTO enabled; probing NS, TXT, CNAME, SRV, MX, NULL every %s", httpCustomAutoProbeInterval)
 		c.loopWG.Add(1)
 		go func() {
 			defer c.loopWG.Done()
@@ -169,9 +114,6 @@ func newDNSPacketConn(transport net.PacketConn, addr net.Addr, domain dns.Name, 
 				return
 			default:
 				log.Printf("recvLoop: %v", err)
-				// An unexpected receive failure means this transport is no
-				// longer usable. Close it asynchronously so this goroutine
-				// can leave before Close waits for all loops.
 				go c.Close()
 			}
 		}
@@ -213,17 +155,11 @@ func (c *DNSPacketConn) currentHTTPcustomQType() uint16 {
 }
 
 func (c *DNSPacketConn) initialPollDelay() time.Duration {
-	if c.httpCustom {
-		return httpCustomInitPollDelay
-	}
-	return initPollDelay
+	return httpCustomInitPollDelay
 }
 
 func (c *DNSPacketConn) pollDelayCeiling() time.Duration {
-	if c.httpCustom {
-		return httpCustomMaxPollDelay
-	}
-	return maxPollDelay
+	return httpCustomMaxPollDelay
 }
 
 func (c *DNSPacketConn) SetHTTPcustomAutoKCPConv(conv uint32) {
@@ -399,46 +335,6 @@ func (c *DNSPacketConn) autoHTTPcustomQTypeLoop() {
 		}
 	}
 }
-
-// dnsResponsePayload extracts the downstream payload of a DNS response, encoded
-// into the RDATA of a TXT RR. It returns nil if the message doesn't pass format
-// checks, or if the name in its Question entry is not a subdomain of domain.
-func dnsResponsePayload(resp *dns.Message, domain dns.Name) []byte {
-	if resp.Flags&0x8000 != 0x8000 {
-		// QR != 1, this is not a response.
-		return nil
-	}
-	if resp.Flags&0x000f != dns.RcodeNoError {
-		return nil
-	}
-
-	if len(resp.Answer) != 1 {
-		return nil
-	}
-	answer := resp.Answer[0]
-
-	_, ok := answer.Name.TrimSuffix(domain)
-	if !ok {
-		// Not the name we are expecting.
-		return nil
-	}
-
-	if answer.Type != dns.RRTypeTXT {
-		// We only support TYPE == TXT.
-		return nil
-	}
-	payload, err := dns.DecodeRDataTXT(answer.Data)
-	if err != nil {
-		return nil
-	}
-
-	return payload
-}
-
-// nextPacket reads the next length-prefixed packet from r. It returns a nil
-// error only when a complete packet was read. It returns io.EOF only when there
-// were 0 bytes remaining to read from r. It returns io.ErrUnexpectedEOF when
-// EOF occurs in the middle of an encoded packet.
 func nextPacket(r *bytes.Reader) ([]byte, error) {
 	for {
 		var n uint16
@@ -505,33 +401,28 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 			continue
 		}
 
-		var payload []byte
 		responseQType := c.currentHTTPcustomQType()
 		if c.autoQType {
 			responseQType = httpCustomResponseQType(&resp, responseQType)
 		}
-		if c.httpCustom {
-			payload = decodeHTTPcustomAnswer(buf[:n], &resp, c.domain, responseQType)
-			c.httpCustomRecvCount++
-			count := c.httpCustomRecvCount
-			if verboseLogging && (count <= 30 || count%50 == 0) {
-				qname := "<none>"
-				if len(resp.Question) > 0 {
-					qname = resp.Question[0].Name.String()
-				}
-				log.Printf("HTTPCustom RX #%d id=%04x flags=%04x rcode=%d qtype=%s(%d) q=%s answers=%d authority=%d additional=%d decoded=%dB",
-					count, resp.ID, resp.Flags, resp.Rcode(), httpCustomQTypeName(responseQType), responseQType, qname, len(resp.Answer), len(resp.Authority), len(resp.Additional), len(payload))
-				for i, rr := range resp.Answer {
-					rdata := rr.Data
-					if len(rdata) > 64 {
-						rdata = rdata[:64]
-					}
-					log.Printf("HTTPCustom RR[%d] owner=%s type=%d class=%d ttl=%d rdlen=%d offset=%d rdata=%x",
-						i, rr.Name.String(), rr.Type, rr.Class, rr.TTL, len(rr.Data), rr.RDataOffset, rdata)
-				}
+		payload := decodeHTTPcustomAnswer(buf[:n], &resp, c.domain, responseQType)
+		c.httpCustomRecvCount++
+		count := c.httpCustomRecvCount
+		if verboseLogging && (count <= 30 || count%50 == 0) {
+			qname := "<none>"
+			if len(resp.Question) > 0 {
+				qname = resp.Question[0].Name.String()
 			}
-		} else {
-			payload = dnsResponsePayload(&resp, c.domain)
+			log.Printf("HTTPCustom RX #%d id=%04x flags=%04x rcode=%d qtype=%s(%d) q=%s answers=%d authority=%d additional=%d decoded=%dB",
+				count, resp.ID, resp.Flags, resp.Rcode(), httpCustomQTypeName(responseQType), responseQType, qname, len(resp.Answer), len(resp.Authority), len(resp.Additional), len(payload))
+			for i, rr := range resp.Answer {
+				rdata := rr.Data
+				if len(rdata) > 64 {
+					rdata = rdata[:64]
+				}
+				log.Printf("HTTPCustom RR[%d] owner=%s type=%d class=%d ttl=%d rdlen=%d offset=%d rdata=%x",
+					i, rr.Name.String(), rr.Type, rr.Class, rr.TTL, len(rr.Data), rr.RDataOffset, rdata)
+			}
 		}
 
 		// Pull out the packets contained in the payload.
@@ -543,11 +434,11 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 				break
 			}
 			any = true
-			if c.httpCustom && c.autoQType && c.autoQTypeConvSet.Load() &&
+			if c.autoQType && c.autoQTypeConvSet.Load() &&
 				httpCustomHasKCPPush(p, c.autoQTypeConv.Load()) {
 				c.lockHTTPcustomAutoQType(responseQType)
 			}
-			if c.httpCustom && c.httpCustomRecvCount <= 30 {
+			if c.httpCustomRecvCount <= 30 {
 				logHTTPcustomKCP("RX", p)
 			}
 			c.QueuePacketConn.QueueIncoming(p, addr)
@@ -579,111 +470,6 @@ func chunks(p []byte, n int) [][]byte {
 		p = p[sz:]
 	}
 	return result
-}
-
-// send sends p as a single packet encoded into a DNS query, using
-// transport.WriteTo(query, addr). The length of p must be less than 224 bytes.
-//
-// Here is an example of how a packet is encoded into a DNS name, using
-//
-//	p = "supercalifragilisticexpialidocious"
-//	c.clientID = "CLIENTID"
-//	domain = "t.example.com"
-//
-// as the input.
-//
-//  0. Start with the raw packet contents.
-//
-//	supercalifragilisticexpialidocious
-//
-//  1. Length-prefix the packet and add random padding. A length prefix L < 0xe0
-//     means a data packet of L bytes. A length prefix L ≥ 0xe0 means padding
-//     of L − 0xe0 bytes (not counting the length of the length prefix itself).
-//
-//	\xe3\xd9\xa3\x15\x22supercalifragilisticexpialidocious
-//
-//  2. Prefix the ClientID.
-//
-//	CLIENTID\xe3\xd9\xa3\x15\x22supercalifragilisticexpialidocious
-//
-//  3. Base32-encode, without padding and in lower case.
-//
-//	ingesrkokreujy6zumkse43vobsxey3bnruwm4tbm5uwy2ltoruwgzlyobuwc3djmrxwg2lpovzq
-//
-//  4. Break into labels of at most 63 octets.
-//
-//	ingesrkokreujy6zumkse43vobsxey3bnruwm4tbm5uwy2ltoruwgzlyobuwc3d.jmrxwg2lpovzq
-//
-//  5. Append the domain.
-//
-//	ingesrkokreujy6zumkse43vobsxey3bnruwm4tbm5uwy2ltoruwgzlyobuwc3d.jmrxwg2lpovzq.t.example.com
-func (c *DNSPacketConn) send(transport net.PacketConn, p []byte, addr net.Addr) error {
-	if c.httpCustom {
-		return c.sendHTTPcustom(transport, p, addr)
-	}
-	var decoded []byte
-	{
-		if len(p) >= 224 {
-			return fmt.Errorf("too long")
-		}
-		var buf bytes.Buffer
-		// ClientID
-		buf.Write(c.clientID[:])
-		n := numPadding
-		if len(p) == 0 {
-			n = numPaddingForPoll
-		}
-		// Padding / cache inhibition
-		buf.WriteByte(byte(224 + n))
-		io.CopyN(&buf, rand.Reader, int64(n))
-		// Packet contents
-		if len(p) > 0 {
-			buf.WriteByte(byte(len(p)))
-			buf.Write(p)
-		}
-		decoded = buf.Bytes()
-	}
-
-	encoded := make([]byte, base32Encoding.EncodedLen(len(decoded)))
-	base32Encoding.Encode(encoded, decoded)
-	encoded = bytes.ToLower(encoded)
-	labels := chunks(encoded, 63)
-	labels = append(labels, c.domain...)
-	name, err := dns.NewName(labels)
-	if err != nil {
-		return err
-	}
-
-	var id uint16
-	binary.Read(rand.Reader, binary.BigEndian, &id)
-	query := &dns.Message{
-		ID:    id,
-		Flags: 0x0100, // QR = 0, RD = 1
-		Question: []dns.Question{
-			{
-				Name:  name,
-				Type:  dns.RRTypeTXT,
-				Class: dns.ClassIN,
-			},
-		},
-		// EDNS(0)
-		Additional: []dns.RR{
-			{
-				Name:  dns.Name{},
-				Type:  dns.RRTypeOPT,
-				Class: 4096, // requester's UDP payload size
-				TTL:   0,    // extended RCODE and flags
-				Data:  []byte{},
-			},
-		},
-	}
-	buf, err := query.WireFormat()
-	if err != nil {
-		return err
-	}
-
-	_, err = transport.WriteTo(buf, addr)
-	return err
 }
 
 // sendLoop takes packets that have been written using c.WriteTo, and sends them
@@ -781,7 +567,7 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		} else if c.autoQType {
 			err = c.sendHTTPcustomAutoFresh(transport, p, addr)
 		} else {
-			err = c.send(transport, p, addr)
+			err = c.sendHTTPcustom(transport, p, addr)
 		}
 		if err != nil {
 			select {

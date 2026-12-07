@@ -1,60 +1,29 @@
-// dnstt-client is the client end of a DNS tunnel.
+// dnstt-client is the OpenWrt HTTP Custom SlowDNS client.
 //
 // Usage:
+//   dnstt-client -udp 1.1.1.1:53 -qtype auto -pubkey-file server.pub DOMAIN LOCALADDR
 //
-//	dnstt-client [-doh URL|-dot ADDR|-udp ADDR] (-pubkey PUBKEY|-pubkey-file PUBKEYFILE) DOMAIN LOCALADDR
+// It carries KCP over UDP DNS using HTTP Custom RR carriers, then Noise NK
+// and smux over the resulting reliable stream. UDP + HTTP Custom is the only
+// supported DNS transport.
 //
-// Examples:
-//
-//	dnstt-client -doh https://resolver.example/dns-query -pubkey-file server.pub t.example.com 127.0.0.1:7000
-//	dnstt-client -dot resolver.example:853 -pubkey-file server.pub t.example.com 127.0.0.1:7000
-//
-// The program supports DNS over HTTPS (DoH), DNS over TLS (DoT), and UDP DNS.
-// Use one of these options:
-//
-//	-doh https://resolver.example/dns-query
-//	-dot resolver.example:853
-//	-udp resolver.example:53
-//
-// You can give the server's public key as a file or as a hex string. Use
-// "dnstt-server -gen-key" to get the public key.
-//
-//	-pubkey-file server.pub
-//	-pubkey 0000111122223333444455556666777788889999aaaabbbbccccddddeeeeffff
-//
-// DOMAIN is the root of the DNS zone reserved for the tunnel. See README for
-// instructions on setting it up.
-//
-// LOCALADDR is the TCP address that will listen for connections and forward
-// them over the tunnel.
-//
-// In -doh and -dot modes, the program's TLS fingerprint is camouflaged with
-// uTLS by default. The specific TLS fingerprint is selected randomly from a
-// weighted distribution. You can set your own distribution (or specific single
-// fingerprint) using the -utls option. The special value "none" disables uTLS.
-//
-//	-utls '3*Firefox,2*Chrome,1*iOS'
-//	-utls Firefox
-//	-utls none
+// DOMAIN is the root of the DNS zone reserved for the tunnel.
+// LOCALADDR is the TCP listener used by the local SSH client.
+
 package main
 
 import (
-	"context"
-	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
-	utls "github.com/refraction-networking/utls"
 	"github.com/xtaci/kcp-go/v5"
 	"github.com/xtaci/smux"
 	"www.bamsoftware.com/git/dnstt.git/dns"
@@ -65,26 +34,6 @@ import (
 // smux streams will be closed after this much time without receiving data.
 const idleTimeout = 2 * time.Minute
 
-// dnsNameCapacity returns the number of bytes remaining for encoded data after
-// including domain in a DNS name.
-func dnsNameCapacity(domain dns.Name) int {
-	// Names must be 255 octets or shorter in total length.
-	// https://tools.ietf.org/html/rfc1035#section-2.3.4
-	capacity := 255
-	// Subtract the length of the null terminator.
-	capacity -= 1
-	for _, label := range domain {
-		// Subtract the length of the label and the length octet.
-		capacity -= len(label) + 1
-	}
-	// Each label may be up to 63 bytes long and requires 64 bytes to
-	// encode.
-	capacity = capacity * 63 / 64
-	// Base32 expands every 5 bytes to 8.
-	capacity = capacity * 5 / 8
-	return capacity
-}
-
 // readKeyFromFile reads a key from a named file.
 func readKeyFromFile(filename string) ([]byte, error) {
 	f, err := os.Open(filename)
@@ -93,38 +42,6 @@ func readKeyFromFile(filename string) ([]byte, error) {
 	}
 	defer f.Close()
 	return noise.ReadKey(f)
-}
-
-// sampleUTLSDistribution parses a weighted uTLS Client Hello ID distribution
-// string of the form "3*Firefox,2*Chrome,1*iOS", matches each label to a
-// utls.ClientHelloID from utlsClientHelloIDMap, and randomly samples one
-// utls.ClientHelloID from the distribution.
-func sampleUTLSDistribution(spec string) (*utls.ClientHelloID, error) {
-	weights, labels, err := parseWeightedList(spec)
-	if err != nil {
-		return nil, err
-	}
-	var totalWeight uint64
-	for _, weight := range weights {
-		totalWeight += uint64(weight)
-	}
-	if totalWeight == 0 {
-		return nil, fmt.Errorf("TLS fingerprint distribution has zero total weight")
-	}
-	ids := make([]*utls.ClientHelloID, 0, len(labels))
-	for _, label := range labels {
-		var id *utls.ClientHelloID
-		if label == "none" {
-			id = nil
-		} else {
-			id = utlsLookup(label)
-			if id == nil {
-				return nil, fmt.Errorf("unknown TLS fingerprint %q", label)
-			}
-		}
-		ids = append(ids, id)
-	}
-	return ids[sampleWeighted(weights)], nil
 }
 
 func handle(local *net.TCPConn, sess *smux.Session, conv uint32) error {
@@ -209,25 +126,9 @@ func selectHTTPcustomKCPProfile(name string) (httpCustomKCPProfile, error) {
 	}
 }
 
-func udpListenNetwork(addr *net.UDPAddr) string {
-	if addr == nil || addr.IP == nil {
-		return "udp"
-	}
-	if addr.IP.To4() != nil {
-		return "udp4"
-	}
-	if addr.IP.To16() != nil {
-		return "udp6"
-	}
-	return "udp"
-}
-
-func selectKCPWindow(requested int, httpCustom bool) (int, error) {
+func selectKCPWindow(requested int) (int, error) {
 	if requested == 0 {
-		if httpCustom {
-			return 512, nil
-		}
-		return turbotunnel.QueueSize / 2, nil
+		return 512, nil
 	}
 	if requested < 1 || requested > 4096 {
 		return 0, fmt.Errorf("KCP window %d outside supported range 1..4096", requested)
@@ -260,14 +161,14 @@ func noiseClientWithTimeout(conn net.Conn, pubkey []byte, timeout time.Duration)
 	return rw, nil
 }
 
-func run(pubkey []byte, domain dns.Name, localAddr *net.TCPAddr, remoteAddr net.Addr, pconn net.PacketConn, httpCustom bool, qtype uint16, kcpWindow int, kcpProfile string, noiseHandshakeTimeout time.Duration) error {
+func run(pubkey []byte, domain dns.Name, localAddr *net.TCPAddr, remoteAddr net.Addr, pconn net.PacketConn, qtype uint16, kcpWindow int, kcpProfile string, noiseHandshakeTimeout time.Duration) error {
 	defer pconn.Close()
 
 	var autoQTypeController interface {
 		SetHTTPcustomAutoKCPConv(uint32)
 		StopHTTPcustomAutoQType()
 	}
-	if httpCustom && qtype == 0 {
+	if qtype == 0 {
 		controller, ok := pconn.(interface {
 			SetHTTPcustomAutoKCPConv(uint32)
 			StopHTTPcustomAutoQType()
@@ -283,17 +184,12 @@ func run(pubkey []byte, domain dns.Name, localAddr *net.TCPAddr, remoteAddr net.
 		return fmt.Errorf("Noise handshake timeout cannot be negative")
 	}
 
-	mtu := dnsNameCapacity(domain) - 8 - 1 - numPadding - 1 // standard DNSTT client ID and padding overhead
-	if httpCustom {
-		// QTYPE 0 is an internal Auto setting, never a wire QTYPE. The
-		// Base32 calculation remains conservative even if NULL is selected.
-		mtu = httpCustomTransportMTU(domain, qtype)
-		if qtype == 0 {
-			log.Printf("HTTP Custom SlowDNS enabled: QTYPE=AUTO")
-		} else {
-			log.Printf("HTTP Custom SlowDNS enabled: QTYPE=%s (%d)",
-				httpCustomQTypeName(qtype), qtype)
-		}
+	mtu := httpCustomTransportMTU(domain, qtype)
+	if qtype == 0 {
+		log.Printf("HTTP Custom SlowDNS enabled: QTYPE=AUTO")
+	} else {
+		log.Printf("HTTP Custom SlowDNS enabled: QTYPE=%s (%d)",
+			httpCustomQTypeName(qtype), qtype)
 	}
 	if mtu < 80 {
 		return fmt.Errorf("domain %s leaves only %d bytes for payload", domain, mtu)
@@ -316,29 +212,17 @@ func run(pubkey []byte, domain dns.Name, localAddr *net.TCPAddr, remoteAddr net.
 	// Match the recovered native HTTP Custom profile by default. The
 	// conservative profile is opt-in for high-RTT or high-jitter resolvers.
 	conn.SetStreamMode(true)
-	if httpCustom {
-		profile, profileErr := selectHTTPcustomKCPProfile(kcpProfile)
-		if profileErr != nil {
-			return profileErr
-		}
-		conn.SetNoDelay(profile.nodelay, profile.interval, profile.fastresend, profile.nocwnd)
-		conn.SetACKNoDelay(profile.ackNoDelay)
-		conn.SetWriteDelay(profile.writeDelay)
-		log.Printf("KCP profile: HTTP Custom %s nodelay=%d interval=%d fastresend=%d nc=%d ackNoDelay=%t writeDelay=%t",
-			profile.name, profile.nodelay, profile.interval, profile.fastresend,
-			profile.nocwnd, profile.ackNoDelay, profile.writeDelay)
-	} else {
-		if kcpProfile != "" && !strings.EqualFold(kcpProfile, "native") {
-			return fmt.Errorf("-kcp-profile is available only with -httpcustom")
-		}
-		conn.SetNoDelay(
-			0, // upstream default nodelay
-			0, // upstream default interval
-			0, // upstream default resend
-			1, // nc=1 => congestion window off
-		)
+	profile, profileErr := selectHTTPcustomKCPProfile(kcpProfile)
+	if profileErr != nil {
+		return profileErr
 	}
-	kcpWindow, err = selectKCPWindow(kcpWindow, httpCustom)
+	conn.SetNoDelay(profile.nodelay, profile.interval, profile.fastresend, profile.nocwnd)
+	conn.SetACKNoDelay(profile.ackNoDelay)
+	conn.SetWriteDelay(profile.writeDelay)
+	log.Printf("KCP profile: HTTP Custom %s nodelay=%d interval=%d fastresend=%d nc=%d ackNoDelay=%t writeDelay=%t",
+		profile.name, profile.nodelay, profile.interval, profile.fastresend,
+		profile.nocwnd, profile.ackNoDelay, profile.writeDelay)
+	kcpWindow, err = selectKCPWindow(kcpWindow)
 	if err != nil {
 		return err
 	}
@@ -411,16 +295,13 @@ func run(pubkey []byte, domain dns.Name, localAddr *net.TCPAddr, remoteAddr net.
 	}
 }
 
-var dialerControl func(network, address string, c syscall.RawConn) error = nil
-
 // verboseLogging enables packet-level HTTP Custom and KCP diagnostics.
 var verboseLogging bool
 
 // appendSSPluginFeatureFlags adds optional HTTP Custom settings to the
 // reconstructed command line used by shadowsocks-style plugin invocation.
-// These flags must be inserted before DOMAIN and LOCALADDR for flag.Parse.
 func appendSSPluginFeatureFlags(args []string, pluginOptions string) []string {
-	var httpCustomOption, qtypeOption, kcpWindowOption string
+	var qtypeOption, kcpWindowOption string
 	var kcpProfileOption, noiseTimeoutOption, verboseOption string
 	for _, option := range strings.Split(pluginOptions, ";") {
 		parts := strings.SplitN(option, "=", 2)
@@ -429,8 +310,6 @@ func appendSSPluginFeatureFlags(args []string, pluginOptions string) []string {
 		}
 		key, value := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
 		switch key {
-		case "httpcustom":
-			httpCustomOption = value
 		case "qtype":
 			qtypeOption = value
 		case "kcp-window":
@@ -442,12 +321,6 @@ func appendSSPluginFeatureFlags(args []string, pluginOptions string) []string {
 		case "verbose":
 			verboseOption = value
 		}
-	}
-	if strings.EqualFold(httpCustomOption, "true") ||
-		strings.EqualFold(httpCustomOption, "yes") ||
-		strings.EqualFold(httpCustomOption, "on") ||
-		httpCustomOption == "1" {
-		args = append(args, "-httpcustom")
 	}
 	if qtypeOption != "" {
 		args = append(args, "-qtype", qtypeOption)
@@ -481,102 +354,50 @@ func queueSizeForKCPWindow(window int) int {
 }
 
 func main() {
-	// If no command-line arguments are given, try to read options from
-	// environment variables, for compatibility with shadowsocks plugins.
-	// ss-local -s 0.0.0.1 -p 1 -l 1080 -k password --plugin dnstt-client --plugin-opts 'doh=https://doh.example/dns-query;domain=<domain>;pubkey=<pubkey>'
+	// Support the legacy shadowsocks-plugin environment, but accept UDP only.
 	if len(os.Args) == 1 {
 		pluginOpts := os.Getenv("SS_PLUGIN_OPTIONS")
 		if pluginOpts != "" {
-			var transportFlag, resolver, pubkey, domainStr string
-
-			// Parse the semicolon-separated list of options.
-			options := strings.Split(pluginOpts, ";")
-			for _, opt := range options {
+			var udpResolver, pubkey, domainStr string
+			for _, opt := range strings.Split(pluginOpts, ";") {
 				parts := strings.SplitN(opt, "=", 2)
 				if len(parts) != 2 {
 					continue
 				}
 				key, value := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
 				switch key {
-				case "doh":
-					transportFlag = "-doh"
-					resolver = value
-				case "dot":
-					transportFlag = "-dot"
-					resolver = value
 				case "udp":
-					transportFlag = "-udp"
-					resolver = value
+					udpResolver = value
 				case "pubkey":
 					pubkey = value
 				case "domain":
 					domainStr = value
-				case "__android_vpn":
-					dialerControl = dialerControlVpn
 				}
 			}
 
 			localHost := os.Getenv("SS_LOCAL_HOST")
 			localPort := os.Getenv("SS_LOCAL_PORT")
-
-			// Validate that we have all the required options, mimicking the shell script's checks.
-			if transportFlag == "" {
-				fmt.Fprintf(os.Stderr, "dnstt-client: SS_PLUGIN_OPTIONS must contain one of: doh, dot, or udp")
-				os.Exit(1)
-			}
-			if resolver == "" {
+			if udpResolver == "" {
 				remoteHost := os.Getenv("SS_REMOTE_HOST")
 				remotePort := os.Getenv("SS_REMOTE_PORT")
-				if remoteHost == "" || remotePort == "" {
-					fmt.Fprintf(os.Stderr, "dnstt-client: SS_PLUGIN_OPTIONS must contain one of: doh, dot, or udp")
-					os.Exit(1)
-				}
-				resolver = net.JoinHostPort(remoteHost, remotePort)
-			}
-			if transportFlag == "-doh" {
-				if !strings.HasPrefix(strings.ToLower(resolver), "https://") {
-					resolver = "https://" + resolver + "/dns-query"
+				if remoteHost != "" && remotePort != "" {
+					udpResolver = net.JoinHostPort(remoteHost, remotePort)
 				}
 			}
-			if pubkey == "" {
-				fmt.Fprintf(os.Stderr, "dnstt-client: SS_PLUGIN_OPTIONS must contain pubkey")
-				os.Exit(1)
-			}
-			if domainStr == "" {
-				fmt.Fprintf(os.Stderr, "dnstt-client: SS_PLUGIN_OPTIONS must contain domain")
-				os.Exit(1)
-			}
-			if localHost == "" {
-				fmt.Fprintf(os.Stderr, "dnstt-client: SS_LOCAL_HOST environment variable not set")
-				os.Exit(1)
-			}
-			if localPort == "" {
-				fmt.Fprintf(os.Stderr, "dnstt-client: SS_LOCAL_PORT environment variable not set")
+			if udpResolver == "" || pubkey == "" || domainStr == "" || localHost == "" || localPort == "" {
+				fmt.Fprintln(os.Stderr, "dnstt-client: SS_PLUGIN_OPTIONS requires udp, pubkey, and domain; SS_LOCAL_HOST and SS_LOCAL_PORT must also be set")
 				os.Exit(1)
 			}
 
-			// Reconstruct os.Args so the existing flag-parsing logic can be used.
-			// Feature flags must precede the positional DOMAIN and LOCALADDR.
-			args := []string{
-				os.Args[0],
-				transportFlag,
-				resolver,
-				"-pubkey",
-				pubkey,
-			}
+			args := []string{os.Args[0], "-udp", udpResolver, "-pubkey", pubkey}
 			args = appendSSPluginFeatureFlags(args, pluginOpts)
 			args = append(args, domainStr, net.JoinHostPort(localHost, localPort))
 			os.Args = args
 		}
 	}
 
-	var dohURL string
-	var dotAddr string
-	var pubkeyFilename string
-	var pubkeyString string
 	var udpAddr string
-	var utlsDistribution string
-	var httpCustom bool
+	var pubkeyFilename, pubkeyString string
 	var slowDNSQType string
 	var kcpWindow int
 	var kcpProfile string
@@ -584,88 +405,54 @@ func main() {
 
 	flag.Usage = func() {
 		fmt.Fprintf(flag.CommandLine.Output(), `Usage:
-  %[1]s [-doh URL|-dot ADDR|-udp ADDR] (-pubkey PUBKEY|-pubkey-file PUBKEYFILE) DOMAIN LOCALADDR
+  %s -udp IPv4[:PORT] (-pubkey PUBKEY|-pubkey-file PUBKEYFILE) DOMAIN LOCALADDR
 
-Examples:
-  %[1]s -doh https://resolver.example/dns-query -pubkey-file server.pub t.example.com 127.0.0.1:7000
-  %[1]s -dot resolver.example:853 -pubkey-file server.pub t.example.com 127.0.0.1:7000
+Example:
+  %s -udp 1.1.1.1:53 -qtype auto -pubkey-file server.pub t.example.com 127.0.0.1:7000
 
-`, os.Args[0])
+The only supported transport is UDP with HTTP Custom DNS framing.
+`, os.Args[0], os.Args[0])
 		flag.PrintDefaults()
-		labels := make([]string, 0, len(utlsClientHelloIDMap))
-		labels = append(labels, "none")
-		for _, entry := range utlsClientHelloIDMap {
-			labels = append(labels, entry.Label)
-		}
-		fmt.Fprintf(flag.CommandLine.Output(), `
-Known TLS fingerprints for -utls are:
-`)
-		i := 0
-		for i < len(labels) {
-			var line strings.Builder
-			fmt.Fprintf(&line, "  %s", labels[i])
-			w := 2 + len(labels[i])
-			i++
-			for i < len(labels) && w+1+len(labels[i]) <= 72 {
-				fmt.Fprintf(&line, " %s", labels[i])
-				w += 1 + len(labels[i])
-				i++
-			}
-			fmt.Fprintln(flag.CommandLine.Output(), line.String())
-		}
 	}
-	flag.StringVar(&dohURL, "doh", "", "URL of DoH resolver")
-	flag.StringVar(&dotAddr, "dot", "", "address of DoT resolver")
+	flag.StringVar(&udpAddr, "udp", "", "IPv4 address of the UDP DNS resolver (optional :port, default 53)")
 	flag.StringVar(&pubkeyString, "pubkey", "", fmt.Sprintf("server public key (%d hex digits)", noise.KeyLen*2))
 	flag.StringVar(&pubkeyFilename, "pubkey-file", "", "read server public key from file")
-	flag.StringVar(&udpAddr, "udp", "", "address of UDP DNS resolver")
-	flag.BoolVar(&httpCustom, "httpcustom", false, "use HTTP Custom SlowDNS DNS framing (UDP only)")
-	flag.StringVar(&slowDNSQType, "qtype", "ns", "HTTP Custom RR mode: auto, ns, cname, null, mx, txt, or srv")
-	flag.IntVar(&kcpWindow, "kcp-window", 0, "KCP send/receive window (HTTP Custom defaults to 512; standard mode defaults to upstream QueueSize/2)")
+	flag.StringVar(&slowDNSQType, "qtype", "auto", "HTTP Custom RR mode: auto, ns, cname, null, mx, txt, or srv")
+	flag.IntVar(&kcpWindow, "kcp-window", 512, "KCP send/receive window (1..4096)")
 	flag.StringVar(&kcpProfile, "kcp-profile", "native", "HTTP Custom KCP profile: native (default) or conservative")
 	flag.DurationVar(&noiseHandshakeTimeout, "noise-timeout", 60*time.Second, "Noise NK handshake timeout; use 0 to disable")
 	flag.BoolVar(&verboseLogging, "verbose", false, "enable verbose HTTP Custom and KCP packet diagnostics")
-	flag.StringVar(&utlsDistribution, "utls",
-		"4*random,3*Firefox_120,1*Firefox_105,3*Chrome_120,1*Chrome_102,1*iOS_14,1*iOS_13",
-		"choose TLS fingerprint from weighted distribution")
 	flag.Parse()
 
-	qtype := uint16(0)
-	httpCustomQueueSize := turbotunnel.QueueSize
 	if noiseHandshakeTimeout < 0 {
-		fmt.Fprintf(os.Stderr, "invalid -noise-timeout: value cannot be negative\n")
+		fmt.Fprintln(os.Stderr, "invalid -noise-timeout: value cannot be negative")
 		os.Exit(2)
 	}
-	if httpCustom {
-		if _, profileErr := selectHTTPcustomKCPProfile(kcpProfile); profileErr != nil {
-			fmt.Fprintf(os.Stderr, "invalid -kcp-profile: %v\n", profileErr)
-			os.Exit(2)
-		}
-		if udpAddr == "" || dohURL != "" || dotAddr != "" {
-			fmt.Fprintf(os.Stderr, "-httpcustom currently requires -udp; DoH and DoT are not enabled for this mode\n")
-			os.Exit(2)
-		}
-		parsedQType, parseErr := parseHTTPcustomQType(slowDNSQType)
-		if parseErr != nil {
-			fmt.Fprintf(os.Stderr, "invalid -qtype: %v\n", parseErr)
-			os.Exit(2)
-		}
-		qtype = parsedQType
-
-		selectedWindow, windowErr := selectKCPWindow(kcpWindow, true)
-		if windowErr != nil {
-			fmt.Fprintf(os.Stderr, "invalid -kcp-window: %v\n", windowErr)
-			os.Exit(2)
-		}
-		httpCustomQueueSize = queueSizeForKCPWindow(selectedWindow)
+	if udpAddr == "" {
+		fmt.Fprintln(os.Stderr, "the -udp IPv4 resolver address is required")
+		os.Exit(2)
+	}
+	if _, err := selectHTTPcustomKCPProfile(kcpProfile); err != nil {
+		fmt.Fprintf(os.Stderr, "invalid -kcp-profile: %v\n", err)
+		os.Exit(2)
+	}
+	qtype, err := parseHTTPcustomQType(slowDNSQType)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid -qtype: %v\n", err)
+		os.Exit(2)
+	}
+	kcpWindow, err = selectKCPWindow(kcpWindow)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "invalid -kcp-window: %v\n", err)
+		os.Exit(2)
 	}
 
 	log.SetFlags(log.LstdFlags | log.LUTC)
-
 	if flag.NArg() != 2 {
 		flag.Usage()
 		os.Exit(1)
 	}
+
 	domain, err := dns.ParseName(flag.Arg(0))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "invalid domain %+q: %v\n", flag.Arg(0), err)
@@ -679,17 +466,15 @@ Known TLS fingerprints for -utls are:
 
 	var pubkey []byte
 	if pubkeyFilename != "" && pubkeyString != "" {
-		fmt.Fprintf(os.Stderr, "only one of -pubkey and -pubkey-file may be used\n")
+		fmt.Fprintln(os.Stderr, "only one of -pubkey and -pubkey-file may be used")
 		os.Exit(1)
 	} else if pubkeyFilename != "" {
-		var err error
 		pubkey, err = readKeyFromFile(pubkeyFilename)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "cannot read pubkey from file: %v\n", err)
 			os.Exit(1)
 		}
 	} else if pubkeyString != "" {
-		var err error
 		pubkey, err = noise.DecodeKey(pubkeyString)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "pubkey format error: %v\n", err)
@@ -697,110 +482,28 @@ Known TLS fingerprints for -utls are:
 		}
 	}
 	if len(pubkey) == 0 {
-		fmt.Fprintf(os.Stderr, "the -pubkey or -pubkey-file option is required\n")
+		fmt.Fprintln(os.Stderr, "the -pubkey or -pubkey-file option is required")
 		os.Exit(1)
 	}
 
-	utlsClientHelloID, err := sampleUTLSDistribution(utlsDistribution)
+	remoteAddr, err := net.ResolveUDPAddr("udp4", udpAddr)
+	if err != nil || remoteAddr == nil || remoteAddr.IP == nil || remoteAddr.IP.To4() == nil {
+		if err == nil {
+			err = fmt.Errorf("resolver must resolve to an IPv4 address")
+		}
+		fmt.Fprintf(os.Stderr, "invalid UDP resolver %q: %v\n", udpAddr, err)
+		os.Exit(1)
+	}
+	pconn, err := net.ListenPacket("udp4", ":0")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "parsing -utls: %v\n", err)
-		os.Exit(1)
-	}
-	if utlsClientHelloID != nil {
-		log.Printf("uTLS fingerprint %s %s", utlsClientHelloID.Client, utlsClientHelloID.Version)
-	}
-
-	// Iterate over the remote resolver address options and select one and
-	// only one.
-	var remoteAddr net.Addr
-	var pconn net.PacketConn
-	for _, opt := range []struct {
-		s string
-		f func(string) (net.Addr, net.PacketConn, error)
-	}{
-		// -doh
-		{dohURL, func(s string) (net.Addr, net.PacketConn, error) {
-			addr := turbotunnel.DummyAddr{}
-			var rt http.RoundTripper
-			if utlsClientHelloID == nil {
-				transport := http.DefaultTransport.(*http.Transport).Clone()
-				// Disable DefaultTransport's default Proxy =
-				// ProxyFromEnvironment setting, for conformity
-				// with utlsRoundTripper and with DoT mode,
-				// which do not take a proxy from the
-				// environment.
-				transport.Proxy = nil
-				transport.DialContext = (&net.Dialer{Control: dialerControl}).DialContext
-				rt = transport
-			} else {
-				rt = NewUTLSRoundTripper(nil, utlsClientHelloID)
-			}
-			pconn, err := NewHTTPPacketConn(rt, dohURL, 32)
-			return addr, pconn, err
-		}},
-		// -dot
-		{dotAddr, func(s string) (net.Addr, net.PacketConn, error) {
-			addr := turbotunnel.DummyAddr{}
-			var dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error)
-			if utlsClientHelloID == nil {
-				dialTLSContext = (&tls.Dialer{
-					NetDialer: &net.Dialer{
-						Control: dialerControl,
-					},
-				}).DialContext
-			} else {
-				dialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-					return utlsDialContext(ctx, network, addr, nil, utlsClientHelloID)
-				}
-			}
-			pconn, err := NewTLSPacketConn(dotAddr, dialTLSContext)
-			return addr, pconn, err
-		}},
-		// -udp
-		{udpAddr, func(s string) (net.Addr, net.PacketConn, error) {
-			addr, err := net.ResolveUDPAddr("udp", s)
-			if err != nil {
-				return nil, nil, err
-			}
-			lc := net.ListenConfig{
-				Control: dialerControl,
-			}
-			network := udpListenNetwork(addr)
-			localAddress := ":0"
-			if network == "udp6" {
-				localAddress = "[::]:0"
-			}
-			pconn, err := lc.ListenPacket(context.Background(), network, localAddress)
-			return addr, pconn, err
-		}},
-	} {
-		if opt.s == "" {
-			continue
-		}
-		if pconn != nil {
-			fmt.Fprintf(os.Stderr, "only one of -doh, -dot, and -udp may be given\n")
-			os.Exit(1)
-		}
-		var err error
-		remoteAddr, pconn, err = opt.f(opt.s)
-		if err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-	}
-	if pconn == nil {
-		fmt.Fprintf(os.Stderr, "one of -doh, -dot, or -udp is required\n")
+		fmt.Fprintf(os.Stderr, "opening UDP socket: %v\n", err)
 		os.Exit(1)
 	}
 
-	if httpCustom {
-		log.Printf("HTTP Custom packet queue capacity: %d incoming/outgoing", httpCustomQueueSize)
-		pconn = NewHTTPcustomDNSPacketConnWithQueueSize(pconn, remoteAddr, domain, qtype, httpCustomQueueSize)
-	} else {
-		pconn = NewDNSPacketConnWithQueueSize(pconn, remoteAddr, domain, queueSizeForKCPWindow(kcpWindow))
-	}
-	err = run(pubkey, domain, localAddr, remoteAddr, pconn, httpCustom, qtype, kcpWindow, kcpProfile, noiseHandshakeTimeout)
-	if err != nil {
+	httpCustomQueueSize := queueSizeForKCPWindow(kcpWindow)
+	log.Printf("HTTP Custom packet queue capacity: %d incoming/outgoing", httpCustomQueueSize)
+	pconn = NewHTTPcustomDNSPacketConnWithQueueSize(pconn, remoteAddr, domain, qtype, httpCustomQueueSize)
+	if err := run(pubkey, domain, localAddr, remoteAddr, pconn, qtype, kcpWindow, kcpProfile, noiseHandshakeTimeout); err != nil {
 		log.Fatal(err)
 	}
 }

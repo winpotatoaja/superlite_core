@@ -36,7 +36,6 @@ main() {
     }
 
     SLOWDNS_ENABLED=$(uci_value enabled)
-    DNS_TRANSPORT=$(uci_value DNS_TRANSPORT)
     DNS_RESOLVER=$(uci_value DNS_RESOLVER)
     DNS_UDP_IP=$(uci_value DNS_UDP_IP)
     DNS_QTYPE=$(uci_value Type_DNS)
@@ -50,96 +49,38 @@ main() {
         return 1
     }
 
-    [ -n "$DNS_TRANSPORT" ] || DNS_TRANSPORT="UDP"
-    DNS_TRANSPORT=$(printf '%s' "$DNS_TRANSPORT" | tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="$DNS_UDP_IP"
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="1.1.1.1"
-
-    case "$DNS_TRANSPORT" in
-        UDP)
-            case "$DNS_RESOLVER" in
-                *:*)
-                    DNS_HOST=${DNS_RESOLVER%:*}
-                    DNS_PORT=${DNS_RESOLVER##*:}
-                    ;;
-                *)
-                    DNS_HOST="$DNS_RESOLVER"
-                    DNS_PORT="53"
-                    ;;
-            esac
-            host_ok "$DNS_HOST" || {
-                log_error "The UDP DNS resolver must be a valid IPv4 address or hostname (optionally followed by :port)."
-                return 1
-            }
-            valid_port "$DNS_PORT" || {
-                log_error "The UDP DNS port must be between 1 and 65535."
-                return 1
-            }
-            [ -n "$DNS_QTYPE" ] || DNS_QTYPE="AUTO"
-            case "$DNS_QTYPE" in
-                AUTO|Auto|auto) DNS_QTYPE="auto" ;;
-                NS|ns) DNS_QTYPE="ns" ;;
-                TXT|txt) DNS_QTYPE="txt" ;;
-                MX|mx) DNS_QTYPE="mx" ;;
-                CNAME|cname) DNS_QTYPE="cname" ;;
-                NULL|null) DNS_QTYPE="null" ;;
-                SRV|srv) DNS_QTYPE="srv" ;;
-                *)
-                    log_error "Unsupported QTYPE: $DNS_QTYPE. Choose AUTO, NS, TXT, MX, CNAME, NULL, or SRV."
-                    return 1
-                    ;;
-            esac
-            ;;
-        DOH)
-            case "$DNS_RESOLVER" in
-                https://*) ;;
-                *)
-                    log_error "The DoH resolver must be a complete HTTPS URL, for example https://cloudflare-dns.com/dns-query."
-                    return 1
-                    ;;
-            esac
-            DNS_AUTHORITY=${DNS_RESOLVER#https://}
-            DNS_AUTHORITY=${DNS_AUTHORITY%%/*}
-            DNS_AUTHORITY=${DNS_AUTHORITY%%\?*}
-            DNS_AUTHORITY=${DNS_AUTHORITY%%#*}
-            DNS_HOST=${DNS_AUTHORITY%%:*}
-            host_ok "$DNS_HOST" || {
-                log_error "The DoH URL contains an empty or invalid hostname."
-                return 1
-            }
-            case "$DNS_AUTHORITY" in
-                *:*)
-                    DNS_PORT=${DNS_AUTHORITY##*:}
-                    valid_port "$DNS_PORT" || {
-                        log_error "The port in the DoH URL must be between 1 and 65535."
-                        return 1
-                    }
-                    ;;
-            esac
-            ;;
-        DOT)
-            case "$DNS_RESOLVER" in
-                *:*)
-                    DNS_HOST=${DNS_RESOLVER%:*}
-                    DNS_PORT=${DNS_RESOLVER##*:}
-                    ;;
-                *)
-                    DNS_HOST="$DNS_RESOLVER"
-                    DNS_PORT="853"
-                    DNS_RESOLVER="$DNS_HOST:853"
-                    ;;
-            esac
-            host_ok "$DNS_HOST" || {
-                log_error "The DoT resolver must be a hostname or IPv4 address (optionally followed by :853)."
-                return 1
-            }
-            valid_port "$DNS_PORT" || {
-                log_error "The DoT port must be between 1 and 65535."
-                return 1
-            }
+    case "$DNS_RESOLVER" in
+        *:*)
+            DNS_HOST=${DNS_RESOLVER%:*}
+            DNS_PORT=${DNS_RESOLVER##*:}
             ;;
         *)
-            log_error "DNS transport '$DNS_TRANSPORT' is not supported. Choose UDP, DoH, or DoT."
+            DNS_HOST="$DNS_RESOLVER"
+            DNS_PORT="53"
+            ;;
+    esac
+    host_ok "$DNS_HOST" || {
+        log_error "The UDP DNS resolver must be an IPv4 address or hostname (optionally followed by :port)."
+        return 1
+    }
+    valid_port "$DNS_PORT" || {
+        log_error "The UDP DNS port must be between 1 and 65535."
+        return 1
+    }
+
+    [ -n "$DNS_QTYPE" ] || DNS_QTYPE="AUTO"
+    case "$DNS_QTYPE" in
+        AUTO|Auto|auto) DNS_QTYPE="AUTO" ;;
+        NS|ns) DNS_QTYPE="NS" ;;
+        TXT|txt) DNS_QTYPE="TXT" ;;
+        MX|mx) DNS_QTYPE="MX" ;;
+        CNAME|cname) DNS_QTYPE="CNAME" ;;
+        NULL|null) DNS_QTYPE="NULL" ;;
+        SRV|srv) DNS_QTYPE="SRV" ;;
+        *)
+            log_error "Unsupported QTYPE: $DNS_QTYPE. Choose AUTO, NS, TXT, MX, CNAME, NULL, or SRV."
             return 1
             ;;
     esac

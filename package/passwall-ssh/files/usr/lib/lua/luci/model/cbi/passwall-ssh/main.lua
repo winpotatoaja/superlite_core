@@ -108,28 +108,16 @@ m.on_before_save = function(self)
             password = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", "SSH_PASSWORD") or ""
         end
 
-        local dns_transport = string.upper(form_value("slowdns_DNS_TRANSPORT", "DNS_TRANSPORT"))
-        if dns_transport == "DOH" then
-            dns_transport = "DoH"
-        elseif dns_transport == "DOT" then
-            dns_transport = "DoT"
-        else
-            dns_transport = "UDP"
-        end
         local dns_resolver = form_value("slowdns_DNS_RESOLVER", "DNS_RESOLVER")
-        if dns_resolver == "" then
+        if dns_resolver == "" or dns_resolver:match("^https?://") then
             dns_resolver = form_value("slowdns_DNS_UDP_IP", "DNS_UDP_IP")
         end
-        if dns_resolver == "" then dns_resolver = "1.1.1.1" end
-
-        local legacy_dns_ip = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", "DNS_UDP_IP") or "1.1.1.1"
-        if dns_transport == "UDP" then legacy_dns_ip = dns_resolver end
+        if dns_resolver == "" or dns_resolver:match("^https?://") then dns_resolver = "1.1.1.1" end
 
         local slowdns_values = {
             enabled = sd_enabled,
-            DNS_TRANSPORT = dns_transport,
             DNS_RESOLVER = dns_resolver,
-            DNS_UDP_IP = legacy_dns_ip,
+            DNS_UDP_IP = dns_resolver,
             Type_DNS = form_value("slowdns_Type_DNS", "Type_DNS"),
             DNSTT_DOMAIN = form_value("slowdns_DNSTT_DOMAIN", "DNSTT_DOMAIN"),
             DNSTT_SERVER_PUBLIC_KEY = form_value("slowdns_DNSTT_SERVER_PUBLIC_KEY", "DNSTT_SERVER_PUBLIC_KEY"),
@@ -1766,26 +1754,13 @@ header_ui.cfgvalue = function()
         };
 
         function updateSlowDnsDnsFields() {
-            var transportInput = document.getElementById('slowdns_DNS_TRANSPORT');
             var resolverInput = document.getElementById('slowdns_DNS_RESOLVER');
             var resolverHelp = document.getElementById('slowdns-dns-help');
             var qtypeRow = document.getElementById('slowdns-qtype-row');
-            var transport = transportInput ? transportInput.value : 'UDP';
 
-            if (qtypeRow) qtypeRow.style.display = (transport === 'UDP') ? '' : 'none';
-
-            if (resolverInput) {
-                if (transport === 'DoH') {
-                    resolverInput.placeholder = 'https://cloudflare-dns.com/dns-query';
-                    if (resolverHelp) resolverHelp.textContent = 'Enter a full DoH HTTPS URL, e.g. https://cloudflare-dns.com/dns-query.';
-                } else if (transport === 'DoT') {
-                    resolverInput.placeholder = '1.1.1.1:853 or one.one.one.one:853';
-                    if (resolverHelp) resolverHelp.textContent = 'Enter the DoT host:port address. Defaults to port 853 if omitted.';
-                } else {
-                    resolverInput.placeholder = '1.1.1.1';
-                    if (resolverHelp) resolverHelp.textContent = 'Enter the UDP DNS resolver IPv4 address - IP:Port (defaults to port 53 if omitted).';
-                }
-            }
+            if (qtypeRow) qtypeRow.style.display = '';
+            if (resolverInput) resolverInput.placeholder = '1.1.1.1 or resolver.example:53';
+            if (resolverHelp) resolverHelp.textContent = 'Enter an IPv4 DNS resolver address or hostname. Port 53 is used when omitted.';
         }
 
         document.addEventListener('DOMContentLoaded', function() {
@@ -1824,10 +1799,6 @@ header_ui.cfgvalue = function()
             window.switchMode(initialMode);
             if (requestedTab) switchTab(requestedTab);
             updateSlowDnsDnsFields();
-            var dnsTransportInput = document.getElementById('slowdns_DNS_TRANSPORT');
-            if (dnsTransportInput) {
-                dnsTransportInput.addEventListener('change', updateSlowDnsDnsFields);
-            }
             checkServicesLoop();
             window.forceCheckIP();
             startConnTimer();
@@ -1951,23 +1922,9 @@ slowdns_settings.cfgvalue = function()
     local enabled_value = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", "enabled") or "0"
     local enabled_checked = enabled_value == "1" and ' checked="checked"' or ""
     local selected_qtype = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", "Type_DNS") or "AUTO"
-    local selected_dns_transport = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", "DNS_TRANSPORT") or "UDP"
-    local selected_dns_transport_upper = string.upper(selected_dns_transport)
-    if selected_dns_transport_upper == "DOH" then
-        selected_dns_transport = "DoH"
-    elseif selected_dns_transport_upper == "DOT" then
-        selected_dns_transport = "DoT"
-    else
-        selected_dns_transport = "UDP"
-    end
     local selected_dns_resolver = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", "DNS_RESOLVER")
-    if not selected_dns_resolver or selected_dns_resolver == "" then
+    if not selected_dns_resolver or selected_dns_resolver == "" or selected_dns_resolver:match("^https?://") then
         selected_dns_resolver = slowdns_uci:get("passwall-ssh-slowdns", "SlowDNS", "DNS_UDP_IP") or "1.1.1.1"
-    end
-
-    local function dns_transport_option(value, label)
-        local selected = selected_dns_transport == value and ' selected="selected"' or ""
-        return '<option value="' .. value .. '"' .. selected .. '>' .. label .. '</option>'
     end
 
     local function qtype_option(value, label)
@@ -1989,26 +1946,13 @@ slowdns_settings.cfgvalue = function()
             </div>
 
             <div class="cbi-value">
-                <label class="cbi-value-title" for="slowdns_DNS_TRANSPORT">DNS Transport :</label>
-                <div class="cbi-value-field">
-                    <select class="cbi-input-select" id="slowdns_DNS_TRANSPORT" name="slowdns_DNS_TRANSPORT">
-                        ]=] ..
-                        dns_transport_option("UDP", "UDP") ..
-                        dns_transport_option("DoH", "DoH (HTTPS)") ..
-                        dns_transport_option("DoT", "DoT (TLS)") ..
-                        [=[
-                    </select>
-                </div>
-            </div>
-
-            <div class="cbi-value">
-                <label class="cbi-value-title" for="slowdns_DNS_RESOLVER">DNS Resolver :</label>
+                <label class="cbi-value-title" for="slowdns_DNS_RESOLVER">UDP DNS Resolver :</label>
                 <div class="cbi-value-field">
                     <input type="text" class="cbi-input-text"
                         id="slowdns_DNS_RESOLVER" name="slowdns_DNS_RESOLVER"
                         value="]=] .. slowdns_html_escape(selected_dns_resolver) .. [=["
                         placeholder="1.1.1.1" />
-                    <div class="cbi-value-description" id="slowdns-dns-help">Enter the UDP DNS resolver IPv4 address - IP:Port (defaults to port 53 if omitted).</div>
+                    <div class="cbi-value-description" id="slowdns-dns-help">Enter an IPv4 DNS resolver address or hostname. Port 53 is used when omitted.</div>
                 </div>
             </div>
 
