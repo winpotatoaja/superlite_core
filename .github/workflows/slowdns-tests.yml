@@ -53,9 +53,9 @@ jobs:
         working-directory: Slow-Dns
         run: go vet ./...
 
-      - name: Build dnstt-client
+      - name: Build SlowDNS core
         working-directory: Slow-Dns
-        run: go build -trimpath -o /tmp/dnstt-client ./dnstt-client
+        run: go build -trimpath -o /tmp/slowdns ./slowdns
 
       - name: Validate SlowDNS shell scripts
         run: |

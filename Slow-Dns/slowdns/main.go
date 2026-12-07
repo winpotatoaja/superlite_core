@@ -1,7 +1,7 @@
-// dnstt-client is the OpenWrt HTTP Custom SlowDNS client.
+// slowdns is the OpenWrt HTTP Custom SlowDNS client.
 //
 // Usage:
-//   dnstt-client -udp 1.1.1.1:53 -qtype auto -pubkey-file server.pub DOMAIN LOCALADDR
+//   slowdns -udp 1.1.1.1:53 -qtype auto -pubkey-file server.pub DOMAIN LOCALADDR
 //
 // It carries KCP over UDP DNS using HTTP Custom RR carriers, then Noise NK
 // and smux over the resulting reliable stream. UDP + HTTP Custom is the only
@@ -385,7 +385,7 @@ func main() {
 				}
 			}
 			if udpResolver == "" || pubkey == "" || domainStr == "" || localHost == "" || localPort == "" {
-				fmt.Fprintln(os.Stderr, "dnstt-client: SS_PLUGIN_OPTIONS requires udp, pubkey, and domain; SS_LOCAL_HOST and SS_LOCAL_PORT must also be set")
+				fmt.Fprintln(os.Stderr, "slowdns: SS_PLUGIN_OPTIONS requires udp, pubkey, and domain; SS_LOCAL_HOST and SS_LOCAL_PORT must also be set")
 				os.Exit(1)
 			}
 

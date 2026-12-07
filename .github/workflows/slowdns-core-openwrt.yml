@@ -1,0 +1,72 @@
+name: Build SlowDNS Core - OpenWrt 25 x86_64
+
+on:
+  push:
+    branches:
+      - fix/slow-dns-audit
+    paths:
+      - "Slow-Dns/**"
+      - ".github/workflows/slowdns-core-openwrt.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build standalone SlowDNS core (linux/amd64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.4"
+          cache: true
+          cache-dependency-path: Slow-Dns/go.sum
+
+      - name: Download Go modules
+        working-directory: Slow-Dns
+        run: go mod download
+
+      - name: Run Go tests
+        working-directory: Slow-Dns
+        run: go test ./...
+
+      - name: Run go vet
+        working-directory: Slow-Dns
+        run: go vet ./...
+
+      - name: Build static OpenWrt x86_64 binary
+        working-directory: Slow-Dns
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          GOAMD64: v1
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+          go build -trimpath -buildvcs=false -tags "netgo osusergo" -ldflags="-s -w -buildid=" -o dist/slowdns ./slowdns
+          file dist/slowdns
+          if readelf -l dist/slowdns | grep -q 'INTERP'; then
+            echo "Unexpected ELF interpreter: binary is not fully static"
+            exit 1
+          fi
+          ./dist/slowdns -h > dist/usage.txt 2>&1
+          sha256sum dist/slowdns > dist/slowdns.sha256
+          tar -C dist -czf dist/slowdns-openwrt-25-x86_64.tar.gz slowdns slowdns.sha256 usage.txt
+
+      - name: Upload SlowDNS core artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: slowdns-openwrt-25-x86_64
+          path: |
+            Slow-Dns/dist/slowdns
+            Slow-Dns/dist/slowdns-openwrt-25-x86_64.tar.gz
+            Slow-Dns/dist/slowdns.sha256
+            Slow-Dns/dist/usage.txt
+          if-no-files-found: error
+          retention-days: 14
