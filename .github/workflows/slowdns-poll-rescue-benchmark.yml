@@ -1,4 +1,4 @@
-name: SlowDNS Poll Rescue A-B-A Benchmark
+name: SlowDNS NS ACK-Grace A-B-A Benchmark
 
 on:
   # Intentional benchmark trigger: update this workflow on the audit branch.
@@ -6,14 +6,14 @@ on:
     branches:
       - fix/slow-dns-audit
     paths:
-      - ".github/workflows/slowdns-poll-rescue-benchmark.yml"
+      - ".github/workflows/slowdns-ns-ack-grace-benchmark.yml"
 
 permissions:
   contents: read
 
 jobs:
-  poll-rescue-ab-a:
-    name: Pre-patch / poll-rescue / pre-patch on one runner
+  ns-ack-grace-ab-a:
+    name: Pre-grace / NS ACK-grace / pre-grace on one runner
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -27,13 +27,13 @@ jobs:
       - name: Checkout pre-patch baseline
         uses: actions/checkout@v4
         with:
-          ref: 8713b5025792c851af621a76737feacefe302268
+          ref: fdd259897aa6d634034cea7852e07c84dd4f3645
           path: baseline
 
-      - name: Checkout poll-rescue patch
+      - name: Checkout ns-ack-grace patch
         uses: actions/checkout@v4
         with:
-          ref: 2c9552f8d73782a24bf7e822be1c18be81003589
+          ref: ca466e12942c3a6e71c03a8db07e3a3f15ba9fda
           path: patched
 
       - name: Set up Go
@@ -58,14 +58,14 @@ jobs:
           (
             cd baseline/Slow-Dns
             go mod download
-            go build -trimpath -o /tmp/slowdns-before-poll-rescue ./slowdns
+            go build -trimpath -o /tmp/slowdns-before-ns-ack-grace ./slowdns
           )
           (
             cd patched/Slow-Dns
             go mod download
-            go build -trimpath -o /tmp/slowdns-with-poll-rescue ./slowdns
+            go build -trimpath -o /tmp/slowdns-with-ns-ack-grace ./slowdns
           )
-          sha256sum /tmp/slowdns-before-poll-rescue /tmp/slowdns-with-poll-rescue \
+          sha256sum /tmp/slowdns-before-ns-ack-grace /tmp/slowdns-with-ns-ack-grace \
             | tee artifacts-binary-sha256.txt
 
       - name: Run serial A-B-A transfer and DNS capture
@@ -92,9 +92,9 @@ jobs:
           {
             echo "resolver_interface=$RESOLVER_IFACE"
             ip -4 route get "$SLOWDNS_RESOLVER"
-            echo "baseline_ref=8713b5025792c851af621a76737feacefe302268"
-            echo "patched_ref=2c9552f8d73782a24bf7e822be1c18be81003589"
-            echo "qtype=txt"
+            echo "baseline_ref=fdd259897aa6d634034cea7852e07c84dd4f3645"
+            echo "patched_ref=ca466e12942c3a6e71c03a8db07e3a3f15ba9fda"
+            echo "qtype=ns"
             echo "kcp_profile=native"
             echo "kcp_ack_no_delay=true"
             echo "kcp_window=512"
@@ -150,7 +150,7 @@ jobs:
             "$binary" \
               -verbose \
               -noise-timeout 75s \
-              -qtype txt \
+              -qtype ns \
               -kcp-profile native \
               -kcp-ack-no-delay true \
               -kcp-window 512 \
@@ -337,10 +337,13 @@ jobs:
             sleep 5
           }
 
-          if run_trial "A1-before-patch" /tmp/slowdns-before-poll-rescue; then
-            printf 'status=success\\n' > artifacts/A1-before-patch/trial-status.txt
+          echo "Cooling down the DNS endpoint for 180 seconds before the first NS trial"
+          sleep 180
+
+          if run_trial "A1-before-patch" /tmp/slowdns-before-ns-ack-grace; then
+            printf 'status=success\n' > artifacts/A1-before-patch/trial-status.txt
           else
-            printf 'status=failed\\n' > artifacts/A1-before-patch/trial-status.txt
+            printf 'status=failed\n' > artifacts/A1-before-patch/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
             echo "::warning::A1 baseline trial failed; preserving its PCAP and continuing."
@@ -349,10 +352,10 @@ jobs:
           echo "Cooling down the DNS endpoint for 180 seconds before trial B"
           sleep 180
 
-          if run_trial "B-poll-rescue-patch" /tmp/slowdns-with-poll-rescue; then
-            printf 'status=success\\n' > artifacts/B-poll-rescue-patch/trial-status.txt
+          if run_trial "B-ns-ack-grace-patch" /tmp/slowdns-with-ns-ack-grace; then
+            printf 'status=success\n' > artifacts/B-ns-ack-grace-patch/trial-status.txt
           else
-            printf 'status=failed\\n' > artifacts/B-poll-rescue-patch/trial-status.txt
+            printf 'status=failed\n' > artifacts/B-ns-ack-grace-patch/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
             echo "::warning::Patched trial failed; preserving its PCAP and continuing to A2."
@@ -361,10 +364,10 @@ jobs:
           echo "Cooling down the DNS endpoint for 180 seconds before trial A2"
           sleep 180
 
-          if run_trial "A2-before-patch-repeat" /tmp/slowdns-before-poll-rescue; then
-            printf 'status=success\\n' > artifacts/A2-before-patch-repeat/trial-status.txt
+          if run_trial "A2-before-patch-repeat" /tmp/slowdns-before-ns-ack-grace; then
+            printf 'status=success\n' > artifacts/A2-before-patch-repeat/trial-status.txt
           else
-            printf 'status=failed\\n' > artifacts/A2-before-patch-repeat/trial-status.txt
+            printf 'status=failed\n' > artifacts/A2-before-patch-repeat/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
             echo "::warning::A2 baseline repeat failed; preserving its PCAP."
@@ -372,7 +375,7 @@ jobs:
 
           {
             echo "trial,curl_bytes,curl_bytes_per_second,http_code,status"
-            for trial in A1-before-patch B-poll-rescue-patch A2-before-patch-repeat; do
+            for trial in A1-before-patch B-ns-ack-grace-patch A2-before-patch-repeat; do
               result="artifacts/$trial/curl-result.txt"
               status_file="artifacts/$trial/trial-status.txt"
               status="not_run"
@@ -396,7 +399,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: slowdns-poll-rescue-aba-${{ github.run_id }}
+          name: slowdns-ns-ack-grace-aba-${{ github.run_id }}
           path: |
             artifacts/
             artifacts-binary-sha256.txt
