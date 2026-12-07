@@ -49,4 +49,4 @@ jobs:
 
       - name: Build dnstt-client
         working-directory: Slow-Dns
-        run: go build -trimpath ./dnstt-client
+        run: go build -trimpath -o /tmp/dnstt-client ./dnstt-client
