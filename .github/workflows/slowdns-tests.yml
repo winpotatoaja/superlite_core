@@ -1,11 +1,19 @@
 name: Slow-DNS Go Tests
 
 on:
+  push:
+    branches:
+      - fix/slow-dns-audit
+    paths:
+      - ".github/workflows/slowdns-tests.yml"
+      - "Slow-Dns/**"
+      - "package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh"
   pull_request:
     branches:
       - main
     paths:
       - "Slow-Dns/**"
+      - "package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh"
   workflow_dispatch:
 
 permissions:
