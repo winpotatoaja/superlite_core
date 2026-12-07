@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 
 	"github.com/flynn/noise"
 	"golang.org/x/crypto/curve25519"
@@ -64,17 +65,23 @@ func writeMessage(w io.Writer, msg []byte) error {
 // io.ReadWriteCloser.
 type socket struct {
 	recvPipe   *io.PipeReader
+	recvDone   chan struct{}
 	sendCipher *noise.CipherState
 	io.ReadWriteCloser
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func newSocket(rwc io.ReadWriteCloser, recvCipher, sendCipher *noise.CipherState) *socket {
 	pr, pw := io.Pipe()
+	recvDone := make(chan struct{})
 	// This loop calls readMessage, decrypts the messages, and feeds them
 	// into recvPipe where they will be returned from Read.
 	go func() (err error) {
 		defer func() {
 			pw.CloseWithError(err)
+			close(recvDone)
 		}()
 		for {
 			msg, err := readMessage(rwc)
@@ -94,6 +101,7 @@ func newSocket(rwc io.ReadWriteCloser, recvCipher, sendCipher *noise.CipherState
 	return &socket{
 		sendCipher:      sendCipher,
 		recvPipe:        pr,
+		recvDone:        recvDone,
 		ReadWriteCloser: rwc,
 	}
 }
@@ -101,6 +109,19 @@ func newSocket(rwc io.ReadWriteCloser, recvCipher, sendCipher *noise.CipherState
 // Read reads decrypted data from the wrapped io.Reader.
 func (s *socket) Read(p []byte) (int, error) {
 	return s.recvPipe.Read(p)
+}
+
+// Close shuts down the pipe before the underlying transport. Closing the
+// reader releases a receive worker blocked in PipeWriter.Write; closing the
+// transport then releases a worker blocked in readMessage. Wait for the worker
+// so repeated session shutdowns cannot leave decrypt goroutines behind.
+func (s *socket) Close() error {
+	s.closeOnce.Do(func() {
+		_ = s.recvPipe.Close()
+		s.closeErr = s.ReadWriteCloser.Close()
+	})
+	<-s.recvDone
+	return s.closeErr
 }
 
 // Write writes encrypted data from the wrapped io.Writer.
