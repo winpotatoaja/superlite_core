@@ -2,7 +2,7 @@ name: SlowDNS Integration Benchmark
 
 on:
   # Run only when this benchmark workflow is intentionally updated on the
-  # audit branch. This run measures poll scheduling with explicit TXT transport.
+  # audit branch. Serial A/B/A tests isolate the KCP ACK no-delay setting.
   push:
     branches:
       - fix/slow-dns-audit
@@ -23,12 +23,20 @@ jobs:
       matrix:
         include:
           - qtype: txt
-            test_id: txt-poll-diagnostics
+            ack_no_delay: "true"
+            test_id: txt-ack-on
+          - qtype: txt
+            ack_no_delay: "false"
+            test_id: txt-ack-off
+          - qtype: txt
+            ack_no_delay: "true"
+            test_id: txt-ack-on-repeat
     env:
       SLOWDNS_DOMAIN: ns-ten.duduls.my.id
       SLOWDNS_RESOLVER: 8.8.8.8
       SLOWDNS_USERNAME: yah
       SLOWDNS_QTYPE: ${{ matrix.qtype }}
+      SLOWDNS_ACK_NO_DELAY: ${{ matrix.ack_no_delay }}
       SLOWDNS_PUBKEY: ${{ secrets.SLOWDNS_PUBKEY }}
       SLOWDNS_PASSWORD: ${{ secrets.SLOWDNS_PASSWORD }}
 
@@ -118,6 +126,8 @@ jobs:
             -verbose \
             -noise-timeout 60s \
             -qtype "$SLOWDNS_QTYPE" \
+            -kcp-profile native \
+            -kcp-ack-no-delay "$SLOWDNS_ACK_NO_DELAY" \
             -kcp-window 512 \
             -udp "$SLOWDNS_RESOLVER:53" \
             -pubkey "$SLOWDNS_PUBKEY" \
