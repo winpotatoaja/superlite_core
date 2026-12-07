@@ -1,6 +1,9 @@
 package turbotunnel
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestQueuePacketConnDoneClosesOnClose(t *testing.T) {
 	conn := NewQueuePacketConn(DummyAddr{}, 0)
