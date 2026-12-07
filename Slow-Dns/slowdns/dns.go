@@ -56,7 +56,8 @@ type DNSPacketConn struct {
 	httpCustomRecvCount uint64
 	// Sending on pollChan permits sendLoop to send an empty polling query.
 	// sendLoop also does its own polling according to a time schedule.
-	pollChan chan struct{}
+	pollChan chan httpCustomPollRequest
+	pollStats httpCustomPollStats
 	transport net.PacketConn
 	closeOnce sync.Once
 	closeErr  error
@@ -89,7 +90,7 @@ func NewHTTPcustomDNSPacketConnWithQueueSize(transport net.PacketConn, addr net.
 		transport:       transport,
 		qtype:           qtype,
 		autoQType:       autoQType,
-		pollChan:        make(chan struct{}, pollLimit),
+		pollChan:        make(chan httpCustomPollRequest, pollLimit),
 		QueuePacketConn: turbotunnel.NewQueuePacketConnWithQueueSize(clientID, 0, queueSize),
 	}
 	if autoQType {
@@ -307,9 +308,19 @@ func (c *DNSPacketConn) advanceHTTPcustomAutoQType() (uint16, bool) {
 		}
 	}
 	if queued == 0 {
+		request := httpCustomPollRequest{source: httpCustomPollFromAutoProbe}
+		if verboseLogging {
+			request.queuedAt = time.Now()
+		}
 		select {
-		case c.pollChan <- struct{}{}:
+		case c.pollChan <- request:
+			if verboseLogging {
+				c.pollStats.autoTokensQueued.Add(1)
+			}
 		default:
+			if verboseLogging {
+				c.pollStats.autoTokensDropped.Add(1)
+			}
 		}
 	}
 	c.autoQTypeMu.Unlock()
@@ -428,12 +439,20 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		// Pull out the packets contained in the payload.
 		r := bytes.NewReader(payload)
 		any := false
+		var receivedPushSegments uint64
 		for {
 			p, err := nextPacket(r)
 			if err != nil {
 				break
 			}
 			any = true
+			if verboseLogging {
+				_, push, _, valid := countHTTPcustomKCPCommands(p)
+				if valid {
+					receivedPushSegments += push
+					c.pollStats.rxPushSegmentsReceived.Add(push)
+				}
+			}
 			if c.autoQType && c.autoQTypeConvSet.Load() &&
 				httpCustomHasKCPPush(p, c.autoQTypeConv.Load()) {
 				c.lockHTTPcustomAutoQType(responseQType)
@@ -449,9 +468,20 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 		// serve as another stream of polls whose rate is proportional
 		// to the rate of incoming packets.
 		if any {
+			request := httpCustomPollRequest{source: httpCustomPollFromRX}
+			if verboseLogging {
+				request.queuedAt = time.Now()
+				request.receivedPushSegments = uint32(receivedPushSegments)
+			}
 			select {
-			case c.pollChan <- struct{}{}:
+			case c.pollChan <- request:
+				if verboseLogging {
+					c.pollStats.rxTokensQueued.Add(1)
+				}
 			default:
+				if verboseLogging {
+					c.pollStats.rxTokensDropped.Add(1)
+				}
 			}
 		}
 	}
@@ -480,6 +510,7 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 	pollTimer := time.NewTimer(pollDelay)
 	defer pollTimer.Stop()
 	var lastIncomingDrops, lastOutgoingDrops uint64
+	lastPollStatsLog := time.Now()
 	for {
 		select {
 		case <-c.QueuePacketConn.Done():
@@ -491,6 +522,8 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 		isReplay := false
 		outgoing := c.QueuePacketConn.OutgoingQueue(addr)
 		pollTimerExpired := false
+		var selectedPoll httpCustomPollRequest
+		pollSelected := false
 
 		// Replay packets have priority over fresh KCP output and empty polls.
 		select {
@@ -519,10 +552,22 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 						replayQType = replay.qtype
 						isReplay = true
 					case p = <-outgoing:
-					case <-c.pollChan:
+					case selectedPoll = <-c.pollChan:
+						pollSelected = true
 					case <-pollTimer.C:
 						pollTimerExpired = true
 					}
+				}
+			}
+		}
+
+		if pollSelected && verboseLogging {
+			c.pollStats.recordPollDelay(time.Since(selectedPoll.queuedAt))
+			if selectedPoll.source == httpCustomPollFromRX && selectedPoll.receivedPushSegments > 0 {
+				if len(outgoing) == 0 {
+					c.pollStats.rxPushPollSelectedNoOutgoing.Add(1)
+				} else {
+					c.pollStats.rxPushPollSelectedWithOutgoing.Add(1)
 				}
 			}
 		}
@@ -531,7 +576,15 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			// A data-carrying packet displaces one pending poll
 			// opportunity, if any.
 			select {
-			case <-c.pollChan:
+			case pendingPoll := <-c.pollChan:
+				if verboseLogging {
+					switch pendingPoll.source {
+					case httpCustomPollFromRX:
+						c.pollStats.rxTokensDrainedByData.Add(1)
+					case httpCustomPollFromAutoProbe:
+						c.pollStats.autoTokensDrainedByData.Add(1)
+					}
+				}
 			default:
 			}
 		}
@@ -576,11 +629,30 @@ func (c *DNSPacketConn) sendLoop(transport net.PacketConn, addr net.Addr) error 
 			default:
 				log.Printf("send: %v", err)
 			}
+		} else if verboseLogging {
+			if len(p) == 0 {
+				switch {
+				case pollSelected && selectedPoll.source == httpCustomPollFromRX:
+					c.pollStats.rxTokensSelectedEmpty.Add(1)
+				case pollSelected && selectedPoll.source == httpCustomPollFromAutoProbe:
+					c.pollStats.autoTokensSelectedEmpty.Add(1)
+				case pollTimerExpired:
+					c.pollStats.timerPollsSent.Add(1)
+				}
+			} else if ack, push, other, valid := countHTTPcustomKCPCommands(p); valid {
+				c.pollStats.txACKSegments.Add(ack)
+				c.pollStats.txPUSHSegments.Add(push)
+				c.pollStats.txOtherSegments.Add(other)
+			}
 		}
 		incomingDrops, outgoingDrops := c.QueueDropCounts()
 		if incomingDrops != lastIncomingDrops || outgoingDrops != lastOutgoingDrops {
 			log.Printf("DNSTT packet queue drops: incoming=%d outgoing=%d", incomingDrops, outgoingDrops)
 			lastIncomingDrops, lastOutgoingDrops = incomingDrops, outgoingDrops
+		}
+		if verboseLogging && time.Since(lastPollStatsLog) >= 10*time.Second {
+			c.pollStats.logSnapshot()
+			lastPollStatsLog = time.Now()
 		}
 	}
 }
