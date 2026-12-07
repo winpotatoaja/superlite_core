@@ -14,9 +14,10 @@ import (
 	"www.bamsoftware.com/git/dnstt.git/turbotunnel"
 )
 
-const dialTimeout = 30 * time.Second
-
 const (
+	dialTimeout          = 30 * time.Second
+	dotInitialDialTimeout = 65 * time.Second
+
 	dotRedialInitialBackoff = 500 * time.Millisecond
 	dotRedialMaxBackoff     = 30 * time.Second
 )
@@ -38,6 +39,53 @@ type TLSPacketConn struct {
 	closeErr  error
 }
 
+func dialWithRetry(
+	ctx context.Context,
+	dial func(context.Context) (net.Conn, error),
+	phase string,
+) (net.Conn, error) {
+	backoff := dotRedialInitialBackoff
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		conn, err := dial(ctx)
+		if err == nil {
+			if conn == nil {
+				err = fmt.Errorf("dial returned a nil connection without an error")
+			} else if ctx.Err() != nil {
+				_ = conn.Close()
+				return nil, ctx.Err()
+			} else {
+				return conn, nil
+			}
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+
+		log.Printf("%s failed; retrying in %s: %v", phase, backoff, err)
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+
+		backoff *= 2
+		if backoff > dotRedialMaxBackoff {
+			backoff = dotRedialMaxBackoff
+		}
+	}
+}
+
 // NewTLSPacketConn creates a DoT packet connection. A broken TLS connection is
 // closed immediately to unblock both I/O loops before reconnecting.
 func NewTLSPacketConn(addr string, dialTLSContext func(ctx context.Context, network, addr string) (net.Conn, error)) (*TLSPacketConn, error) {
@@ -48,20 +96,24 @@ func NewTLSPacketConn(addr string, dialTLSContext func(ctx context.Context, netw
 		cancel:          cancel,
 	}
 
-	dial := func() (net.Conn, error) {
-		dialCtx, dialCancel := context.WithTimeout(c.ctx, dialTimeout)
+	dial := func(parent context.Context) (net.Conn, error) {
+		dialCtx, dialCancel := context.WithTimeout(parent, dialTimeout)
 		defer dialCancel()
 		return dialTLSContext(dialCtx, "tcp", addr)
 	}
 
-	// Perform the first dial synchronously so immediate configuration and
-	// connectivity errors are returned to the caller.
-	conn, err := dial()
+	// Complete the first DoT connection before starting KCP/Noise. Retry
+	// transient resolver failures, but bound this phase so the supervisor can
+	// restart a client whose resolver never becomes reachable.
+	initialDialCtx, initialDialCancel := context.WithTimeout(c.ctx, dotInitialDialTimeout)
+	conn, err := dialWithRetry(initialDialCtx, dial, "DoT initial dial")
+	initialDialCancel()
 	if err != nil {
-		cancel()
-		return nil, err
+		_ = c.Close()
+		return nil, fmt.Errorf("establishing initial DoT connection: %w", err)
 	}
 	if !c.setConn(conn) {
+		_ = c.Close()
 		return nil, net.ErrClosed
 	}
 
@@ -112,7 +164,7 @@ func (c *TLSPacketConn) Close() error {
 	return c.closeErr
 }
 
-func (c *TLSPacketConn) run(dial func() (net.Conn, error)) {
+func (c *TLSPacketConn) run(dial func(context.Context) (net.Conn, error)) {
 	defer c.Close()
 
 	for {
@@ -177,49 +229,13 @@ func (c *TLSPacketConn) run(dial func() (net.Conn, error)) {
 		default:
 		}
 
-		// Keep the packet connection alive across transient resolver or
-		// network failures. The KCP session and its bounded queues remain
-		// intact while the TLS socket is re-established.
-		backoff := dotRedialInitialBackoff
-		for {
-			select {
-			case <-c.QueuePacketConn.Done():
-				return
-			default:
-			}
-
-			next, err := dial()
-			if err == nil {
-				if !c.setConn(next) {
-					return
-				}
-				break
-			}
-
-			select {
-			case <-c.QueuePacketConn.Done():
-				return
-			default:
-			}
-			log.Printf("DoT redial failed; retrying in %s: %v", backoff, err)
-
-			timer := time.NewTimer(backoff)
-			select {
-			case <-c.QueuePacketConn.Done():
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				return
-			case <-timer.C:
-			}
-
-			backoff *= 2
-			if backoff > dotRedialMaxBackoff {
-				backoff = dotRedialMaxBackoff
-			}
+		// Preserve the KCP queues while the TLS transport is re-established.
+		next, err := dialWithRetry(c.ctx, dial, "DoT redial")
+		if err != nil {
+			return
+		}
+		if !c.setConn(next) {
+			return
 		}
 	}
 }
