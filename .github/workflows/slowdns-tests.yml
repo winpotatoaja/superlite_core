@@ -7,6 +7,7 @@ on:
     paths:
       - ".github/workflows/slowdns-tests.yml"
       - "Slow-Dns/**"
+      - "package/passwall-ssh/files/etc/init.d/passwall-ssh"
       - "package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh"
       - "package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-apply.sh"
       - "package/passwall-ssh/files/usr/share/passwall-ssh/migrate-config.sh"
@@ -59,6 +60,7 @@ jobs:
 
       - name: Validate SlowDNS shell scripts
         run: |
+          sh -n package/passwall-ssh/files/etc/init.d/passwall-ssh
           sh -n package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh
           sh -n package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-apply.sh
           sh -n package/passwall-ssh/files/usr/share/passwall-ssh/migrate-config.sh
