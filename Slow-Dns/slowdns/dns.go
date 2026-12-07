@@ -97,7 +97,7 @@ func NewHTTPcustomDNSPacketConnWithQueueSize(transport net.PacketConn, addr net.
 		c.autoHandshakeKeys = make(map[string]struct{}, autoHandshakeReplayLimit)
 		c.autoReplayChan = make(chan httpCustomReplayPacket, autoHandshakeReplayQueue)
 		c.autoQTypeStop = make(chan struct{})
-		log.Printf("HTTPCustom AUTO enabled; probing NS, TXT, CNAME, SRV, MX, NULL every %s", httpCustomAutoProbeInterval)
+		log.Printf("HTTPCustom AUTO enabled; probing TXT, NS, CNAME, SRV, MX, NULL every %s", httpCustomAutoProbeInterval)
 		c.loopWG.Add(1)
 		go func() {
 			defer c.loopWG.Done()
