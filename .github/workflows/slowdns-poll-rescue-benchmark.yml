@@ -126,6 +126,310 @@ jobs:
           }
           trap stop_trial_processes EXIT
 
+          record_trial_failure() {
+            local trial_id="$1"
+            local dir="$2"
+            local reason="$3"
+
+            printf 'status=failed\\nreason=%s\\n' "$reason" > "$dir/trial-status.txt"
+            stop_trial_processes
+
+            if [[ -s "$dir/dns.pcap" ]]; then
+              tshark -r "$dir/dns.pcap" -Y "dns && udp.port == 53" \\
+                -T fields -E separator=            local trial_id="$1"
+            local binary="$2"
+            local dir="artifacts/$trial_id"
+            mkdir -p "$dir"
+
+            echo "::group::Trial $trial_id"
+            echo "binary=$binary" | tee "$dir/trial-info.txt"
+            sha256sum "$binary" >> "$dir/trial-info.txt"
+
+            sudo tcpdump -i "$RESOLVER_IFACE" -nn -s 0 -U -w "$dir/dns.pcap" \
+              "udp and host $SLOWDNS_RESOLVER and port 53" \
+              2> "$dir/tcpdump.log" &
+            TCPDUMP_PID=$!
+            sleep 2
+            if ! kill -0 "$TCPDUMP_PID" 2>/dev/null; then
+              echo "::error::tcpdump failed to start for $trial_id."
+              cat "$dir/tcpdump.log" || true
+              record_trial_failure "$trial_id" "$dir" "tcpdump_start_failed"
+              return 0
+            fi
+
+            "$binary" \
+              -verbose \
+              -noise-timeout 75s \
+              -qtype txt \
+              -kcp-profile native \
+              -kcp-ack-no-delay true \
+              -kcp-window 512 \
+              -udp "$SLOWDNS_RESOLVER:53" \
+              -pubkey "$SLOWDNS_PUBKEY" \
+              "$SLOWDNS_DOMAIN" 127.0.0.1:2222 \
+              > "$dir/slowdns.log" 2>&1 &
+            SLOWDNS_PID=$!
+
+            local listener_ready=0
+            for _ in $(seq 1 90); do
+              if grep -Fq "local TCP listener ready at 127.0.0.1:2222" "$dir/slowdns.log"; then
+                listener_ready=1
+                break
+              fi
+              if ! kill -0 "$SLOWDNS_PID" 2>/dev/null; then
+                echo "::error::SlowDNS exited before listener readiness ($trial_id)."
+                tail -n 160 "$dir/slowdns.log" || true
+                record_trial_failure "$trial_id" "$dir" "slowdns_exited_before_listener"
+                return 0
+              fi
+              sleep 1
+            done
+            if [[ "$listener_ready" != "1" ]]; then
+              echo "::error::Noise handshake/listener timeout ($trial_id)."
+              tail -n 160 "$dir/slowdns.log" || true
+              record_trial_failure "$trial_id" "$dir" "noise_handshake_timeout"
+              return 0
+            fi
+
+            export SSHPASS="$SLOWDNS_PASSWORD"
+            sshpass -e ssh \
+              -l "$SLOWDNS_USERNAME" \
+              -p 2222 \
+              -vv -E "$dir/ssh.log" \
+              -N -D 127.0.0.1:1080 \
+              -o ConnectTimeout=15 \
+              -o ExitOnForwardFailure=yes \
+              -o ServerAliveInterval=15 \
+              -o ServerAliveCountMax=3 \
+              -o Compression=no \
+              -o NumberOfPasswordPrompts=1 \
+              -o PubkeyAuthentication=no \
+              -o PreferredAuthentications=password \
+              -o UserKnownHostsFile=/dev/null \
+              -o StrictHostKeyChecking=no \
+              127.0.0.1 \
+              > "$dir/ssh-output.log" 2>&1 &
+            SSH_PID=$!
+            unset SSHPASS
+
+            local ssh_ready=0
+            for _ in $(seq 1 30); do
+              if grep -Fq "Authenticated to" "$dir/ssh.log" 2>/dev/null &&
+                 kill -0 "$SSH_PID" 2>/dev/null; then
+                ssh_ready=1
+                break
+              fi
+              if ! kill -0 "$SSH_PID" 2>/dev/null; then
+                echo "::error::SSH authentication failed ($trial_id)."
+                tail -n 160 "$dir/ssh.log" || true
+                cat "$dir/ssh-output.log" || true
+                record_trial_failure "$trial_id" "$dir" "ssh_authentication_failed"
+                return 0
+              fi
+              sleep 1
+            done
+            if [[ "$ssh_ready" != "1" ]]; then
+              echo "::error::SSH/SOCKS5 did not become ready ($trial_id)."
+              tail -n 160 "$dir/ssh.log" || true
+              record_trial_failure "$trial_id" "$dir" "ssh_socks_not_ready"
+              return 0
+            fi
+
+            local curl_start curl_end curl_rc
+            curl_start="$(date -u +%s.%N)"
+            printf 'curl_start_epoch=%s\n' "$curl_start" > "$dir/curl-interval.txt"
+            set +e
+            curl --ipv4 --silent --show-error --location \
+              --socks5-hostname 127.0.0.1:1080 \
+              --connect-timeout 20 --max-time 60 \
+              --output /dev/null \
+              --write-out $'http_code=%{http_code}\nbytes_downloaded=%{size_download}\naverage_bytes_per_second=%{speed_download}\ntotal_seconds=%{time_total}\nremote_ip=%{remote_ip}\n' \
+              http://sgp.download.datapacket.com/100mb.bin \
+              > "$dir/curl-result.txt" 2> "$dir/curl-error.log"
+            curl_rc=$?
+            curl_end="$(date -u +%s.%N)"
+            set -e
+            printf 'curl_end_epoch=%s\n' "$curl_end" >> "$dir/curl-interval.txt"
+            printf 'curl_exit_code=%s\n' "$curl_rc" | tee -a "$dir/curl-result.txt"
+            cat "$dir/curl-result.txt"
+            if [[ "$curl_rc" != "0" && "$curl_rc" != "28" ]]; then
+              echo "::error::curl failed unexpectedly ($trial_id)."
+              cat "$dir/curl-error.log" || true
+              record_trial_failure "$trial_id" "$dir" "curl_failed_rc_$curl_rc"
+              return 0
+            fi
+
+            stop_trial_processes
+            printf 'status=success\\n' > "$dir/trial-status.txt"
+
+            tshark -r "$dir/dns.pcap" -Y "dns && udp.port == 53" \
+              -T fields -E separator=$'\t' -E occurrence=f \
+              -e frame.time_epoch -e ip.src -e ip.dst \
+              -e udp.srcport -e udp.dstport -e dns.id \
+              -e dns.flags.response -e dns.flags.rcode -e dns.flags.truncated \
+              -e dns.qry.type -e dns.qry.name -e dns.count.answers -e frame.len \
+              > "$dir/dns-fields.tsv" 2> "$dir/tshark.log" || true
+
+            python3 - "$dir" <<'PY' > "$dir/dns-stats.txt"
+          import collections
+          import math
+          import pathlib
+          import statistics
+          import sys
+
+          directory = pathlib.Path(sys.argv[1])
+          interval = {}
+          for line in (directory / "curl-interval.txt").read_text().splitlines():
+              key, value = line.split("=", 1)
+              interval[key] = float(value)
+          start = interval["curl_start_epoch"]
+          end = interval["curl_end_epoch"]
+
+          rows = []
+          for line in (directory / "dns-fields.tsv").read_text().splitlines():
+              p = line.split("\t")
+              if len(p) < 13 or not p[0]:
+                  continue
+              try:
+                  t = float(p[0])
+                  if not start <= t <= end:
+                      continue
+                  rows.append({
+                      "t": t, "src": p[1], "dst": p[2],
+                      "sport": p[3], "dport": p[4], "id": p[5],
+                      "response": p[6].strip().lower() in ("1", "true", "yes"),
+                      "rcode": int(p[7] or 0),
+                      "tc": p[8].strip().lower() in ("1", "true", "yes"),
+                      "qtype": p[9], "qname": p[10].strip().lower().rstrip("."),
+                  })
+              except (ValueError, IndexError):
+                  pass
+
+          queries = [r for r in rows if not r["response"]]
+          responses = [r for r in rows if r["response"]]
+          pending = collections.defaultdict(collections.deque)
+          rtts = []
+          unmatched_responses = 0
+          for row in sorted(rows, key=lambda x: x["t"]):
+              if not row["response"]:
+                  key = (row["src"], row["dst"], row["sport"], row["dport"],
+                         row["id"], row["qname"], row["qtype"])
+                  pending[key].append(row["t"])
+              else:
+                  key = (row["dst"], row["src"], row["dport"], row["sport"],
+                         row["id"], row["qname"], row["qtype"])
+                  queue = pending.get(key)
+                  if queue:
+                      sent = queue.popleft()
+                      rtts.append((row["t"] - sent) * 1000)
+                      if not queue:
+                          pending.pop(key, None)
+                  else:
+                      unmatched_responses += 1
+
+          qtypes = collections.Counter(r["qtype"] for r in queries)
+          rcodes = collections.Counter(r["rcode"] for r in responses)
+          print(f"curl_interval_seconds={end-start:.6f}")
+          print(f"dns_queries_in_curl_interval={len(queries)}")
+          print(f"dns_responses_in_curl_interval={len(responses)}")
+          print(f"dns_query_rate_per_second={len(queries)/(end-start):.3f}" if end > start else "dns_query_rate_per_second=n/a")
+          print(f"matched_dns_transactions={len(rtts)}")
+          print(f"unmatched_queries_at_interval_end={sum(len(q) for q in pending.values())}")
+          print(f"unmatched_responses={unmatched_responses}")
+          print(f"matched_rtt_p50_ms={statistics.median(rtts):.3f}" if rtts else "matched_rtt_p50_ms=n/a")
+          if rtts:
+              sr = sorted(rtts)
+              print(f"matched_rtt_p95_ms={sr[min(len(sr)-1, math.ceil(.95*len(sr))-1)]:.3f}")
+          print(f"truncated_responses={sum(r['tc'] for r in responses)}")
+          print(f"query_qtypes={dict(qtypes)}")
+          print(f"response_rcodes={dict(rcodes)}")
+          PY
+            cat "$dir/dns-stats.txt"
+            grep "HTTPCustom poll stats" "$dir/slowdns.log" | tail -n 1 \
+              | tee "$dir/poll-stats-last-snapshot.txt" || true
+
+            stop_trial_processes
+            echo "::endgroup::"
+            echo "Cooling down DNS tunnel endpoint for 120 seconds before next trial"
+            sleep 120
+          }
+
+          run_trial "A1-before-patch" /tmp/slowdns-before-poll-rescue
+          run_trial "B-poll-rescue-patch" /tmp/slowdns-with-poll-rescue
+          run_trial "A2-before-patch-repeat" /tmp/slowdns-before-poll-rescue
+
+          {
+            echo "trial,curl_bytes,curl_bytes_per_second,http_code,status"
+            for trial in A1-before-patch B-poll-rescue-patch A2-before-patch-repeat; do
+              result="artifacts/$trial/curl-result.txt"
+              status_file="artifacts/$trial/trial-status.txt"
+              status="not_run"
+              [[ -f "$status_file" ]] && status="$(awk -F= '$1=="status"{print $2}' "$status_file")"
+              if [[ -f "$result" ]]; then
+                bytes="$(awk -F= '$1=="bytes_downloaded"{print $2}' "$result")"
+                speed="$(awk -F= '$1=="average_bytes_per_second"{print $2}' "$result")"
+                code="$(awk -F= '$1=="http_code"{print $2}' "$result")"
+              else
+                bytes=""
+                speed=""
+                code=""
+              fi
+              echo "$trial,$bytes,$speed,$code,$status"
+            done
+          } | tee artifacts/summary.csv
+
+      - name: Upload A-B-A logs and packet captures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slowdns-poll-rescue-aba-${{ github.run_id }}
+          path: |
+            artifacts/
+            artifacts-binary-sha256.txt
+          if-no-files-found: warn
+          retention-days: 7
+\\t' -E occurrence=f \\
+                -e dns.flags.response -e dns.flags.rcode -e dns.count.answers \\
+                -e dns.qry.type > "$dir/dns-failure-fields.tsv" 2> "$dir/tshark-failure.log" || true
+              python3 - "$dir/dns-failure-fields.tsv" <<'PY' > "$dir/dns-failure-stats.txt"
+          import collections
+          import pathlib
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          queries = responses = answered = 0
+          rcodes = collections.Counter()
+          if path.exists():
+              for line in path.read_text().splitlines():
+                  fields = line.split("\\t")
+                  fields += [""] * (4 - len(fields))
+                  response = fields[0].strip().lower() in ("1", "true", "yes")
+                  if response:
+                      responses += 1
+                      try:
+                          rcodes[int(fields[1] or 0)] += 1
+                      except ValueError:
+                          pass
+                      try:
+                          if int(fields[2] or 0) > 0:
+                              answered += 1
+                      except ValueError:
+                          pass
+                  else:
+                      queries += 1
+          print(f"dns_queries={queries}")
+          print(f"dns_responses={responses}")
+          print(f"responses_with_answers={answered}")
+          print(f"response_rcodes={dict(rcodes)}")
+          PY
+              cat "$dir/dns-failure-stats.txt"
+            fi
+
+            echo "::warning::Trial $trial_id did not complete: $reason. Continuing so the final baseline trial can test whether DNS service recovers."
+            echo "::endgroup::"
+            sleep 120
+          }
+
           run_trial() {
             local trial_id="$1"
             local binary="$2"
