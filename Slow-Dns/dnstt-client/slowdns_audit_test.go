@@ -341,7 +341,7 @@ func TestTLSPacketConnRetriesTransientRedialFailures(t *testing.T) {
 	runDone := make(chan struct{})
 	go func() {
 		defer close(runDone)
-		pc.run(func() (net.Conn, error) {
+		pc.run(func(context.Context) (net.Conn, error) {
 			if attempts.Add(1) < 3 {
 				return nil, errors.New("temporary dial failure")
 			}
