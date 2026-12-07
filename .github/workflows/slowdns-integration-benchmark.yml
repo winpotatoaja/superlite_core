@@ -2,7 +2,7 @@ name: SlowDNS Integration Benchmark
 
 on:
   # Run only when this benchmark workflow is intentionally updated on the
-  # audit branch. The matrix executes one QTYPE at a time.
+  # audit branch. This run measures poll scheduling with explicit TXT transport.
   push:
     branches:
       - fix/slow-dns-audit
@@ -22,8 +22,8 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - qtype: auto
-            test_id: auto-txt-first
+          - qtype: txt
+            test_id: txt-poll-diagnostics
     env:
       SLOWDNS_DOMAIN: ns-ten.duduls.my.id
       SLOWDNS_RESOLVER: 8.8.8.8
