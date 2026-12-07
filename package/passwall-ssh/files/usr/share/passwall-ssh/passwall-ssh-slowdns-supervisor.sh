@@ -5,7 +5,6 @@
 UCI_PACKAGE="passwall-ssh"
 SLOWDNS_UCI_PACKAGE="passwall-ssh-slowdns"
 SLOWDNS_UCI_SECTION="SlowDNS"
-UCI_SECTION="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
 RUN="/var/run/passwall-ssh-slowdns"
 STATUS="/tmp/etc/passwall-ssh.state"
 LOG="/tmp/etc/passwall-ssh.log"
@@ -148,15 +147,9 @@ valid_port() {
 }
 
 read_config() {
-    UCI_SECTION=$(uci -q get "$UCI_PACKAGE.main.selected_profile" 2>/dev/null)
     CONFIG_ERROR=""
-    if [ -z "$UCI_SECTION" ] || ! uci -q show "$UCI_PACKAGE.$UCI_SECTION" >/dev/null 2>&1; then
-        CONFIG_ERROR="No SlowDNS profile selected or profile not found"
-        return 1
-    fi
-    _ptype=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.type" 2>/dev/null)
-    if [ "$_ptype" != "slowdns" ]; then
-        CONFIG_ERROR="Selected profile ($UCI_SECTION) is not a SlowDNS profile"
+    if ! uci -q show "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION" >/dev/null 2>&1; then
+        CONFIG_ERROR="Dedicated SlowDNS configuration ($SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION) was not found"
         return 1
     fi
 
@@ -1184,10 +1177,9 @@ on_signal() {
 trap on_signal TERM INT
 
 detect_network
-_prof_name=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.alias" 2>/dev/null)
 echo "<font color=\"#00FF00\">[$(date '+%Y-%m-%d %H:%M:%S')] ── Starting Service ──</font>" >> "$LOG"
 log "Using Mode : SlowDNS"
-log "Using Profile : ${_prof_name:-$UCI_SECTION}"
+log "Using Profile : SlowDNS"
 if [ -n "$WAN_IF" ]; then
     if [ -n "$WAN_IP" ]; then
         log "Upstream Interface: $WAN_IF ($WAN_IP)"
@@ -1206,10 +1198,10 @@ if ! command -v sshpass >/dev/null 2>&1 || ! command -v ssh >/dev/null 2>&1; the
 elif ssh -V 2>&1 | grep -qi dropbear; then
     log_error "OpenSSH client is required; Dropbear ssh client does not support -D/-E."
     END_STATUS="ERROR"
-elif [ "$(uci -q get "$UCI_PACKAGE.main.enabled" 2>/dev/null)" != "1" ] ||
-     [ -z "$UCI_SECTION" ] ||
-     ! uci -q show "$UCI_PACKAGE.$UCI_SECTION" >/dev/null 2>&1; then
-    log_error "SlowDNS profile configuration was not found in /etc/config/$UCI_PACKAGE (section ${UCI_SECTION:-none})."
+elif [ "$(uci -q get "$UCI_PACKAGE.main.transport_mode" 2>/dev/null)" != "slowdns" ] ||
+     [ "$(uci -q get "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION.enabled" 2>/dev/null)" != "1" ] ||
+     ! uci -q show "$SLOWDNS_UCI_PACKAGE.$SLOWDNS_UCI_SECTION" >/dev/null 2>&1; then
+    log_error "SlowDNS mode is not selected or its configuration is missing/disabled in /etc/config/$SLOWDNS_UCI_PACKAGE."
     END_STATUS="ERROR"
 else
     while [ "$STOPPING" = "0" ]; do
