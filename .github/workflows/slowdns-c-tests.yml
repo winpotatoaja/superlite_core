@@ -1,0 +1,22 @@
+name: SlowDNS C Port Tests
+
+on:
+  push:
+    branches:
+      - fix/slow-dns-audit
+    paths:
+      - "Slow-Dns-C/**"
+      - ".github/workflows/slowdns-c-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  c-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run KCP ACK tests
+        run: make -C Slow-Dns-C clean test
