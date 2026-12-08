@@ -1,4 +1,4 @@
-name: SlowDNS NS ACK-Grace A-B-A Benchmark
+name: SlowDNS NS ACK-Grace B-A-B Diagnostic
 
 on:
   workflow_dispatch:
@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 jobs:
-  ns-ack-grace-ab-a:
-    name: Pre-grace / NS ACK-grace / pre-grace on one runner
+  ns-ack-grace-b-a-b:
+    name: NS ACK-grace / pre-grace / NS ACK-grace on one runner
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -93,6 +93,7 @@ jobs:
             ip -4 route get "$SLOWDNS_RESOLVER"
             echo "baseline_ref=5e5e0c189aa6caaa2504f67412599d1d66746161"
             echo "patched_ref=772769b655bcb5b590e85673711368cfed74f168"
+            echo "trial_order=patched,baseline,patched"
             echo "qtype=ns"
             echo "kcp_profile=native"
             echo "kcp_ack_no_delay=true"
@@ -336,45 +337,45 @@ jobs:
             sleep 5
           }
 
-          echo "Cooling down the DNS endpoint for 600 seconds before the first NS trial"
+          echo "Cooling down the DNS endpoint for 600 seconds before the first patched NS trial"
           sleep 600
 
-          if run_trial "A1-before-patch" /tmp/slowdns-before-ns-ack-grace; then
-            printf 'status=success\n' > artifacts/A1-before-patch/trial-status.txt
+          if run_trial "B1-ns-ack-grace-first" /tmp/slowdns-with-ns-ack-grace; then
+            printf 'status=success\\n' > artifacts/B1-ns-ack-grace-first/trial-status.txt
           else
-            printf 'status=failed\n' > artifacts/A1-before-patch/trial-status.txt
+            printf 'status=failed\\n' > artifacts/B1-ns-ack-grace-first/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
-            echo "::warning::A1 baseline trial failed; preserving its PCAP and continuing."
+            echo "::warning::First patched NS trial failed; preserving its PCAP and continuing."
           fi
 
-          echo "Cooling down the DNS endpoint for 600 seconds before trial B"
+          echo "Cooling down the DNS endpoint for 600 seconds before baseline trial A"
           sleep 600
 
-          if run_trial "B-ns-ack-grace-patch" /tmp/slowdns-with-ns-ack-grace; then
-            printf 'status=success\n' > artifacts/B-ns-ack-grace-patch/trial-status.txt
+          if run_trial "A-baseline-middle" /tmp/slowdns-before-ns-ack-grace; then
+            printf 'status=success\\n' > artifacts/A-baseline-middle/trial-status.txt
           else
-            printf 'status=failed\n' > artifacts/B-ns-ack-grace-patch/trial-status.txt
+            printf 'status=failed\\n' > artifacts/A-baseline-middle/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
-            echo "::warning::Patched trial failed; preserving its PCAP and continuing to A2."
+            echo "::warning::Middle baseline trial failed; preserving its PCAP and continuing."
           fi
 
-          echo "Cooling down the DNS endpoint for 600 seconds before trial A2"
+          echo "Cooling down the DNS endpoint for 600 seconds before patched repeat B2"
           sleep 600
 
-          if run_trial "A2-before-patch-repeat" /tmp/slowdns-before-ns-ack-grace; then
-            printf 'status=success\n' > artifacts/A2-before-patch-repeat/trial-status.txt
+          if run_trial "B2-ns-ack-grace-repeat" /tmp/slowdns-with-ns-ack-grace; then
+            printf 'status=success\\n' > artifacts/B2-ns-ack-grace-repeat/trial-status.txt
           else
-            printf 'status=failed\n' > artifacts/A2-before-patch-repeat/trial-status.txt
+            printf 'status=failed\\n' > artifacts/B2-ns-ack-grace-repeat/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
-            echo "::warning::A2 baseline repeat failed; preserving its PCAP."
+            echo "::warning::Patched repeat trial failed; preserving its PCAP."
           fi
 
           {
             echo "trial,curl_bytes,curl_bytes_per_second,http_code,status"
-            for trial in A1-before-patch B-ns-ack-grace-patch A2-before-patch-repeat; do
+            for trial in B1-ns-ack-grace-first A-baseline-middle B2-ns-ack-grace-repeat; do
               result="artifacts/$trial/curl-result.txt"
               status_file="artifacts/$trial/trial-status.txt"
               status="not_run"
