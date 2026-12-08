@@ -14,7 +14,7 @@ jobs:
   ns-ack-grace-ab-a:
     name: Pre-grace / NS ACK-grace / pre-grace on one runner
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     env:
       SLOWDNS_DOMAIN: ns-ten.duduls.my.id
       SLOWDNS_RESOLVER: 8.8.8.8
@@ -336,8 +336,8 @@ jobs:
             sleep 5
           }
 
-          echo "Cooling down the DNS endpoint for 180 seconds before the first NS trial"
-          sleep 180
+          echo "Cooling down the DNS endpoint for 600 seconds before the first NS trial"
+          sleep 600
 
           if run_trial "A1-before-patch" /tmp/slowdns-before-ns-ack-grace; then
             printf 'status=success\n' > artifacts/A1-before-patch/trial-status.txt
@@ -348,8 +348,8 @@ jobs:
             echo "::warning::A1 baseline trial failed; preserving its PCAP and continuing."
           fi
 
-          echo "Cooling down the DNS endpoint for 180 seconds before trial B"
-          sleep 180
+          echo "Cooling down the DNS endpoint for 600 seconds before trial B"
+          sleep 600
 
           if run_trial "B-ns-ack-grace-patch" /tmp/slowdns-with-ns-ack-grace; then
             printf 'status=success\n' > artifacts/B-ns-ack-grace-patch/trial-status.txt
@@ -360,8 +360,8 @@ jobs:
             echo "::warning::Patched trial failed; preserving its PCAP and continuing to A2."
           fi
 
-          echo "Cooling down the DNS endpoint for 180 seconds before trial A2"
-          sleep 180
+          echo "Cooling down the DNS endpoint for 600 seconds before trial A2"
+          sleep 600
 
           if run_trial "A2-before-patch-repeat" /tmp/slowdns-before-ns-ack-grace; then
             printf 'status=success\n' > artifacts/A2-before-patch-repeat/trial-status.txt
