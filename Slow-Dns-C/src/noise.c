@@ -112,7 +112,7 @@ int sd_noise_client_handshake(sd_noise*n,const sd_io*io,const uint8_t server_pub
     if(mix_hash(&s,tag,tag_n))goto done;memcpy(m1,epub,32);memcpy(m1+32,tag,16);
     if(write_msg(io,m1,sizeof(m1))||read_msg(io,m2,sizeof(m2),&m2n)||m2n!=48)goto done;
     if(mix_hash(&s,m2,32)||x25519_dh(epriv,m2,dh)||mix_key(&s,dh,32))goto done;
-    if(aead_decrypt(s.key,s.nonce,s.h,32,m2+32,16,empty,sizeof(empty),&plain_n)||plain_n!=0)goto done;s.nonce++;
+    if(aead_decrypt(s.key,s.nonce,s.h,32,m2+32,16,empty,&plain_n)||plain_n!=0)goto done;s.nonce++;
     if(mix_hash(&s,m2+32,16)||split_keys(s.ck,sk,rk))goto done;
     n->io=*io;memcpy(n->send_key,sk,32);memcpy(n->recv_key,rk,32);
     if(pthread_mutex_init(&n->send_lock,NULL)!=0)goto done;
@@ -131,7 +131,7 @@ int sd_noise_read(sd_noise*n,void*buf,size_t cap,size_t*out_len){
     if(!n||!buf||!cap||!out_len||!n->mutex_ready)return -1;
     pthread_mutex_lock(&n->recv_lock);
     while(n->recv_off==n->recv_len){
-        if(n->recv_nonce==UINT64_MAX||read_all(&n->io,prefix,2))goto done;z=get_be16(prefix);if(z<16||z>sizeof(ct)||read_all(&n->io,ct,z)||aead_decrypt(n->recv_key,n->recv_nonce,NULL,0,ct,z,n->recv_plain,sizeof(n->recv_plain),&plain))goto done;n->recv_nonce++;n->recv_off=0;n->recv_len=plain;OPENSSL_cleanse(ct,sizeof(ct));if(plain==0)continue;
+        if(n->recv_nonce==UINT64_MAX||read_all(&n->io,prefix,2))goto done;z=get_be16(prefix);if(z<16||z>sizeof(ct)||read_all(&n->io,ct,z)||aead_decrypt(n->recv_key,n->recv_nonce,NULL,0,ct,z,n->recv_plain,&plain))goto done;n->recv_nonce++;n->recv_off=0;n->recv_len=plain;OPENSSL_cleanse(ct,sizeof(ct));if(plain==0)continue;
     }
     copy=n->recv_len-n->recv_off;if(copy>cap)copy=cap;memcpy(buf,n->recv_plain+n->recv_off,copy);n->recv_off+=copy;*out_len=copy;rc=0;
 done:pthread_mutex_unlock(&n->recv_lock);return rc;

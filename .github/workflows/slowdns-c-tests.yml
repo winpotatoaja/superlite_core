@@ -18,6 +18,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      - name: Install OpenSSL development headers
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libssl-dev
+      - name: Set up Go for Noise interoperability test
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.4"
+          cache: true
+          cache-dependency-path: Slow-Dns/go.sum
       - name: Build and run HTTP Custom + KCP tests
         run: make -C Slow-Dns-C clean test
       - name: Run ASan and UBSan
