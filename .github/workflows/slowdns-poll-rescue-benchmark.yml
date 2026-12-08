@@ -132,8 +132,10 @@ jobs:
             tshark -r "$dir/dns.pcap" -Y "dns && udp.port == 53" \
               -T fields -e dns.flags.response \
               > "$dir/dns-response-flags.txt" 2> "$dir/tshark-failure.log" || true
-            queries="$(grep -cx '0' "$dir/dns-response-flags.txt" || printf '0')"
-            responses="$(grep -cx '1' "$dir/dns-response-flags.txt" || printf '0')"
+            queries="$(grep -cx '0' "$dir/dns-response-flags.txt" || true)"
+            queries="${queries:-0}"
+            responses="$(grep -cx '1' "$dir/dns-response-flags.txt" || true)"
+            responses="${responses:-0}"
             {
               echo "dns_queries_captured=$queries"
               echo "dns_responses_captured=$responses"
