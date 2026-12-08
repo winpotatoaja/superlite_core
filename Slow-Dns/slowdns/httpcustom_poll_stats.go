@@ -21,7 +21,7 @@ type httpCustomPollRequest struct {
 }
 
 // httpCustomPollStats records NS carrier and KCP poll diagnostics.
-// Counters are updated and emitted only when verbose logging is enabled.
+// Counters remain dormant unless verbose logging is explicitly enabled.
 type httpCustomPollStats struct {
 	rxPushSegmentsReceived atomic.Uint64
 

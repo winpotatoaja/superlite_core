@@ -6,7 +6,7 @@ on:
     branches:
       - fix/slow-dns-audit
     paths:
-      - .github/workflows/slowdns-poll-rescue-benchmark.yml
+      - Slow-Dns/slowdns/httpcustom_poll_stats.go
 permissions:
   contents: read
 
