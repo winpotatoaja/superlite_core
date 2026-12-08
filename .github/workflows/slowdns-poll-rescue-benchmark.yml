@@ -2,11 +2,6 @@ name: SlowDNS NS Baseline A-B-A Validation
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - fix/slow-dns-audit
-    paths:
-      - Slow-Dns/slowdns/httpcustom_poll_stats.go
 permissions:
   contents: read
 
