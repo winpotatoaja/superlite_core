@@ -71,7 +71,11 @@ static int aead_encrypt(const uint8_t key[32],uint64_t nonce,const uint8_t*aad,s
     make_nonce(nonce,iv);c=EVP_CIPHER_CTX_new();if(!c)return -1;
     if(EVP_EncryptInit_ex(c,EVP_chacha20_poly1305(),NULL,NULL,NULL)!=1||EVP_CIPHER_CTX_ctrl(c,EVP_CTRL_AEAD_SET_IVLEN,12,NULL)!=1||EVP_EncryptInit_ex(c,NULL,NULL,key,iv)!=1)goto done;
     if(aad_len&&EVP_EncryptUpdate(c,NULL,&n,aad,(int)aad_len)!=1)goto done;
-    if(plain_len&&EVP_EncryptUpdate(c,out,&n,plain,(int)plain_len)!=1)goto done;
+    {
+        static const uint8_t empty_input = 0;
+        const uint8_t *input = plain ? plain : &empty_input;
+        if(EVP_EncryptUpdate(c,out,&n,input,(int)plain_len)!=1)goto done;
+    }
     total=n;if(EVP_EncryptFinal_ex(c,out+total,&n)!=1)goto done;total+=n;
     if(EVP_CIPHER_CTX_ctrl(c,EVP_CTRL_AEAD_GET_TAG,16,out+total)!=1)goto done;
     total+=16;*out_len=(size_t)total;rc=0;
@@ -83,7 +87,11 @@ static int aead_decrypt(const uint8_t key[32],uint64_t nonce,const uint8_t*aad,s
     body=cipher_len-16;make_nonce(nonce,iv);c=EVP_CIPHER_CTX_new();if(!c)return -1;
     if(EVP_DecryptInit_ex(c,EVP_chacha20_poly1305(),NULL,NULL,NULL)!=1||EVP_CIPHER_CTX_ctrl(c,EVP_CTRL_AEAD_SET_IVLEN,12,NULL)!=1||EVP_DecryptInit_ex(c,NULL,NULL,key,iv)!=1)goto done;
     if(aad_len&&EVP_DecryptUpdate(c,NULL,&n,aad,(int)aad_len)!=1)goto done;
-    if(body&&EVP_DecryptUpdate(c,out,&n,cipher,(int)body)!=1)goto done;
+    {
+        static const uint8_t empty_input = 0;
+        const uint8_t *input = body ? cipher : &empty_input;
+        if(EVP_DecryptUpdate(c,out,&n,input,(int)body)!=1)goto done;
+    }
     total=n;if(EVP_CIPHER_CTX_ctrl(c,EVP_CTRL_AEAD_SET_TAG,16,(void*)(cipher+body))!=1)goto done;
     if(EVP_DecryptFinal_ex(c,out+total,&n)!=1)goto done;
     total+=n;*out_len=(size_t)total;rc=0;
