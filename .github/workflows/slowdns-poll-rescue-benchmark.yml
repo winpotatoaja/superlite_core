@@ -2,6 +2,12 @@ name: SlowDNS NS Baseline A-B-A Validation
 
 on:
   workflow_dispatch:
+
+# Keep one benchmark active: duplicate triggers must not share the same tunnel account.
+concurrency:
+  group: slowdns-ns-baseline-aba
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -120,6 +126,26 @@ jobs:
             set -e
           }
           trap stop_trial_processes EXIT
+
+          capture_failed_trial_dns() {
+            local dir="$1" queries responses
+            tshark -r "$dir/dns.pcap" -Y "dns && udp.port == 53" \
+              -T fields -e dns.flags.response \
+              > "$dir/dns-response-flags.txt" 2> "$dir/tshark-failure.log" || true
+            queries="$(grep -cx '0' "$dir/dns-response-flags.txt" || printf '0')"
+            responses="$(grep -cx '1' "$dir/dns-response-flags.txt" || printf '0')"
+            {
+              echo "dns_queries_captured=$queries"
+              echo "dns_responses_captured=$responses"
+              if [[ "$queries" -gt 0 && "$responses" -eq 0 ]]; then
+                echo "diagnosis=outbound_dns_queries_without_captured_responses"
+              elif [[ "$queries" -eq 0 ]]; then
+                echo "diagnosis=no_decoded_dns_queries_captured"
+              else
+                echo "diagnosis=dns_responses_captured"
+              fi
+            } | tee "$dir/dns-capture-diagnostic.txt"
+          }
 
           run_trial() {
             local trial_id="$1"
@@ -341,6 +367,7 @@ jobs:
             echo 'status=failed' > artifacts/A1-baseline-first/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
+            capture_failed_trial_dns "artifacts/A1-baseline-first"
             echo "::warning::First baseline NS trial failed; preserving its PCAP and continuing."
           fi
 
@@ -353,6 +380,7 @@ jobs:
             echo 'status=failed' > artifacts/B-post-revert-middle/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
+            capture_failed_trial_dns "artifacts/B-post-revert-middle"
             echo "::warning::Post-revert NS trial failed; preserving its PCAP and continuing."
           fi
 
@@ -365,6 +393,7 @@ jobs:
             echo 'status=failed' > artifacts/A2-baseline-repeat/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
+            capture_failed_trial_dns "artifacts/A2-baseline-repeat"
             echo "::warning::Final baseline NS trial failed; preserving its PCAP."
           fi
 
