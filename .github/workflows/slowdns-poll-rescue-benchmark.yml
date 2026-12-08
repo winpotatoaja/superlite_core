@@ -26,13 +26,13 @@ jobs:
       - name: Checkout pre-patch baseline
         uses: actions/checkout@v4
         with:
-          ref: fdd259897aa6d634034cea7852e07c84dd4f3645
+          ref: 5e5e0c189aa6caaa2504f67412599d1d66746161
           path: baseline
 
       - name: Checkout ns-ack-grace patch
         uses: actions/checkout@v4
         with:
-          ref: ca466e12942c3a6e71c03a8db07e3a3f15ba9fda
+          ref: 772769b655bcb5b590e85673711368cfed74f168
           path: patched
 
       - name: Set up Go
@@ -91,8 +91,8 @@ jobs:
           {
             echo "resolver_interface=$RESOLVER_IFACE"
             ip -4 route get "$SLOWDNS_RESOLVER"
-            echo "baseline_ref=fdd259897aa6d634034cea7852e07c84dd4f3645"
-            echo "patched_ref=ca466e12942c3a6e71c03a8db07e3a3f15ba9fda"
+            echo "baseline_ref=5e5e0c189aa6caaa2504f67412599d1d66746161"
+            echo "patched_ref=772769b655bcb5b590e85673711368cfed74f168"
             echo "qtype=ns"
             echo "kcp_profile=native"
             echo "kcp_ack_no_delay=true"
