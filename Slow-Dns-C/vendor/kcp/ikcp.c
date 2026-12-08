@@ -987,7 +987,7 @@ int ikcp_input(ikcpcb *kcp, const char *data, long size)
 }
 
 
-/*---------------------------------------------------------------------
+//---------------------------------------------------------------------
 // ikcp_encode_seg
 //---------------------------------------------------------------------
 static char *ikcp_encode_seg(char *ptr, const IKCPSEG *seg)
@@ -1383,6 +1383,13 @@ int ikcp_set_ack_nodelay(ikcpcb *kcp, int enabled)
 {
 	if (kcp == NULL) return -1;
 	kcp->ack_no_delay = enabled ? 1 : 0;
+	return 0;
+}
+
+int ikcp_setstream(ikcpcb *kcp, int enabled)
+{
+	if (kcp == NULL) return -1;
+	kcp->stream = enabled ? 1 : 0;
 	return 0;
 }
 

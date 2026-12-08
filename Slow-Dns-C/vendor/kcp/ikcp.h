@@ -432,6 +432,7 @@ int ikcp_waitsnd(const ikcpcb *kcp);
 int ikcp_nodelay(ikcpcb *kcp, int nodelay, int interval, int resend, int nc);
 /* Immediate ACK output, matching kcp-go SetACKNoDelay(true). */
 int ikcp_set_ack_nodelay(ikcpcb *kcp, int enabled);
+int ikcp_setstream(ikcpcb *kcp, int enabled);
 
 // install congestion control algorithm, NULL restores builtin
 int ikcp_setcc(ikcpcb *kcp, const struct IKCPOPS *ops);
