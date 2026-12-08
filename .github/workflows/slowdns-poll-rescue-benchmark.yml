@@ -1,13 +1,18 @@
-name: SlowDNS NS ACK-Grace B-A-B Diagnostic
+name: SlowDNS NS Post-Revert B-A-B Validation
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - fix/slow-dns-audit
+    paths:
+      - Slow-Dns/slowdns/httpcustom_poll_stats.go
 permissions:
   contents: read
 
 jobs:
-  ns-ack-grace-b-a-b:
-    name: NS ACK-grace / pre-grace / NS ACK-grace on one runner
+  ns-post-revert-b-a-b:
+    name: NS reverted / pre-revert baseline / NS reverted on one runner
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -24,11 +29,11 @@ jobs:
           ref: 5e5e0c189aa6caaa2504f67412599d1d66746161
           path: baseline
 
-      - name: Checkout ns-ack-grace patch
+      - name: Checkout post-revert client
         uses: actions/checkout@v4
         with:
-          ref: 772769b655bcb5b590e85673711368cfed74f168
-          path: patched
+          ref: c22c234fa9f346edc7dd624dde44e7d992fb6426
+          path: reverted
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -37,7 +42,7 @@ jobs:
           cache: true
           cache-dependency-path: |
             baseline/Slow-Dns/go.sum
-            patched/Slow-Dns/go.sum
+            reverted/Slow-Dns/go.sum
 
       - name: Install packet and SSH test tools
         run: |
@@ -45,24 +50,24 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
             tcpdump tshark sshpass
 
-      - name: Build baseline and patched clients
+      - name: Build baseline and post-revert clients
         shell: bash
         run: |
           set -Eeuo pipefail
           (
             cd baseline/Slow-Dns
             go mod download
-            go build -trimpath -o /tmp/slowdns-before-ns-ack-grace ./slowdns
+            go build -trimpath -o /tmp/slowdns-baseline ./slowdns
           )
           (
-            cd patched/Slow-Dns
+            cd reverted/Slow-Dns
             go mod download
-            go build -trimpath -o /tmp/slowdns-with-ns-ack-grace ./slowdns
+            go build -trimpath -o /tmp/slowdns-post-revert ./slowdns
           )
-          sha256sum /tmp/slowdns-before-ns-ack-grace /tmp/slowdns-with-ns-ack-grace \
+          sha256sum /tmp/slowdns-baseline /tmp/slowdns-post-revert \
             | tee artifacts-binary-sha256.txt
 
-      - name: Run serial B-A-B transfer and DNS capture
+      - name: Run serial post-revert B-A-B transfer and DNS capture
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -87,8 +92,8 @@ jobs:
             echo "resolver_interface=$RESOLVER_IFACE"
             ip -4 route get "$SLOWDNS_RESOLVER"
             echo "baseline_ref=5e5e0c189aa6caaa2504f67412599d1d66746161"
-            echo "patched_ref=772769b655bcb5b590e85673711368cfed74f168"
-            echo "trial_order=patched,baseline,patched"
+            echo "post_revert_ref=c22c234fa9f346edc7dd624dde44e7d992fb6426"
+            echo "trial_order=post_revert,baseline,post_revert"
             echo "qtype=ns"
             echo "kcp_profile=native"
             echo "kcp_ack_no_delay=true"
@@ -332,22 +337,22 @@ jobs:
             sleep 5
           }
 
-          echo "Cooling down the DNS endpoint for 600 seconds before the first patched NS trial"
+          echo "Cooling down the DNS endpoint for 600 seconds before the first post-revert NS trial"
           sleep 600
 
-          if run_trial "B1-ns-ack-grace-first" /tmp/slowdns-with-ns-ack-grace; then
-            echo 'status=success' > artifacts/B1-ns-ack-grace-first/trial-status.txt
+          if run_trial "B1-post-revert-first" /tmp/slowdns-post-revert; then
+            echo 'status=success' > artifacts/B1-post-revert-first/trial-status.txt
           else
-            echo 'status=failed' > artifacts/B1-ns-ack-grace-first/trial-status.txt
+            echo 'status=failed' > artifacts/B1-post-revert-first/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
-            echo "::warning::First patched NS trial failed; preserving its PCAP and continuing."
+            echo "::warning::First post-revert NS trial failed; preserving its PCAP and continuing."
           fi
 
           echo "Cooling down the DNS endpoint for 600 seconds before baseline trial A"
           sleep 600
 
-          if run_trial "A-baseline-middle" /tmp/slowdns-before-ns-ack-grace; then
+          if run_trial "A-baseline-middle" /tmp/slowdns-baseline; then
             echo 'status=success' > artifacts/A-baseline-middle/trial-status.txt
           else
             echo 'status=failed' > artifacts/A-baseline-middle/trial-status.txt
@@ -356,21 +361,21 @@ jobs:
             echo "::warning::Middle baseline trial failed; preserving its PCAP and continuing."
           fi
 
-          echo "Cooling down the DNS endpoint for 600 seconds before patched repeat B2"
+          echo "Cooling down the DNS endpoint for 600 seconds before post-revert repeat B2"
           sleep 600
 
-          if run_trial "B2-ns-ack-grace-repeat" /tmp/slowdns-with-ns-ack-grace; then
-            echo 'status=success' > artifacts/B2-ns-ack-grace-repeat/trial-status.txt
+          if run_trial "B2-post-revert-repeat" /tmp/slowdns-post-revert; then
+            echo 'status=success' > artifacts/B2-post-revert-repeat/trial-status.txt
           else
-            echo 'status=failed' > artifacts/B2-ns-ack-grace-repeat/trial-status.txt
+            echo 'status=failed' > artifacts/B2-post-revert-repeat/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
-            echo "::warning::Patched repeat trial failed; preserving its PCAP."
+            echo "::warning::Post-revert repeat trial failed; preserving its PCAP."
           fi
 
           {
             echo "trial,curl_bytes,curl_bytes_per_second,http_code,status"
-            for trial in B1-ns-ack-grace-first A-baseline-middle B2-ns-ack-grace-repeat; do
+            for trial in B1-post-revert-first A-baseline-middle B2-post-revert-repeat; do
               result="artifacts/$trial/curl-result.txt"
               status_file="artifacts/$trial/trial-status.txt"
               status="not_run"
@@ -390,11 +395,11 @@ jobs:
             done
           } | tee artifacts/summary.csv
 
-      - name: Upload A-B-A logs and packet captures
+      - name: Upload post-revert B-A-B logs and packet captures
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: slowdns-ns-ack-grace-bab-${{ github.run_id }}
+          name: slowdns-ns-post-revert-bab-${{ github.run_id }}
           path: |
             artifacts/
             artifacts-binary-sha256.txt

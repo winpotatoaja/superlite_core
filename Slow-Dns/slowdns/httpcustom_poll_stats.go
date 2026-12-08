@@ -20,8 +20,8 @@ type httpCustomPollRequest struct {
 	receivedPushSegments uint32
 }
 
-// httpCustomPollStats is diagnostic-only. Counters are updated and emitted
-// only when verbose logging is enabled.
+// httpCustomPollStats records NS carrier and KCP poll diagnostics.
+// Counters are updated and emitted only when verbose logging is enabled.
 type httpCustomPollStats struct {
 	rxPushSegmentsReceived atomic.Uint64
 
