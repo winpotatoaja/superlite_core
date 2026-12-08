@@ -2,11 +2,6 @@ name: SlowDNS NS ACK-Grace B-A-B Diagnostic
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - fix/slow-dns-audit
-    paths:
-      - ".github/workflows/slowdns-poll-rescue-benchmark.yml"
 permissions:
   contents: read
 
@@ -67,7 +62,7 @@ jobs:
           sha256sum /tmp/slowdns-before-ns-ack-grace /tmp/slowdns-with-ns-ack-grace \
             | tee artifacts-binary-sha256.txt
 
-      - name: Run serial A-B-A transfer and DNS capture
+      - name: Run serial B-A-B transfer and DNS capture
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -341,9 +336,9 @@ jobs:
           sleep 600
 
           if run_trial "B1-ns-ack-grace-first" /tmp/slowdns-with-ns-ack-grace; then
-            printf 'status=success\\n' > artifacts/B1-ns-ack-grace-first/trial-status.txt
+            echo 'status=success' > artifacts/B1-ns-ack-grace-first/trial-status.txt
           else
-            printf 'status=failed\\n' > artifacts/B1-ns-ack-grace-first/trial-status.txt
+            echo 'status=failed' > artifacts/B1-ns-ack-grace-first/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
             echo "::warning::First patched NS trial failed; preserving its PCAP and continuing."
@@ -353,9 +348,9 @@ jobs:
           sleep 600
 
           if run_trial "A-baseline-middle" /tmp/slowdns-before-ns-ack-grace; then
-            printf 'status=success\\n' > artifacts/A-baseline-middle/trial-status.txt
+            echo 'status=success' > artifacts/A-baseline-middle/trial-status.txt
           else
-            printf 'status=failed\\n' > artifacts/A-baseline-middle/trial-status.txt
+            echo 'status=failed' > artifacts/A-baseline-middle/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
             echo "::warning::Middle baseline trial failed; preserving its PCAP and continuing."
@@ -365,9 +360,9 @@ jobs:
           sleep 600
 
           if run_trial "B2-ns-ack-grace-repeat" /tmp/slowdns-with-ns-ack-grace; then
-            printf 'status=success\\n' > artifacts/B2-ns-ack-grace-repeat/trial-status.txt
+            echo 'status=success' > artifacts/B2-ns-ack-grace-repeat/trial-status.txt
           else
-            printf 'status=failed\\n' > artifacts/B2-ns-ack-grace-repeat/trial-status.txt
+            echo 'status=failed' > artifacts/B2-ns-ack-grace-repeat/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
             echo "::warning::Patched repeat trial failed; preserving its PCAP."
@@ -399,7 +394,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: slowdns-ns-ack-grace-aba-${{ github.run_id }}
+          name: slowdns-ns-ack-grace-bab-${{ github.run_id }}
           path: |
             artifacts/
             artifacts-binary-sha256.txt
