@@ -493,6 +493,9 @@ func (c *DNSPacketConn) recvLoop(transport net.PacketConn) error {
 			responseQType = httpCustomResponseQType(&resp, responseQType)
 		}
 		payload := decodeHTTPcustomAnswer(buf[:n], &resp, c.domain, responseQType)
+		if verboseLogging && responseQType == httpCustomQTypeNS {
+			c.pollStats.recordNSResponse(uint64(len(resp.Answer)), uint64(len(payload)))
+		}
 		c.httpCustomRecvCount++
 		count := c.httpCustomRecvCount
 		if verboseLogging && (count <= 30 || count%50 == 0) {

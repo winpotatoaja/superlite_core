@@ -76,3 +76,31 @@ func TestTakeHTTPcustomPacketForSelectedPollLeavesEmptyWhenQueuesAreEmpty(t *tes
 			packet, qtype, isReplay, rescued)
 	}
 }
+
+
+func TestRecordNSResponsePayloadStats(t *testing.T) {
+	var stats httpCustomPollStats
+
+	stats.recordNSResponse(1, 143)
+	stats.recordNSResponse(2, 286)
+	stats.recordNSResponse(1, 0)
+
+	if got := stats.rxNSResponses.Load(); got != 3 {
+		t.Fatalf("NS responses = %d, want 3", got)
+	}
+	if got := stats.rxNSResponsesWithPayload.Load(); got != 2 {
+		t.Fatalf("NS responses with payload = %d, want 2", got)
+	}
+	if got := stats.rxNSResponsesEmptyPayload.Load(); got != 1 {
+		t.Fatalf("NS responses with empty payload = %d, want 1", got)
+	}
+	if got := stats.rxNSAnswerRRs.Load(); got != 4 {
+		t.Fatalf("NS answer RRs = %d, want 4", got)
+	}
+	if got := stats.rxNSDecodedPayloadBytes.Load(); got != 429 {
+		t.Fatalf("NS decoded payload bytes = %d, want 429", got)
+	}
+	if got := stats.rxNSMaxDecodedPayloadBytes.Load(); got != 286 {
+		t.Fatalf("NS max decoded payload bytes = %d, want 286", got)
+	}
+}
