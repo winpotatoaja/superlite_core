@@ -18,5 +18,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Build and run KCP ACK tests
+      - name: Build and run HTTP Custom + KCP tests
         run: make -C Slow-Dns-C clean test
+      - name: Run ASan and UBSan
+        run: make -C Slow-Dns-C clean test CFLAGS="-O1 -g -std=c11 -Wall -Wextra -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer"
