@@ -56,7 +56,17 @@ int main(void) {
     assert(memcmp(response, "server-data", sizeof("server-data") - 1) == 0);
     assert(memcmp(response + sizeof("server-data") - 1, "server-confirm",
                   sizeof("server-confirm") - 1) == 0);
-    assert(sd_smux_send_fin(fd, 1) == 0);
+    {
+        const uint8_t confirmation[] = "client-confirm";
+        uint32_t available = 0;
+        assert(sd_smux_window_available(&win, &available) == 0);
+        assert(available >= sizeof(confirmation) - 1);
+        assert(sd_smux_send_data(fd, 1, &win, confirmation,
+                                 sizeof(confirmation) - 1,
+                                 SD_SMUX_DEFAULT_FRAME_SIZE) ==
+               (int)(sizeof(confirmation) - 1));
+        assert(sd_smux_send_fin(fd, 1) == 0);
+    }
     close(fd);
     puts("smux v2 C/Go interoperability: PASS");
     return 0;

@@ -1,6 +1,7 @@
 package main
 
 import (
+    "fmt"
     "io"
     "net"
     "github.com/xtaci/smux"
@@ -10,6 +11,7 @@ func main() {
     ln, err := net.Listen("tcp", "127.0.0.1:39282")
     if err != nil { panic(err) }
     defer ln.Close()
+    fmt.Println("READY")
     conn, err := ln.Accept()
     if err != nil { panic(err) }
     defer conn.Close()
@@ -29,4 +31,11 @@ func main() {
     if _, err := st.Write([]byte("server-data")); err != nil { panic(err) }
     if _, err := st.Write([]byte("server-confirm")); err != nil { panic(err) }
     if err := st.CloseWrite(); err != nil { panic(err) }
+    confirm := make([]byte, len("client-confirm"))
+    if _, err := io.ReadFull(st, confirm); err != nil { panic(err) }
+    if string(confirm) != "client-confirm" { panic("invalid C confirmation") }
+    var extra [1]byte
+    if n, err := st.Read(extra[:]); n != 0 || err != io.EOF {
+        panic("expected client FIN after confirmation")
+    }
 }

@@ -9,7 +9,14 @@ cleanup() { kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/nu
 trap cleanup EXIT INT TERM
 tries=0
 while [ "$tries" -lt 50 ]; do
-    if grep -q . build/smux_server.log; then break; fi
+    if grep -q '^READY
+    if ! kill -0 "$server_pid" 2>/dev/null; then cat build/smux_server.log; exit 1; fi
+    sleep 0.1
+    tries=$((tries + 1))
+done
+./build/test_smux
+wait "$server_pid"
+ build/smux_server.log; then break; fi
     if ! kill -0 "$server_pid" 2>/dev/null; then cat build/smux_server.log; exit 1; fi
     sleep 0.1
     tries=$((tries + 1))
