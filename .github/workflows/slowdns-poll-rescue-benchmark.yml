@@ -1,13 +1,18 @@
-name: SlowDNS NS Post-Revert B-A-B Validation
+name: SlowDNS NS Baseline A-B-A Validation
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - fix/slow-dns-audit
+    paths:
+      - .github/workflows/slowdns-poll-rescue-benchmark.yml
 permissions:
   contents: read
 
 jobs:
-  ns-post-revert-b-a-b:
-    name: NS reverted / pre-revert baseline / NS reverted on one runner
+  ns-baseline-a-b-a:
+    name: Baseline / post-revert / baseline on one runner
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -62,7 +67,7 @@ jobs:
           sha256sum /tmp/slowdns-baseline /tmp/slowdns-post-revert \
             | tee artifacts-binary-sha256.txt
 
-      - name: Run serial post-revert B-A-B transfer and DNS capture
+      - name: Run serial baseline A-B-A transfer and DNS capture
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -88,7 +93,7 @@ jobs:
             ip -4 route get "$SLOWDNS_RESOLVER"
             echo "baseline_ref=5e5e0c189aa6caaa2504f67412599d1d66746161"
             echo "post_revert_ref=c22c234fa9f346edc7dd624dde44e7d992fb6426"
-            echo "trial_order=post_revert,baseline,post_revert"
+            echo "trial_order=baseline,post_revert,baseline"
             echo "qtype=ns"
             echo "kcp_profile=native"
             echo "kcp_ack_no_delay=true"
@@ -332,45 +337,45 @@ jobs:
             sleep 5
           }
 
-          echo "Cooling down the DNS endpoint for 600 seconds before the first post-revert NS trial"
+          echo "Cooling down the DNS endpoint for 600 seconds before the first baseline NS trial"
           sleep 600
 
-          if run_trial "B1-post-revert-first" /tmp/slowdns-post-revert; then
-            echo 'status=success' > artifacts/B1-post-revert-first/trial-status.txt
+          if run_trial "A1-baseline-first" /tmp/slowdns-baseline; then
+            echo 'status=success' > artifacts/A1-baseline-first/trial-status.txt
           else
-            echo 'status=failed' > artifacts/B1-post-revert-first/trial-status.txt
+            echo 'status=failed' > artifacts/A1-baseline-first/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
-            echo "::warning::First post-revert NS trial failed; preserving its PCAP and continuing."
+            echo "::warning::First baseline NS trial failed; preserving its PCAP and continuing."
           fi
 
-          echo "Cooling down the DNS endpoint for 600 seconds before baseline trial A"
+          echo "Cooling down the DNS endpoint for 600 seconds before post-revert trial B"
           sleep 600
 
-          if run_trial "A-baseline-middle" /tmp/slowdns-baseline; then
-            echo 'status=success' > artifacts/A-baseline-middle/trial-status.txt
+          if run_trial "B-post-revert-middle" /tmp/slowdns-post-revert; then
+            echo 'status=success' > artifacts/B-post-revert-middle/trial-status.txt
           else
-            echo 'status=failed' > artifacts/A-baseline-middle/trial-status.txt
+            echo 'status=failed' > artifacts/B-post-revert-middle/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
-            echo "::warning::Middle baseline trial failed; preserving its PCAP and continuing."
+            echo "::warning::Post-revert NS trial failed; preserving its PCAP and continuing."
           fi
 
-          echo "Cooling down the DNS endpoint for 600 seconds before post-revert repeat B2"
+          echo "Cooling down the DNS endpoint for 600 seconds before baseline repeat A2"
           sleep 600
 
-          if run_trial "B2-post-revert-repeat" /tmp/slowdns-post-revert; then
-            echo 'status=success' > artifacts/B2-post-revert-repeat/trial-status.txt
+          if run_trial "A2-baseline-repeat" /tmp/slowdns-baseline; then
+            echo 'status=success' > artifacts/A2-baseline-repeat/trial-status.txt
           else
-            echo 'status=failed' > artifacts/B2-post-revert-repeat/trial-status.txt
+            echo 'status=failed' > artifacts/A2-baseline-repeat/trial-status.txt
             stop_trial_processes
             echo "::endgroup::"
-            echo "::warning::Post-revert repeat trial failed; preserving its PCAP."
+            echo "::warning::Final baseline NS trial failed; preserving its PCAP."
           fi
 
           {
             echo "trial,curl_bytes,curl_bytes_per_second,http_code,status"
-            for trial in B1-post-revert-first A-baseline-middle B2-post-revert-repeat; do
+            for trial in A1-baseline-first B-post-revert-middle A2-baseline-repeat; do
               result="artifacts/$trial/curl-result.txt"
               status_file="artifacts/$trial/trial-status.txt"
               status="not_run"
@@ -390,11 +395,11 @@ jobs:
             done
           } | tee artifacts/summary.csv
 
-      - name: Upload post-revert B-A-B logs and packet captures
+      - name: Upload baseline A-B-A logs and packet captures
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: slowdns-ns-post-revert-bab-${{ github.run_id }}
+          name: slowdns-ns-baseline-aba-${{ github.run_id }}
           path: |
             artifacts/
             artifacts-binary-sha256.txt
