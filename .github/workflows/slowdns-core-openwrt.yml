@@ -9,6 +9,11 @@ on:
       - ".github/workflows/slowdns-core-openwrt.yml"
   workflow_dispatch:
 
+# Ensure only one OpenWrt x86_64 artifact build runs for this branch at a time.
+concurrency:
+  group: slowdns-openwrt25-x86_64-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
