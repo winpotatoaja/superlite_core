@@ -212,3 +212,30 @@ func TestHandlePreservesResponseAfterLocalHalfClose(t *testing.T) {
 }
 
 
+
+
+func TestHTTPcustomNameCarrierAcceptsDNSTTInvalidSuffix(t *testing.T) {
+	domain, err := dns.ParseName("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first label is Base32("abcde"); dnstt.invalid is a framing
+	// suffix emitted by some NS responders, not encoded payload.
+	rdata := []byte{
+		8, 'M', 'F', 'R', 'G', 'G', 'Z', 'D', 'F',
+		5, 'd', 'n', 's', 't', 't',
+		7, 'i', 'n', 'v', 'a', 'l', 'i', 'd',
+		0,
+	}
+	wire := make([]byte, 12+len(rdata))
+	copy(wire[12:], rdata)
+	rr := dns.RR{Data: rdata, RDataOffset: 12}
+
+	decoded, err := decodeHTTPcustomNameCarrier(wire, rr, httpCustomQTypeNS, domain)
+	if err != nil {
+		t.Fatalf("valid dnstt.invalid carrier was rejected: %v", err)
+	}
+	if string(decoded) != "abcde" {
+		t.Fatalf("decoded payload = %q, want %q", decoded, "abcde")
+	}
+}

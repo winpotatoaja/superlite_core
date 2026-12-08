@@ -155,7 +155,7 @@ func (s *httpCustomPollStats) logSnapshot() {
 		nsPayloadAverage = float64(s.rxNSDecodedPayloadBytes.Load()) / float64(nsResponsesWithPayload)
 	}
 	log.Printf(
-		"HTTPCustom poll stats rx_push_segments=%d rx_token_queued=%d rx_token_dropped=%d auto_token_queued=%d auto_token_dropped=%d rx_empty_polls=%d auto_empty_polls=%d timer_polls=%d rx_tokens_drained_by_data=%d auto_tokens_drained_by_data=%d rx_push_poll_no_outgoing=%d rx_push_poll_outgoing_ready=%d rx_push_poll_rescued_by_outgoing=%d rx_push_poll_ack_grace_waits=%d rx_push_poll_ack_grace_rescued=%d rx_push_poll_ack_grace_expired=%d rx_push_poll_ack_grace_avg=%.3fms poll_queue_delay_avg=%.3fms poll_queue_delay_max=%.3fms rx_ns_responses=%d rx_ns_responses_with_payload=%d rx_ns_responses_empty=%d rx_ns_answer_rrs=%d rx_ns_decoded_payload_bytes=%d rx_ns_payload_avg=%.2fB rx_ns_payload_max=%dB tx_ack_segments=%d tx_push_segments=%d tx_other_segments=%d",
+		"HTTPCustom poll stats rx_ns_responses=%d rx_ns_responses_with_payload=%d rx_ns_responses_empty=%d rx_ns_answer_rrs=%d rx_ns_decoded_payload_bytes=%d rx_ns_payload_avg=%.2fB rx_ns_payload_max=%dB rx_push_segments=%d rx_token_queued=%d rx_token_dropped=%d auto_token_queued=%d auto_token_dropped=%d rx_empty_polls=%d auto_empty_polls=%d timer_polls=%d rx_tokens_drained_by_data=%d auto_tokens_drained_by_data=%d rx_push_poll_no_outgoing=%d rx_push_poll_outgoing_ready=%d rx_push_poll_rescued_by_outgoing=%d rx_push_poll_ack_grace_waits=%d rx_push_poll_ack_grace_rescued=%d rx_push_poll_ack_grace_expired=%d rx_push_poll_ack_grace_avg=%.3fms poll_queue_delay_avg=%.3fms poll_queue_delay_max=%.3fms tx_ack_segments=%d tx_push_segments=%d tx_other_segments=%d",
 		s.rxPushSegmentsReceived.Load(),
 		s.rxTokensQueued.Load(),
 		s.rxTokensDropped.Load(),

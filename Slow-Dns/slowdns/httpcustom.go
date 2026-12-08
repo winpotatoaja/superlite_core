@@ -364,6 +364,19 @@ func decodeHTTPcustomWireName(wire []byte, offset, rdataEnd int) ([]string, erro
 	}
 }
 
+func httpCustomNameLabelsHaveSuffix(labels []string, suffix dns.Name) bool {
+	if len(labels) < len(suffix) {
+		return false
+	}
+	start := len(labels) - len(suffix)
+	for i, suffixLabel := range suffix {
+		if !bytes.Equal(bytes.ToLower([]byte(labels[start+i])), bytes.ToLower(suffixLabel)) {
+			return false
+		}
+	}
+	return true
+}
+
 func decodeHTTPcustomNameCarrier(wire []byte, rr dns.RR, qtype uint16, domain dns.Name) ([]byte, error) {
 	skip := 0
 	switch qtype {
@@ -390,16 +403,16 @@ func decodeHTTPcustomNameCarrier(wire []byte, rr dns.RR, qtype uint16, domain dn
 		return nil, err
 	}
 	if len(domain) > 0 {
-		if len(labels) < len(domain) {
-			return nil, fmt.Errorf("name-carrier target does not contain expected domain suffix")
+		if httpCustomNameLabelsHaveSuffix(labels, domain) {
+			labels = labels[:len(labels)-len(domain)]
+		} else if httpCustomNameLabelsHaveSuffix(labels, dns.Name{[]byte("dnstt"), []byte("invalid")}) {
+			// Some HTTP Custom NS responders terminate the encoded target with
+			// the standard dnstt.invalid placeholder instead of reflecting the
+			// queried zone. It is framing suffix, not part of the Base32 payload.
+			labels = labels[:len(labels)-2]
+		} else {
+			return nil, fmt.Errorf("name-carrier target does not match configured domain or dnstt.invalid suffix")
 		}
-		start := len(labels) - len(domain)
-		for i, suffixLabel := range domain {
-			if !bytes.Equal(bytes.ToLower([]byte(labels[start+i])), bytes.ToLower(suffixLabel)) {
-				return nil, fmt.Errorf("name-carrier target does not match expected domain suffix")
-			}
-		}
-		labels = labels[:start]
 	}
 	if len(labels) == 0 {
 		return nil, fmt.Errorf("empty HTTP Custom name carrier")
