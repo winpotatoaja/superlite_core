@@ -2,11 +2,6 @@ name: SlowDNS NS Baseline A-B-A Validation
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - fix/slow-dns-audit
-    paths:
-      - .github/workflows/.slowdns-ns-aba-trigger
 
 # Keep one benchmark active: duplicate triggers must not share the same tunnel account.
 concurrency:
