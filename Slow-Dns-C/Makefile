@@ -2,7 +2,7 @@ CC ?= cc
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Wpedantic
 CPPFLAGS += -Ivendor/kcp
 .PHONY: test clean
-all: build/test_httpcustom build/test_httpcustom_udp build/test_kcp build/test_kcp_interop build/test_kcp_tunnel build/test_noise build/test_smux
+all: build/test_httpcustom build/test_httpcustom_udp build/test_kcp build/test_kcp_interop build/test_kcp_tunnel build/test_noise_kcp build/test_noise build/test_smux
 
 test: all
 	./build/test_httpcustom
@@ -10,6 +10,7 @@ test: all
 	./build/test_kcp
 	./tests/run_kcp_interop.sh
 	./tests/run_kcp_tunnel_loopback.sh
+	./tests/run_noise_kcp_interop.sh
 	./tests/run_noise_interop.sh
 	./tests/run_smux_interop.sh
 
@@ -23,6 +24,8 @@ build/test_httpcustom_udp: src/httpcustom.c src/httpcustom_udp.c tests/test_http
 	$(CC) -Iinclude $(CFLAGS) -Werror src/httpcustom.c src/httpcustom_udp.c tests/test_httpcustom_udp.c -lpthread -o $@
 build/test_kcp_tunnel: src/httpcustom.c src/httpcustom_udp.c src/kcp_tunnel.c vendor/kcp/ikcp.c tests/test_kcp_tunnel.c include/httpcustom.h include/httpcustom_udp.h include/kcp_tunnel.h vendor/kcp/ikcp.h | build
 	$(CC) -Iinclude -Ivendor/kcp $(CFLAGS) -Wno-unused-parameter -Werror src/httpcustom.c src/httpcustom_udp.c src/kcp_tunnel.c vendor/kcp/ikcp.c tests/test_kcp_tunnel.c -lpthread -o $@
+build/test_noise_kcp: src/httpcustom.c src/httpcustom_udp.c src/kcp_tunnel.c src/noise.c src/noise_kcp.c vendor/kcp/ikcp.c tests/test_noise_kcp.c include/httpcustom.h include/httpcustom_udp.h include/kcp_tunnel.h include/noise.h include/noise_kcp.h vendor/kcp/ikcp.h | build
+	$(CC) -Iinclude -Ivendor/kcp $(CFLAGS) -Wno-unused-parameter -Werror src/httpcustom.c src/httpcustom_udp.c src/kcp_tunnel.c src/noise.c src/noise_kcp.c vendor/kcp/ikcp.c tests/test_noise_kcp.c -lcrypto -lpthread -o $@
 build/test_noise: src/noise.c tests/test_noise.c include/noise.h | build
 	$(CC) -Iinclude $(CFLAGS) src/noise.c tests/test_noise.c -lcrypto -lpthread -o $@
 build/test_smux: src/smux_v2.c tests/test_smux_v2.c include/smux_v2.h | build
