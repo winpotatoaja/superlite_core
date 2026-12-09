@@ -634,6 +634,14 @@ sd_dns_resolver.default = "1.1.1.1"
 sd_dns_resolver:depends("type", "slowdns")
 only_for_type(sd_dns_resolver, "slowdns")
 
+sd_engine = s:option(ListValue, "slowdns_engine", "SlowDNS Core :",
+    "Go is the stable default. The experimental C core currently supports NS QTYPE only.")
+sd_engine:value("go", "Go (Stable)")
+sd_engine:value("c", "C (Experimental — NS only)")
+sd_engine.default = "go"
+sd_engine:depends("type", "slowdns")
+only_for_type(sd_engine, "slowdns")
+
 sd_type_dns = s:option(ListValue, "type_dns", "QTYPE :")
 sd_type_dns:value("AUTO", "AUTO")
 sd_type_dns:value("NS", "NS")
@@ -862,7 +870,7 @@ local SSH_ONLY_OPTS = {
     "tls_type", "sni", "udpgw_port", "payload"
 }
 local SLOWDNS_ONLY_OPTS = {
-    "dns_resolver", "type_dns",
+    "dns_resolver", "slowdns_engine", "type_dns",
     "dnstt_domain", "dnstt_server_public_key"
 }
 local UDPCUSTOM_ONLY_OPTS = {
