@@ -113,15 +113,6 @@ static int send_query_locked(sd_hc_dns *dns, const uint8_t *packet,
     return sent == (ssize_t)wire_len ? 0 : -1;
 }
 
-static int send_query(sd_hc_dns *dns, const uint8_t *packet,
-                      size_t packet_len) {
-    int rc;
-    pthread_mutex_lock(&dns->send_lock);
-    rc = send_query_locked(dns, packet, packet_len, dns->current_qtype);
-    pthread_mutex_unlock(&dns->send_lock);
-    return rc;
-}
-
 static void remember_handshake_packet_locked(sd_hc_dns *dns,
                                              const uint8_t *packet,
                                              size_t packet_len) {
