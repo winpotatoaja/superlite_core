@@ -12,6 +12,7 @@ LOCAL_ADDR="127.0.0.1:2222"
 
 start_service() {
     local enabled selected profile_type engine qtype resolver domain pubkey
+    local resolver_host resolver_port resolver_ip
     enabled="$(uci -q get passwall-ssh.main.enabled 2>/dev/null)"
     [ "$enabled" = "1" ] || return 0
 
@@ -44,9 +45,37 @@ start_service() {
     resolver="$(uci -q get "passwall-ssh.$selected.dns_resolver" 2>/dev/null)"
     [ -n "$resolver" ] || resolver="1.1.1.1"
     case "$resolver" in
-        *:*) ;;
-        *) resolver="$resolver:53" ;;
+        *:*)
+            resolver_host="${resolver%:*}"
+            resolver_port="${resolver##*:}"
+            ;;
+        *)
+            resolver_host="$resolver"
+            resolver_port="53"
+            ;;
     esac
+    case "$resolver_port" in
+        ""|*[!0-9]*) logger -t passwall-ssh-slowdns-c "Invalid DNS resolver port"; return 1 ;;
+    esac
+    [ "$resolver_port" -ge 1 ] && [ "$resolver_port" -le 65535 ] || {
+        logger -t passwall-ssh-slowdns-c "DNS resolver port is out of range"
+        return 1
+    }
+    case "$resolver_host" in
+        [0-9]*.[0-9]*.[0-9]*.[0-9]*) resolver_ip="$resolver_host" ;;
+        *)
+            resolver_ip="$(resolveip -4 -t 5 "$resolver_host" 2>/dev/null |
+                awk '/^[0-9]+(\\.[0-9]+){3}$/ { print; exit }')"
+            ;;
+    esac
+    case "$resolver_ip" in
+        [0-9]*.[0-9]*.[0-9]*.[0-9]*) ;;
+        *)
+            logger -t passwall-ssh-slowdns-c "Could not resolve DNS endpoint $resolver_host to IPv4"
+            return 1
+            ;;
+    esac
+    resolver="$resolver_ip:$resolver_port"
 
     domain="$(uci -q get "passwall-ssh.$selected.dnstt_domain" 2>/dev/null)"
     pubkey="$(uci -q get "passwall-ssh.$selected.dnstt_server_public_key" 2>/dev/null)"
