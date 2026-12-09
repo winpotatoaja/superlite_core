@@ -22,7 +22,7 @@ Slow-Dns-C/build/slowdns -udp 1.1.1.1:53 -pubkey-file server.pub -qtype auto \
   YOUR_DNS_ZONE 127.0.0.1:7000
 ```
 
-QTYPE can be `auto`, `ns`, `cname`, `null`, `mx`, `txt` or `srv`. AUTO is the default. `-pubkey` accepts a 64-digit hexadecimal server public key; `-pubkey-file` accepts the same key on one line.
+QTYPE can be `auto`, `ns`, `cname`, `null`, `mx`, `txt` or `srv`. AUTO is the default. The CLI accepts `-kcp-window` (default `512`, range `1..4096`) and `-noise-timeout` (default `60s`; `0` disables the deadline) from the existing Passwall-SSH service. `-pubkey` accepts a 64-digit hexadecimal server public key; `-pubkey-file` accepts the same key on one line.
 
 The OpenWrt package defined in this directory installs `/usr/bin/slowdns`. No LuCI, init, supervisor or `package/passwall-ssh` files are changed by the C implementation work.
 

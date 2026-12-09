@@ -11,8 +11,8 @@ printf '%s\n' "$help" | grep -q 'auto|ns|cname|null|mx|txt|srv'
 key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 for type in auto ns cname null mx txt srv; do
     set +e
-    ./build/slowdns -udp 127.0.0.1:53 -pubkey not-a-key -qtype "$type" \
-        ns.test.example.com 127.0.0.1:7000 >"build/slowdns-qtype-$type.log" 2>&1
+    ./build/slowdns -noise-timeout 60s -qtype "$type" -kcp-window 512 \
+        -udp 127.0.0.1:53 -pubkey not-a-key ns.test.example.com 127.0.0.1:7000 >"build/slowdns-qtype-$type.log" 2>&1
     rc=$?
     set -e
     [ "$rc" -eq 2 ]
@@ -20,7 +20,8 @@ for type in auto ns cname null mx txt srv; do
 done
 
 set +e
-./build/slowdns -udp 127.0.0.1:53 -pubkey "$key" -qtype unsupported \
+./build/slowdns -noise-timeout 60s -qtype unsupported -kcp-window 512 \
+    -udp 127.0.0.1:53 -pubkey "$key" \
     ns.test.example.com 127.0.0.1:7000 >build/slowdns-invalid-qtype.log 2>&1
 rc=$?
 set -e
@@ -34,5 +35,24 @@ rc=$?
 set -e
 [ "$rc" -eq 2 ]
 grep -q 'leaves only' build/slowdns-invalid-domain.log
+
+
+set +e
+./build/slowdns -udp 127.0.0.1:53 -pubkey "$key" -qtype auto \
+    -kcp-window 0 ns.test.example.com 127.0.0.1:7000 \
+    >build/slowdns-invalid-window.log 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 2 ]
+grep -q 'invalid -kcp-window' build/slowdns-invalid-window.log
+
+set +e
+./build/slowdns -udp 127.0.0.1:53 -pubkey "$key" -qtype auto \
+    -noise-timeout invalid ns.test.example.com 127.0.0.1:7000 \
+    >build/slowdns-invalid-timeout.log 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 2 ]
+grep -q 'invalid -noise-timeout' build/slowdns-invalid-timeout.log
 
 echo "SlowDNS C CLI parsing and validation: PASS"

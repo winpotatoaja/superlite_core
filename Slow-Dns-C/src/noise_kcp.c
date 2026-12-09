@@ -10,7 +10,7 @@
 #include <sys/types.h>
 #include <time.h>
 
-#define SD_NOISE_HANDSHAKE_TIMEOUT_MS 60000u
+#define SD_NOISE_HANDSHAKE_DEFAULT_TIMEOUT_MS 60000u
 #define SD_NOISE_HANDSHAKE_POLL_MS 250
 
 struct sd_noise_kcp {
@@ -29,7 +29,7 @@ static uint64_t monotonic_ms(void) {
 
 static ssize_t tunnel_read(void *ctx, void *buf, size_t len) {
     sd_noise_kcp *conn = (sd_noise_kcp *)ctx;
-    if (conn->handshake_deadline_ms) {
+    if (conn->stop_flag || conn->handshake_deadline_ms) {
         for (;;) {
             uint64_t now;
             uint64_t remaining;
@@ -40,13 +40,17 @@ static ssize_t tunnel_read(void *ctx, void *buf, size_t len) {
                 return -1;
             }
             now = monotonic_ms();
-            if (now >= conn->handshake_deadline_ms) {
-                errno = ETIMEDOUT;
-                return -1;
+            if (conn->handshake_deadline_ms) {
+                if (now >= conn->handshake_deadline_ms) {
+                    errno = ETIMEDOUT;
+                    return -1;
+                }
+                remaining = conn->handshake_deadline_ms - now;
+                timeout_ms = remaining > SD_NOISE_HANDSHAKE_POLL_MS
+                    ? SD_NOISE_HANDSHAKE_POLL_MS : (int)remaining;
+            } else {
+                timeout_ms = SD_NOISE_HANDSHAKE_POLL_MS;
             }
-            remaining = conn->handshake_deadline_ms - now;
-            timeout_ms = remaining > SD_NOISE_HANDSHAKE_POLL_MS
-                ? SD_NOISE_HANDSHAKE_POLL_MS : (int)remaining;
             n = sd_kcp_tunnel_read(conn->tunnel, buf, len, timeout_ms);
             if (n != 0) return n;
             /* Recheck cancellation while waiting for the peer's handshake reply. */
@@ -61,7 +65,8 @@ static ssize_t tunnel_write(void *ctx, const void *buf, size_t len) {
 
 sd_noise_kcp *sd_noise_kcp_open_cancellable_qtype(
     const char *resolver, const char *domain, const uint8_t server_pubkey[32],
-    uint32_t kcp_conv, uint16_t qtype,
+    uint32_t kcp_conv, uint16_t qtype, int kcp_window,
+    uint64_t handshake_timeout_ms,
     const volatile sig_atomic_t *stop_flag) {
     sd_noise_kcp *conn;
     sd_io io;
@@ -69,11 +74,19 @@ sd_noise_kcp *sd_noise_kcp_open_cancellable_qtype(
     conn = calloc(1, sizeof(*conn));
     if (!conn) return NULL;
     conn->tunnel = sd_kcp_tunnel_open_qtype(resolver, domain, kcp_conv,
-                                             qtype);
+                                             qtype, kcp_window);
     if (!conn->tunnel) { free(conn); return NULL; }
     conn->stop_flag = stop_flag;
-    conn->handshake_deadline_ms =
-        monotonic_ms() + SD_NOISE_HANDSHAKE_TIMEOUT_MS;
+    if (handshake_timeout_ms) {
+        uint64_t now = monotonic_ms();
+        if (handshake_timeout_ms > UINT64_MAX - now) {
+            sd_kcp_tunnel_close(conn->tunnel);
+            free(conn);
+            errno = EOVERFLOW;
+            return NULL;
+        }
+        conn->handshake_deadline_ms = now + handshake_timeout_ms;
+    }
     io.ctx = conn;
     io.read = tunnel_read;
     io.write = tunnel_write;
@@ -92,7 +105,8 @@ sd_noise_kcp *sd_noise_kcp_open_cancellable(
     const char *resolver, const char *domain, const uint8_t server_pubkey[32],
     uint32_t kcp_conv, const volatile sig_atomic_t *stop_flag) {
     return sd_noise_kcp_open_cancellable_qtype(
-        resolver, domain, server_pubkey, kcp_conv, HC_QTYPE_NS, stop_flag);
+        resolver, domain, server_pubkey, kcp_conv, HC_QTYPE_NS, 512,
+        SD_NOISE_HANDSHAKE_DEFAULT_TIMEOUT_MS, stop_flag);
 }
 
 sd_noise_kcp *sd_noise_kcp_open(const char *resolver, const char *domain,

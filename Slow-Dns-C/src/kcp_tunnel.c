@@ -165,12 +165,12 @@ static void *timer_worker(void *arg) {
 
 sd_kcp_tunnel *sd_kcp_tunnel_open_qtype(const char *resolver,
                                         const char *domain, uint32_t conv,
-                                        uint16_t qtype) {
+                                        uint16_t qtype, int kcp_window) {
     sd_kcp_tunnel *t = NULL;
     int mtu;
     int rc;
 
-    if (!conv) return NULL;
+    if (!conv || kcp_window < 1 || kcp_window > 4096) return NULL;
     mtu = hc_transport_mtu(domain, qtype);
     if (mtu < 50 || mtu > (int)HC_MAX_KCP_PACKET) return NULL;
 
@@ -193,7 +193,7 @@ sd_kcp_tunnel *sd_kcp_tunnel_open_qtype(const char *resolver,
     if (!t->kcp) goto fail;
     ikcp_setoutput(t->kcp, kcp_output);
     if (ikcp_setmtu(t->kcp, mtu) != 0 ||
-        ikcp_wndsize(t->kcp, 512, 512) != 0 ||
+        ikcp_wndsize(t->kcp, kcp_window, kcp_window) != 0 ||
         ikcp_nodelay(t->kcp, 1, 20, 2, 1) != 0 ||
         ikcp_setstream(t->kcp, 1) != 0 ||
         ikcp_set_ack_nodelay(t->kcp, 1) != 0) goto fail;
@@ -226,7 +226,7 @@ fail:
 
 sd_kcp_tunnel *sd_kcp_tunnel_open(const char *resolver, const char *domain,
                                   uint32_t conv) {
-    return sd_kcp_tunnel_open_qtype(resolver, domain, conv, HC_QTYPE_NS);
+    return sd_kcp_tunnel_open_qtype(resolver, domain, conv, HC_QTYPE_NS, 512);
 }
 
 ssize_t sd_kcp_tunnel_write(sd_kcp_tunnel *t, const void *data,

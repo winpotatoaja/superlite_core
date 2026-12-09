@@ -13,7 +13,7 @@ typedef struct sd_kcp_tunnel sd_kcp_tunnel;
  */
 sd_kcp_tunnel *sd_kcp_tunnel_open_qtype(const char *resolver,
                                         const char *domain, uint32_t conv,
-                                        uint16_t qtype);
+                                        uint16_t qtype, int kcp_window);
 /* Compatibility wrapper: opens the fixed NS transport. */
 sd_kcp_tunnel *sd_kcp_tunnel_open(const char *resolver, const char *domain,
                                   uint32_t conv);

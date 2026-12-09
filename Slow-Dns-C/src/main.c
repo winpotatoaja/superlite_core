@@ -122,6 +122,7 @@ static void usage(FILE *out, const char *program) {
         "Usage:\n"
         "  %s -udp IPv4[:PORT] (-pubkey HEX|-pubkey-file FILE) "
         "[-qtype auto|ns|cname|null|mx|txt|srv] "
+        "[-kcp-window 1..4096] [-noise-timeout DURATION] "
         "[-status-file FILE] DOMAIN LOCALADDR\n\n"
         "Example:\n"
         "  %s -udp 1.1.1.1:53 -qtype auto -pubkey-file server.pub "
@@ -129,6 +130,7 @@ static void usage(FILE *out, const char *program) {
         "t.example.com 127.0.0.1:7000\n\n"
         "HTTP Custom AUTO probes TXT, NS, CNAME, SRV, MX and NULL, then "
         "locks to the carrier that returns a matching KCP PUSH.\n"
+        "Service-compatible defaults: -kcp-window 512, -noise-timeout 60s.\n"
         "DOMAIN is the tunnel DNS zone. LOCALADDR is the local TCP listener.\n",
         program, program);
 }
@@ -214,10 +216,46 @@ static int random_conv(uint32_t *conv) {
     return 0;
 }
 
+static int parse_kcp_window(const char *text, int *window) {
+    char *end = NULL;
+    long value;
+    if (!text || !*text || !window) return -1;
+    errno = 0;
+    value = strtol(text, &end, 10);
+    if (errno || end == text || *end != '\\0' ||
+        value < 1 || value > 4096)
+        return -1;
+    *window = (int)value;
+    return 0;
+}
+
+static int parse_noise_timeout_ms(const char *text, uint64_t *timeout_ms) {
+    char *end = NULL;
+    unsigned long long value;
+    uint64_t multiplier;
+    if (!text || !*text || !timeout_ms) return -1;
+    if (!strcmp(text, "0")) {
+        *timeout_ms = 0;
+        return 0;
+    }
+    errno = 0;
+    value = strtoull(text, &end, 10);
+    if (errno || end == text) return -1;
+    if (!strcmp(end, "ms")) multiplier = 1u;
+    else if (!strcmp(end, "s")) multiplier = 1000u;
+    else if (!strcmp(end, "m")) multiplier = 60000u;
+    else if (!strcmp(end, "h")) multiplier = 3600000u;
+    else return -1;
+    if (value > UINT64_MAX / multiplier) return -1;
+    *timeout_ms = (uint64_t)value * multiplier;
+    return 0;
+}
+
 static int parse_options(int argc, char **argv, const char **resolver,
                          const char **pubkey_hex, const char **pubkey_file,
                          const char **qtype, const char **domain,
-                         const char **local_addr, const char **status_file) {
+                         const char **local_addr, const char **status_file,
+                         int *kcp_window, uint64_t *noise_timeout_ms) {
     int i;
     *resolver = NULL;
     *pubkey_hex = NULL;
@@ -226,6 +264,9 @@ static int parse_options(int argc, char **argv, const char **resolver,
     *domain = NULL;
     *local_addr = NULL;
     *status_file = NULL;
+    if (!kcp_window || !noise_timeout_ms) return -1;
+    *kcp_window = 512;
+    *noise_timeout_ms = 60000u;
 
     for (i = 1; i < argc; ++i) {
         const char *arg = argv[i];
@@ -247,6 +288,19 @@ static int parse_options(int argc, char **argv, const char **resolver,
         } else if (!strcmp(arg, "-qtype") || !strcmp(arg, "--qtype")) {
             if (++i >= argc) return -1;
             *qtype = argv[i];
+        } else if (!strcmp(arg, "-kcp-window") ||
+                   !strcmp(arg, "--kcp-window")) {
+            if (++i >= argc || parse_kcp_window(argv[i], kcp_window)) {
+                fprintf(stderr, "invalid -kcp-window: expected 1..4096\\n");
+                return -1;
+            }
+        } else if (!strcmp(arg, "-noise-timeout") ||
+                   !strcmp(arg, "--noise-timeout")) {
+            if (++i >= argc ||
+                parse_noise_timeout_ms(argv[i], noise_timeout_ms)) {
+                fprintf(stderr, "invalid -noise-timeout: use 0 or a duration such as 60s\\n");
+                return -1;
+            }
         } else if (!strcmp(arg, "-status-file") ||
                    !strcmp(arg, "--status-file")) {
             if (++i >= argc || !argv[i][0]) return -1;
@@ -646,11 +700,14 @@ int main(int argc, char **argv) {
     uint32_t conv;
     unsigned reconnect_delay = RECONNECT_INITIAL_DELAY_SEC;
     int parse_rc, mtu, listener, exit_status = 0;
+    int kcp_window;
+    uint64_t noise_timeout_ms;
     uint16_t qtype_code;
     struct sigaction action;
 
     parse_rc = parse_options(argc, argv, &resolver, &pubkey_hex, &pubkey_file,
-                             &qtype, &domain, &local_addr, &status_file);
+                             &qtype, &domain, &local_addr, &status_file,
+                             &kcp_window, &noise_timeout_ms);
     if (parse_rc == 1) {
         usage(stdout, argv[0]);
         return 0;
@@ -715,7 +772,8 @@ int main(int argc, char **argv) {
             fprintf(stderr, "connecting: new KCP conv=%08x\n", conv);
             fprintf(stderr, "starting Noise NK handshake\n");
             session = sd_smux_session_open_cancellable_qtype(
-                resolver, domain, pubkey, conv, qtype_code, &stop_requested);
+                resolver, domain, pubkey, conv, qtype_code, kcp_window,
+                noise_timeout_ms, &stop_requested);
         }
 
         if (stop_requested) {

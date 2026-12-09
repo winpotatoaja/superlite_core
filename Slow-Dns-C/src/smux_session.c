@@ -461,7 +461,8 @@ static void *keepalive_worker(void *arg) {
 
 sd_smux_session *sd_smux_session_open_cancellable_qtype(
     const char *resolver, const char *domain, const uint8_t pubkey[32],
-    uint32_t conv, uint16_t qtype,
+    uint32_t conv, uint16_t qtype, int kcp_window,
+    uint64_t handshake_timeout_ms,
     const volatile sig_atomic_t *stop_flag) {
     sd_smux_session *s = calloc(1, sizeof(*s));
     int rc;
@@ -469,7 +470,8 @@ sd_smux_session *sd_smux_session_open_cancellable_qtype(
     atomic_init(&s->stop, 0);
     s->next_client_stream_id = 1;
     s->transport = sd_noise_kcp_open_cancellable_qtype(
-        resolver, domain, pubkey, conv, qtype, stop_flag);
+        resolver, domain, pubkey, conv, qtype, kcp_window,
+        handshake_timeout_ms, stop_flag);
     if (!s->transport) goto fail;
     s->conv = sd_noise_kcp_conv(s->transport);
     if (pthread_mutex_init(&s->lock, NULL)) goto fail;
@@ -510,7 +512,8 @@ sd_smux_session *sd_smux_session_open_cancellable(
     const char *resolver, const char *domain, const uint8_t pubkey[32],
     uint32_t conv, const volatile sig_atomic_t *stop_flag) {
     return sd_smux_session_open_cancellable_qtype(
-        resolver, domain, pubkey, conv, HC_QTYPE_NS, stop_flag);
+        resolver, domain, pubkey, conv, HC_QTYPE_NS, 512, 60000u,
+        stop_flag);
 }
 
 sd_smux_session *sd_smux_session_open(const char *resolver, const char *domain,
