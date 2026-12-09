@@ -77,7 +77,7 @@ jobs:
               i386_pentium4 mips_24kc mipsel_24kc x86_64; do
               RUNTIME_DIR="CORE/openwrt/$owrt/$arch"
               test -d "$RUNTIME_DIR"
-              for binary in passwall-ssh-core dnstt-client slowdns-c badvpn-tun2socks;
+              for binary in passwall-ssh-core dnstt-client slowdns-c badvpn-tun2socks; do
                 test -s "$RUNTIME_DIR/usr/bin/$binary"
                 test -x "$RUNTIME_DIR/usr/bin/$binary"
               done
@@ -187,7 +187,7 @@ jobs:
             "$RUNTIME_DIR/usr/bin/badvpn-tun2socks" \
             "$RUNTIME_DIR/usr/bin/udp-custom"
 
-          for binary in passwall-ssh-core dnstt-client slowdns-c badvpn-tun2socks udp-custom;
+          for binary in passwall-ssh-core dnstt-client slowdns-c badvpn-tun2socks udp-custom; do
             test -s "$RUNTIME_DIR/usr/bin/$binary"
             test -x "$RUNTIME_DIR/usr/bin/$binary"
           done
@@ -213,7 +213,7 @@ jobs:
           printf '%s\n' "$CORE_DYNAMIC" | grep -Fq 'libssh2.so.1'
           printf '%s\n' "$CORE_DYNAMIC" | grep -Fq '/usr/lib/passwall-ssh'
 
-          for binary in passwall-ssh-core dnstt-client slowdns-c badvpn-tun2socks udp-custom;
+          for binary in passwall-ssh-core dnstt-client slowdns-c badvpn-tun2socks udp-custom; do
             test -x "package/passwall-ssh/files/usr/bin/$binary"
             file "package/passwall-ssh/files/usr/bin/$binary"
           done
