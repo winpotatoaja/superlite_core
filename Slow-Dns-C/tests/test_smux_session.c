@@ -88,13 +88,20 @@ int main(int argc, char **argv) {
     assert(pthread_create(&writer, NULL, writer_main, &job) == 0);
     while (!atomic_load(&job.entered)) sleep_millis(1);
     sleep_millis(50);
-    assert(sd_smux_session_close_write(session) == 0);
-    assert(pthread_join(writer, NULL) == 0);
-    if (job.result != (ssize_t)TRANSFER_SIZE) {
-        fprintf(stderr, "large smux write failed: result=%ld errno=%d\n",
-                (long)job.result, job.error);
+    errno = 0;
+    {
+        int close_rc = sd_smux_session_close_write(session);
+        int close_error = errno;
+        assert(pthread_join(writer, NULL) == 0);
+        if (close_rc != 0 || job.result != (ssize_t)TRANSFER_SIZE) {
+            fprintf(stderr,
+                    "smux stream TX failed: close_rc=%d close_errno=%d write_result=%ld write_errno=%d\\n",
+                    close_rc, close_error, (long)job.result, job.error);
+            sd_smux_session_close(session);
+            free(request);
+            return 1;
+        }
     }
-    assert(job.result == (ssize_t)TRANSFER_SIZE);
 
     /* Read in small pieces to exercise repeated v2 window updates. */
     while (received < TRANSFER_SIZE) {
