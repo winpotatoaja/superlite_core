@@ -7,6 +7,7 @@ STOP=09
 PROG="/usr/bin/slowdns-c"
 RUN="/var/run/passwall-ssh-slowdns"
 STATUS_FILE="$RUN/connected"
+REQUEST_FILE="$RUN/c-managed"
 LOCAL_ADDR="127.0.0.1:2222"
 
 start_service() {
@@ -23,6 +24,7 @@ start_service() {
     engine="$(uci -q get "passwall-ssh.$selected.slowdns_engine" 2>/dev/null)"
     [ -n "$engine" ] || engine="go"
     [ "$engine" = "c" ] || return 0
+    [ -f "$REQUEST_FILE" ] || return 0
 
     qtype="$(uci -q get "passwall-ssh.$selected.type_dns" 2>/dev/null)"
     [ -n "$qtype" ] || qtype="AUTO"
@@ -82,7 +84,7 @@ start_service() {
 }
 
 stop_service() {
-    rm -f "$STATUS_FILE"
+    rm -f "$STATUS_FILE" "$REQUEST_FILE"
 }
 
 service_triggers() {
