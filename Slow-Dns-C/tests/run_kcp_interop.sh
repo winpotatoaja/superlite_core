@@ -16,5 +16,8 @@ while [ "$tries" -lt 50 ]; do
 done
 endpoint="$(awk '/^READY / {print $2; exit}' build/kcp_server.log)"
 [ -n "$endpoint" ] || { cat build/kcp_server.log; exit 1; }
-./build/test_kcp_interop "$endpoint"
+if ! ./build/test_kcp_interop "$endpoint"; then
+    cat build/kcp_server.log
+    exit 1
+fi
 wait "$server_pid"
