@@ -90,8 +90,18 @@ static void sleep_millis(long ms) {
 }
 
 int main(int argc, char **argv) {
-    static const uint8_t server_message[] = "server-even-stream";
-    static const uint8_t client_ack[] = "client-even-ack";
+    static const uint8_t server_message_2[] = "server-even-stream-2";
+    static const uint8_t client_ack_2[] = "client-even-ack-2";
+    static const uint8_t server_message_4[] = "server-even-stream-4";
+    static const uint8_t client_ack_4[] = "client-even-ack-4";
+    const uint8_t *server_messages[2] = {server_message_2, server_message_4};
+    const size_t server_message_lengths[2] = {
+        sizeof(server_message_2) - 1u, sizeof(server_message_4) - 1u
+    };
+    const uint8_t *client_acks[2] = {client_ack_2, client_ack_4};
+    const size_t client_ack_lengths[2] = {
+        sizeof(client_ack_2) - 1u, sizeof(client_ack_4) - 1u
+    };
     uint8_t pubkey[32], buffer[128];
     uint8_t *requests[STREAM_COUNT];
     sd_smux_stream *streams[STREAM_COUNT];
@@ -127,24 +137,30 @@ int main(int argc, char **argv) {
             requests[i][j] = pattern_byte(j, i);
     }
 
-    /* The server opens SID 2; the client must accept remote even stream IDs. */
-    server_stream = sd_smux_session_accept_stream(session, 30000);
-    assert(server_stream != NULL);
-    assert(sd_smux_stream_id(server_stream) == 2u);
-    received = 0;
-    while (received < sizeof(server_message) - 1u) {
-        n = sd_smux_stream_read(server_stream, buffer, sizeof(buffer), 30000);
-        assert(n > 0);
-        assert(received + (size_t)n <= sizeof(server_message) - 1u);
-        assert(memcmp(buffer, server_message + received, (size_t)n) == 0);
-        received += (size_t)n;
+    /*
+     * The server opens SID 2 and SID 4. Both SYNs may be queued before Accept,
+     * so the C API must return them in increasing server stream-ID order.
+     */
+    sleep_millis(50);
+    for (i = 0; i < 2; ++i) {
+        server_stream = sd_smux_session_accept_stream(session, 30000);
+        assert(server_stream != NULL);
+        assert(sd_smux_stream_id(server_stream) == (uint32_t)(2u + 2u * i));
+        received = 0;
+        while (received < server_message_lengths[i]) {
+            n = sd_smux_stream_read(server_stream, buffer, sizeof(buffer), 30000);
+            assert(n > 0);
+            assert(received + (size_t)n <= server_message_lengths[i]);
+            assert(memcmp(buffer, server_messages[i] + received, (size_t)n) == 0);
+            received += (size_t)n;
+        }
+        assert(sd_smux_stream_read(server_stream, buffer, sizeof(buffer), 30000) == 0);
+        assert(sd_smux_stream_write(server_stream, client_acks[i],
+                                    client_ack_lengths[i], 30000) ==
+               (ssize_t)client_ack_lengths[i]);
+        assert(sd_smux_stream_close_write(server_stream) == 0);
+        assert(sd_smux_stream_close(server_stream) == 0);
     }
-    assert(sd_smux_stream_read(server_stream, buffer, sizeof(buffer), 30000) == 0);
-    assert(sd_smux_stream_write(server_stream, client_ack,
-                                sizeof(client_ack) - 1u, 30000) ==
-           (ssize_t)(sizeof(client_ack) - 1u));
-    assert(sd_smux_stream_close_write(server_stream) == 0);
-    assert(sd_smux_stream_close(server_stream) == 0);
 
     /* Three independent writers fill their own windows concurrently. */
     for (i = 0; i < STREAM_COUNT; ++i) {
