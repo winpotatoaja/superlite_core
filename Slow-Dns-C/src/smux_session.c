@@ -458,14 +458,16 @@ static void *keepalive_worker(void *arg) {
     return NULL;
 }
 
-sd_smux_session *sd_smux_session_open(const char *resolver, const char *domain,
-                                      const uint8_t pubkey[32], uint32_t conv) {
+sd_smux_session *sd_smux_session_open_cancellable(
+    const char *resolver, const char *domain, const uint8_t pubkey[32],
+    uint32_t conv, const volatile sig_atomic_t *stop_flag) {
     sd_smux_session *s = calloc(1, sizeof(*s));
     int rc;
     if (!s) return NULL;
     atomic_init(&s->stop, 0);
     s->next_client_stream_id = 1;
-    s->transport = sd_noise_kcp_open(resolver, domain, pubkey, conv);
+    s->transport = sd_noise_kcp_open_cancellable(
+        resolver, domain, pubkey, conv, stop_flag);
     if (!s->transport) goto fail;
     s->conv = sd_noise_kcp_conv(s->transport);
     if (pthread_mutex_init(&s->lock, NULL)) goto fail;
@@ -500,6 +502,12 @@ fail:
     if (s->lock_ready) pthread_mutex_destroy(&s->lock);
     free(s);
     return NULL;
+}
+
+sd_smux_session *sd_smux_session_open(const char *resolver, const char *domain,
+                                      const uint8_t pubkey[32], uint32_t conv) {
+    return sd_smux_session_open_cancellable(resolver, domain, pubkey, conv,
+                                            NULL);
 }
 
 sd_smux_stream *sd_smux_session_open_stream_ex(sd_smux_session *s) {
