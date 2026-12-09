@@ -1,4 +1,4 @@
-name: Build SlowDNS C - OpenWrt 25 x86_64 only
+name: Build SlowDNS - OpenWrt 25 x86_64 only
 
 on:
   push:
@@ -6,11 +6,11 @@ on:
       - fix/slow-dns-audit
     paths:
       - "Slow-Dns-C/**"
-      - ".github/workflows/slowdns-core-openwrt.yml"
+      - ".github/workflows/slowdnsore-openwrt.yml"
   workflow_dispatch:
 
 concurrency:
-  group: slowdns-c-openwrt25-x86_64-${{ github.ref }}
+  group: slowdns-openwrt25-x86_64-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -38,7 +38,7 @@ jobs:
         run: make -C Slow-Dns-C clean test CFLAGS="-O1 -g -std=c11 -Wall -Wextra -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer"
 
   build:
-    name: Cross-compile SlowDNS C for OpenWrt 25.12.5 x86_64
+    name: Cross-compile SlowDNS for OpenWrt 25.12.5 x86_64
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -83,22 +83,22 @@ jobs:
           mkdir -p sdk/package/libs
           cp -a "$OPENWRT_SOURCE/package/libs/openssl" sdk/package/libs/openssl
 
-      - name: Configure target OpenSSL and SlowDNS C package
+      - name: Configure target OpenSSL and SlowDNS package
         shell: bash
         run: |
           set -euo pipefail
           cd sdk
-          mkdir -p package/slowdns-c
-          cp "$GITHUB_WORKSPACE/Slow-Dns-C/openwrt/Makefile" package/slowdns-c/Makefile
-          cp -a "$GITHUB_WORKSPACE/Slow-Dns-C/src" package/slowdns-c/src
-          cp -a "$GITHUB_WORKSPACE/Slow-Dns-C/include" package/slowdns-c/include
-          cp -a "$GITHUB_WORKSPACE/Slow-Dns-C/vendor" package/slowdns-c/vendor
+          mkdir -p package/slowdns
+          cp "$GITHUB_WORKSPACE/Slow-Dns-C/openwrt/Makefile" package/slowdns/Makefile
+          cp -a "$GITHUB_WORKSPACE/Slow-Dns-C/src" package/slowdns/src
+          cp -a "$GITHUB_WORKSPACE/Slow-Dns-C/include" package/slowdns/include
+          cp -a "$GITHUB_WORKSPACE/Slow-Dns-C/vendor" package/slowdns/vendor
 
           cat >> .config <<'PACKAGE_CONFIG'
           CONFIG_PACKAGE_libopenssl=y
           CONFIG_OPENSSL_WITH_CHACHA_POLY1305=y
           CONFIG_OPENSSL_WITH_TLS13=y
-          CONFIG_PACKAGE_slowdns-c=y
+          CONFIG_PACKAGE_slowdns=y
           # CONFIG_ALL is not set
           # CONFIG_ALL_KMODS is not set
           # CONFIG_ALL_NONSHARED is not set
@@ -106,51 +106,51 @@ jobs:
           make defconfig
 
           grep -Fxq 'CONFIG_PACKAGE_libopenssl=y' .config
-          grep -Fxq 'CONFIG_PACKAGE_slowdns-c=y' .config
+          grep -Fxq 'CONFIG_PACKAGE_slowdns=y' .config
           if grep -Fxq 'CONFIG_OPENSSL_WITH_BLAKE2=y' .config; then
-            echo "::error::SlowDNS C build must not depend on optional OpenSSL BLAKE2."
+            echo "::error::SlowDNS build must not depend on optional OpenSSL BLAKE2."
             exit 1
           fi
 
           make package/libs/openssl/compile -j"$(nproc)" V=s
 
-      - name: Cross-compile and inspect SlowDNS C package
+      - name: Cross-compile and inspect SlowDNS package
         shell: bash
         run: |
           set -euo pipefail
           cd sdk
-          make package/slowdns-c/compile -j"$(nproc)" V=s
+          make package/slowdns/compile -j"$(nproc)" V=s
 
-          SLOWDNS_C_PKG="$(find bin/packages -type f -name 'slowdns-c-*.apk' -print -quit)"
+          SLOWDNS_C_PKG="$(find bin/packages -type f -name 'slowdns-*.apk' -print -quit)"
           test -n "$SLOWDNS_C_PKG"
-          echo "SlowDNS C package: $SLOWDNS_C_PKG"
+          echo "SlowDNS package: $SLOWDNS_C_PKG"
 
           APK_TOOL="$GITHUB_WORKSPACE/sdk/staging_dir/host/bin/apk"
           test -x "$APK_TOOL"
-          OUTPUT="$GITHUB_WORKSPACE/slowdns-c-openwrt25-x86_64"
+          OUTPUT="$GITHUB_WORKSPACE/slowdns-openwrt25-x86_64"
           mkdir -p "$OUTPUT"
           "$APK_TOOL" extract --allow-untrusted --destination "$OUTPUT" "$SLOWDNS_C_PKG"
 
-          BIN="$OUTPUT/usr/bin/slowdns-c"
+          BIN="$OUTPUT/usr/bin/slowdns"
           test -x "$BIN"
           file "$BIN"
           readelf -h "$BIN" | grep -E 'Class:|Machine:'
           readelf -d "$BIN" | grep -F 'libcrypto.so.3'
           if nm -D --undefined-only "$BIN" | grep -Fq 'EVP_blake2s256'; then
-            echo "::error::slowdns-c still imports optional EVP_blake2s256."
+            echo "::error::slowdns still imports optional EVP_blake2s256."
             exit 1
           fi
-          echo "PASS: OpenWrt x86_64 SlowDNS C has no optional EVP_blake2s256 dependency."
+          echo "PASS: OpenWrt x86_64 SlowDNS has no optional EVP_blake2s256 dependency."
 
           cp "$SLOWDNS_C_PKG" "$OUTPUT/"
-          sha256sum "$BIN" > "$OUTPUT/slowdns-c.sha256"
-          readelf -d "$BIN" > "$OUTPUT/slowdns-c.dynamic.txt"
-          readelf -Ws "$BIN" | grep -E 'EVP_|OPENSSL|X25519' > "$OUTPUT/slowdns-c.openssl-symbols.txt" || true
+          sha256sum "$BIN" > "$OUTPUT/slowdns.sha256"
+          readelf -d "$BIN" > "$OUTPUT/slowdns.dynamic.txt"
+          readelf -Ws "$BIN" | grep -E 'EVP_|OPENSSL|X25519' > "$OUTPUT/slowdns.openssl-symbols.txt" || true
 
-      - name: Upload OpenWrt 25 x86_64 SlowDNS C artifact
+      - name: Upload OpenWrt 25 x86_64 SlowDNS artifact
         uses: actions/upload-artifact@v4
         with:
-          name: slowdns-c-openwrt-25.12.5-x86_64
-          path: slowdns-c-openwrt25-x86_64/
+          name: slowdns-openwrt-25.12.5-x86_64
+          path: slowdns-openwrt25-x86_64/
           if-no-files-found: error
           retention-days: 30

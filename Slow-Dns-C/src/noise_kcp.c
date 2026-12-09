@@ -2,6 +2,7 @@
 #include "noise_kcp.h"
 #include "noise.h"
 #include "kcp_tunnel.h"
+#include "httpcustom.h"
 #include <errno.h>
 #include <limits.h>
 #include <stdlib.h>
@@ -58,15 +59,17 @@ static ssize_t tunnel_write(void *ctx, const void *buf, size_t len) {
     return sd_kcp_tunnel_write(conn->tunnel, buf, len, -1);
 }
 
-sd_noise_kcp *sd_noise_kcp_open_cancellable(
+sd_noise_kcp *sd_noise_kcp_open_cancellable_qtype(
     const char *resolver, const char *domain, const uint8_t server_pubkey[32],
-    uint32_t kcp_conv, const volatile sig_atomic_t *stop_flag) {
+    uint32_t kcp_conv, uint16_t qtype,
+    const volatile sig_atomic_t *stop_flag) {
     sd_noise_kcp *conn;
     sd_io io;
     if (!resolver || !domain || !server_pubkey || kcp_conv == 0) return NULL;
     conn = calloc(1, sizeof(*conn));
     if (!conn) return NULL;
-    conn->tunnel = sd_kcp_tunnel_open(resolver, domain, kcp_conv);
+    conn->tunnel = sd_kcp_tunnel_open_qtype(resolver, domain, kcp_conv,
+                                             qtype);
     if (!conn->tunnel) { free(conn); return NULL; }
     conn->stop_flag = stop_flag;
     conn->handshake_deadline_ms =
@@ -83,6 +86,13 @@ sd_noise_kcp *sd_noise_kcp_open_cancellable(
     conn->stop_flag = NULL;
     conn->noise_ready = 1;
     return conn;
+}
+
+sd_noise_kcp *sd_noise_kcp_open_cancellable(
+    const char *resolver, const char *domain, const uint8_t server_pubkey[32],
+    uint32_t kcp_conv, const volatile sig_atomic_t *stop_flag) {
+    return sd_noise_kcp_open_cancellable_qtype(
+        resolver, domain, server_pubkey, kcp_conv, HC_QTYPE_NS, stop_flag);
 }
 
 sd_noise_kcp *sd_noise_kcp_open(const char *resolver, const char *domain,

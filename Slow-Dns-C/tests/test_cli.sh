@@ -6,27 +6,29 @@ help="$(./build/slowdns -help 2>&1)"
 printf '%s\n' "$help" | grep -q -- '-udp'
 printf '%s\n' "$help" | grep -q -- '-pubkey-file'
 printf '%s\n' "$help" | grep -q -- '-status-file'
-printf '%s\n' "$help" | grep -q 'QTYPE NS only'
+printf '%s\n' "$help" | grep -q 'auto|ns|cname|null|mx|txt|srv'
 
 key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+for type in auto ns cname null mx txt srv; do
+    set +e
+    ./build/slowdns -udp 127.0.0.1:53 -pubkey not-a-key -qtype "$type" \
+        ns.test.example.com 127.0.0.1:7000 >"build/slowdns-qtype-$type.log" 2>&1
+    rc=$?
+    set -e
+    [ "$rc" -eq 2 ]
+    grep -q 'expected exactly 64 hexadecimal digits' "build/slowdns-qtype-$type.log"
+done
+
 set +e
-./build/slowdns -udp 127.0.0.1:53 -pubkey "$key" -qtype auto \
+./build/slowdns -udp 127.0.0.1:53 -pubkey "$key" -qtype unsupported \
     ns.test.example.com 127.0.0.1:7000 >build/slowdns-invalid-qtype.log 2>&1
 rc=$?
 set -e
 [ "$rc" -eq 2 ]
-grep -q 'supports NS only' build/slowdns-invalid-qtype.log
+grep -q 'unsupported -qtype' build/slowdns-invalid-qtype.log
 
 set +e
-./build/slowdns -udp 127.0.0.1:53 -pubkey not-a-key \
-    ns.test.example.com 127.0.0.1:7000 >build/slowdns-invalid-key.log 2>&1
-rc=$?
-set -e
-[ "$rc" -eq 2 ]
-grep -q 'expected exactly 64 hexadecimal digits' build/slowdns-invalid-key.log
-
-set +e
-./build/slowdns -udp 127.0.0.1:53 -pubkey "$key" \
+./build/slowdns -udp 127.0.0.1:53 -pubkey "$key" -qtype auto \
     invalid..domain 127.0.0.1:7000 >build/slowdns-invalid-domain.log 2>&1
 rc=$?
 set -e

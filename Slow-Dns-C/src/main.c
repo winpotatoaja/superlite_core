@@ -121,12 +121,14 @@ static void usage(FILE *out, const char *program) {
     fprintf(out,
         "Usage:\n"
         "  %s -udp IPv4[:PORT] (-pubkey HEX|-pubkey-file FILE) "
-        "[-qtype ns] [-status-file FILE] DOMAIN LOCALADDR\n\n"
+        "[-qtype auto|ns|cname|null|mx|txt|srv] "
+        "[-status-file FILE] DOMAIN LOCALADDR\n\n"
         "Example:\n"
-        "  %s -udp 1.1.1.1:53 -qtype ns -pubkey-file server.pub "
-        "-status-file /var/run/slowdns-c.connected "
+        "  %s -udp 1.1.1.1:53 -qtype auto -pubkey-file server.pub "
+        "-status-file /var/run/slowdns.connected "
         "t.example.com 127.0.0.1:7000\n\n"
-        "C port currently supports HTTP Custom DNS QTYPE NS only.\n"
+        "HTTP Custom AUTO probes TXT, NS, CNAME, SRV, MX and NULL, then "
+        "locks to the carrier that returns a matching KCP PUSH.\n"
         "DOMAIN is the tunnel DNS zone. LOCALADDR is the local TCP listener.\n",
         program, program);
 }
@@ -220,7 +222,7 @@ static int parse_options(int argc, char **argv, const char **resolver,
     *resolver = NULL;
     *pubkey_hex = NULL;
     *pubkey_file = NULL;
-    *qtype = "ns";
+    *qtype = "auto";
     *domain = NULL;
     *local_addr = NULL;
     *status_file = NULL;
@@ -264,10 +266,13 @@ static int parse_options(int argc, char **argv, const char **resolver,
     }
     if (!*resolver || !*domain || !*local_addr) return -1;
     if (!!*pubkey_hex == !!*pubkey_file) return -1;
-    if (strcmp(*qtype, "ns") && strcmp(*qtype, "NS")) {
-        fprintf(stderr, "unsupported -qtype %s: this C build supports NS only\n",
-                *qtype);
-        return -1;
+    {
+        uint16_t parsed_qtype;
+        if (hc_parse_qtype(*qtype, &parsed_qtype) != 0) {
+            fprintf(stderr, "unsupported -qtype %s (choose auto, ns, cname, null, mx, txt, or srv)\n",
+                    *qtype);
+            return -1;
+        }
     }
     return 0;
 }
@@ -641,6 +646,7 @@ int main(int argc, char **argv) {
     uint32_t conv;
     unsigned reconnect_delay = RECONNECT_INITIAL_DELAY_SEC;
     int parse_rc, mtu, listener, exit_status = 0;
+    uint16_t qtype_code;
     struct sigaction action;
 
     parse_rc = parse_options(argc, argv, &resolver, &pubkey_hex, &pubkey_file,
@@ -651,6 +657,11 @@ int main(int argc, char **argv) {
     }
     if (parse_rc != 0) {
         usage(stderr, argv[0]);
+        return 2;
+    }
+
+    if (hc_parse_qtype(qtype, &qtype_code) != 0) {
+        fprintf(stderr, "invalid -qtype: %s\n", qtype);
         return 2;
     }
 
@@ -665,10 +676,10 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    mtu = hc_transport_mtu(domain, HC_QTYPE_NS);
+    mtu = hc_transport_mtu(domain, qtype_code);
     if (mtu < 80) {
-        fprintf(stderr, "domain %s leaves only %d bytes for HTTP Custom NS payload\n",
-                domain, mtu);
+        fprintf(stderr, "domain %s leaves only %d bytes for HTTP Custom %s payload\n",
+                domain, mtu, hc_qtype_name(qtype_code));
         memset(pubkey, 0, sizeof(pubkey));
         return 2;
     }
@@ -688,9 +699,9 @@ int main(int argc, char **argv) {
     }
     fprintf(stderr, "local TCP listener ready at %s\n", local_addr);
     fprintf(stderr,
-            "starting SlowDNS C supervisor: resolver=%s qtype=NS mtu=%d "
+            "starting SlowDNS supervisor: resolver=%s qtype=%s mtu=%d "
             "reconnect_backoff=1-30s\n",
-            resolver, mtu);
+            resolver, hc_qtype_name(qtype_code), mtu);
 
     while (!stop_requested) {
         sd_smux_session *session;
@@ -703,8 +714,8 @@ int main(int argc, char **argv) {
         } else {
             fprintf(stderr, "connecting: new KCP conv=%08x\n", conv);
             fprintf(stderr, "starting Noise NK handshake\n");
-            session = sd_smux_session_open_cancellable(
-                resolver, domain, pubkey, conv, &stop_requested);
+            session = sd_smux_session_open_cancellable_qtype(
+                resolver, domain, pubkey, conv, qtype_code, &stop_requested);
         }
 
         if (stop_requested) {
@@ -714,7 +725,8 @@ int main(int argc, char **argv) {
 
         if (!session) {
             fprintf(stderr,
-                    "HTTP Custom NS / KCP / Noise NK connection attempt failed\n");
+                    "HTTP Custom %s / KCP / Noise NK connection attempt failed\n",
+                    hc_qtype_name(qtype_code));
         } else {
             session_started = monotonic_ms();
             fprintf(stderr, "Noise NK and smux v2 session ready (conv=%08x)\n",

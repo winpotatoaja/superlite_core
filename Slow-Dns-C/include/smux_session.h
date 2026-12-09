@@ -12,6 +12,10 @@ typedef struct sd_smux_stream sd_smux_stream;
 sd_smux_session *sd_smux_session_open(const char *resolver, const char *domain,
                                       const uint8_t server_pubkey[32],
                                       uint32_t kcp_conv);
+sd_smux_session *sd_smux_session_open_cancellable_qtype(
+    const char *resolver, const char *domain, const uint8_t server_pubkey[32],
+    uint32_t kcp_conv, uint16_t qtype,
+    const volatile sig_atomic_t *stop_flag);
 sd_smux_session *sd_smux_session_open_cancellable(
     const char *resolver, const char *domain, const uint8_t server_pubkey[32],
     uint32_t kcp_conv, const volatile sig_atomic_t *stop_flag);

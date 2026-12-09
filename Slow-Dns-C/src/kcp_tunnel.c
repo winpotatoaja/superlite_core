@@ -163,14 +163,15 @@ static void *timer_worker(void *arg) {
     return NULL;
 }
 
-sd_kcp_tunnel *sd_kcp_tunnel_open(const char *resolver, const char *domain,
-                                  uint32_t conv) {
+sd_kcp_tunnel *sd_kcp_tunnel_open_qtype(const char *resolver,
+                                        const char *domain, uint32_t conv,
+                                        uint16_t qtype) {
     sd_kcp_tunnel *t = NULL;
     int mtu;
     int rc;
 
     if (!conv) return NULL;
-    mtu = hc_transport_mtu(domain, HC_QTYPE_NS);
+    mtu = hc_transport_mtu(domain, qtype);
     if (mtu < 50 || mtu > (int)HC_MAX_KCP_PACKET) return NULL;
 
     t = calloc(1, sizeof(*t));
@@ -180,7 +181,7 @@ sd_kcp_tunnel *sd_kcp_tunnel_open(const char *resolver, const char *domain,
     t->conv = conv;
     atomic_init(&t->stop, 0);
 
-    t->dns = sd_hc_dns_open(resolver, domain);
+    t->dns = sd_hc_dns_open_qtype(resolver, domain, qtype, conv);
     if (!t->dns) goto fail;
 
     if (pthread_mutex_init(&t->lock, NULL) != 0) goto fail;
@@ -221,6 +222,11 @@ fail:
         free(t);
     }
     return NULL;
+}
+
+sd_kcp_tunnel *sd_kcp_tunnel_open(const char *resolver, const char *domain,
+                                  uint32_t conv) {
+    return sd_kcp_tunnel_open_qtype(resolver, domain, conv, HC_QTYPE_NS);
 }
 
 ssize_t sd_kcp_tunnel_write(sd_kcp_tunnel *t, const void *data,

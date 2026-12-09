@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "smux_session.h"
 #include "noise_kcp.h"
+#include "httpcustom.h"
 #include "smux_v2.h"
 #include <errno.h>
 #include <pthread.h>
@@ -458,16 +459,17 @@ static void *keepalive_worker(void *arg) {
     return NULL;
 }
 
-sd_smux_session *sd_smux_session_open_cancellable(
+sd_smux_session *sd_smux_session_open_cancellable_qtype(
     const char *resolver, const char *domain, const uint8_t pubkey[32],
-    uint32_t conv, const volatile sig_atomic_t *stop_flag) {
+    uint32_t conv, uint16_t qtype,
+    const volatile sig_atomic_t *stop_flag) {
     sd_smux_session *s = calloc(1, sizeof(*s));
     int rc;
     if (!s) return NULL;
     atomic_init(&s->stop, 0);
     s->next_client_stream_id = 1;
-    s->transport = sd_noise_kcp_open_cancellable(
-        resolver, domain, pubkey, conv, stop_flag);
+    s->transport = sd_noise_kcp_open_cancellable_qtype(
+        resolver, domain, pubkey, conv, qtype, stop_flag);
     if (!s->transport) goto fail;
     s->conv = sd_noise_kcp_conv(s->transport);
     if (pthread_mutex_init(&s->lock, NULL)) goto fail;
@@ -502,6 +504,13 @@ fail:
     if (s->lock_ready) pthread_mutex_destroy(&s->lock);
     free(s);
     return NULL;
+}
+
+sd_smux_session *sd_smux_session_open_cancellable(
+    const char *resolver, const char *domain, const uint8_t pubkey[32],
+    uint32_t conv, const volatile sig_atomic_t *stop_flag) {
+    return sd_smux_session_open_cancellable_qtype(
+        resolver, domain, pubkey, conv, HC_QTYPE_NS, stop_flag);
 }
 
 sd_smux_session *sd_smux_session_open(const char *resolver, const char *domain,

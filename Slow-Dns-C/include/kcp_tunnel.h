@@ -11,6 +11,10 @@ typedef struct sd_kcp_tunnel sd_kcp_tunnel;
  * MTU from domain, 512/512 windows, nodelay=1/20ms/fastresend=2/nocwnd,
  * stream mode and immediate ACK flush. conv must be nonzero.
  */
+sd_kcp_tunnel *sd_kcp_tunnel_open_qtype(const char *resolver,
+                                        const char *domain, uint32_t conv,
+                                        uint16_t qtype);
+/* Compatibility wrapper: opens the fixed NS transport. */
 sd_kcp_tunnel *sd_kcp_tunnel_open(const char *resolver, const char *domain,
                                   uint32_t conv);
 /* Return bytes written, or -1 on error. timeout_ms < 0 means no deadline. */

@@ -1,20 +1,20 @@
 include $(TOPDIR)/rules.mk
 
-PKG_NAME:=slowdns-c
+PKG_NAME:=slowdns
 PKG_VERSION:=0.1.0
 PKG_RELEASE:=2
 
 include $(INCLUDE_DIR)/package.mk
 
-define Package/slowdns-c
+define Package/slowdns
   SECTION:=net
   CATEGORY:=Network
-  TITLE:=SlowDNS C client (HTTP Custom NS)
+  TITLE:=SlowDNS C client (HTTP Custom AUTO/QTYPE)
   DEPENDS:=+libopenssl
 endef
 
-define Package/slowdns-c/description
-  Experimental C implementation of the SlowDNS client using HTTP Custom NS,
+define Package/slowdns/description
+  Experimental C implementation of the SlowDNS client using HTTP Custom AUTO/QTYPE,
   KCP, Noise NK and smux v2. It is selected explicitly by Passwall-SSH UCI.
 endef
 
@@ -40,12 +40,12 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/src/smux_v2.c \
 		$(PKG_BUILD_DIR)/vendor/kcp/ikcp.c \
 		$(TARGET_LDFLAGS) -lcrypto -lpthread \
-		-o $(PKG_BUILD_DIR)/slowdns-c
+		-o $(PKG_BUILD_DIR)/slowdns
 endef
 
-define Package/slowdns-c/install
+define Package/slowdns/install
 	$(INSTALL_DIR) $(1)/usr/bin
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/slowdns-c $(1)/usr/bin/slowdns-c
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/slowdns $(1)/usr/bin/slowdns
 endef
 
-$(eval $(call BuildPackage,slowdns-c))
+$(eval $(call BuildPackage,slowdns))
