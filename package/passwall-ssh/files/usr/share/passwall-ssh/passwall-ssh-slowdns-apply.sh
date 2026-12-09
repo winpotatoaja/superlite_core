@@ -55,6 +55,7 @@ main() {
 
     DNS_TRANSPORT=$(uci_value dns_transport)
     DNS_RESOLVER=$(uci_value dns_resolver)
+    DNS_ENGINE=$(uci_value slowdns_engine)
     DNS_QTYPE=$(uci_value type_dns)
     DNSTT_DOMAIN=$(uci_value dnstt_domain)
     DNSTT_SERVER_PUBLIC_KEY=$(uci_value dnstt_server_public_key)
@@ -63,6 +64,15 @@ main() {
 
     [ -n "$DNS_TRANSPORT" ] || DNS_TRANSPORT="UDP"
     DNS_TRANSPORT=$(printf '%s' "$DNS_TRANSPORT" | tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+    [ -n "$DNS_ENGINE" ] || DNS_ENGINE="go"
+    DNS_ENGINE=$(printf '%s' "$DNS_ENGINE" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+    case "$DNS_ENGINE" in
+        go|c) ;;
+        *)
+            log_error "Unsupported SlowDNS Core: $DNS_ENGINE. Choose go or c."
+            return 1
+            ;;
+    esac
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="1.1.1.1"
 
     case "$DNS_TRANSPORT" in
@@ -106,7 +116,12 @@ main() {
             ;;
     esac
 
-[ -n "$DNSTT_DOMAIN" ] || {
+if [ "$DNS_ENGINE" = "c" ] && [ "$DNS_QTYPE" != "ns" ]; then
+        log_error "The experimental C core currently supports NS QTYPE only. Select NS or switch to Go."
+        return 1
+    fi
+
+    [ -n "$DNSTT_DOMAIN" ] || {
         log_error "Name Server (SlowDNS domain) is required."
         return 1
     }
