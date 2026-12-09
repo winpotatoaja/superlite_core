@@ -213,7 +213,7 @@ _stop() {
         # left by the regular SSH engine. tun0 alone is not a safe marker here.
         if [ "$ROUTE_START_ACTIVE" = "1" ] ||
            [ -f /var/run/passwall-ssh-tun2socks.pid ] ||
-           [ -f /var/run/pw_dnsproxy.pid ] ||
+           [ -f /var/run/passwall-ssh-smartdns.pid ] ||
            [ -f /var/run/passwall-ssh-rp_filter.all ] ||
            [ -f /var/run/pw_dnsmasq_servers.bak ] ||
            [ -f /var/run/pw_dnsmasq_noresolv.bak ] ||
@@ -223,7 +223,7 @@ _stop() {
     elif { [ "$FORCE_CLEANUP" = "1" ] && [ "$UDPCUSTOM_CLEANED" != "1" ]; } ||
          [ "$ROUTE_START_ACTIVE" = "1" ] ||
          [ -f /var/run/passwall-ssh-tun2socks.pid ] ||
-         [ -f /var/run/pw_dnsproxy.pid ] ||
+         [ -f /var/run/passwall-ssh-smartdns.pid ] ||
          [ -f "$UDPCUSTOM_PID_FILE" ] ||
          ip link show tun0 >/dev/null 2>&1; then
         LEGACY_SSH_CLEANUP=1

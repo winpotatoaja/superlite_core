@@ -11,7 +11,7 @@ PID_FILE="$RUN_DIR/udp-custom.pid"
 CORE_LOG="$RUN_DIR/udp-custom.log"
 SERVER_IPS_FILE="$RUN_DIR/server.ips"
 TUN2SOCKS_PID="/var/run/passwall-ssh-tun2socks.pid"
-DNSPROXY_PID="/var/run/pw_dnsproxy.pid"
+SMARTDNS_PID="/var/run/passwall-ssh-smartdns.pid"
 STATUS_FILE="/tmp/etc/passwall-ssh.state"
 LOG_FILE="/tmp/etc/passwall-ssh.log"
 NEED_RESTART_FILE="/tmp/etc/passwall-ssh.need_restart"
@@ -105,6 +105,14 @@ pid_running() {
     [ -r "/proc/$_pid/stat" ] || return 1
     _state=$(awk '{print $3}' "/proc/$_pid/stat" 2>/dev/null || true)
     [ -n "$_state" ] && [ "$_state" != "Z" ] && [ "$_state" != "X" ]
+}
+
+smartdns_ready() {
+    _dns_pid=$(cat "$SMARTDNS_PID" 2>/dev/null || true)
+    pid_running "$_dns_pid" || return 1
+
+    { netstat -ln 2>/dev/null; ss -ln 2>/dev/null; } |
+        grep -qE '127\.0\.0\.1:5335([[:space:]]|$)'
 }
 
 socks_listening() {
@@ -206,9 +214,9 @@ diagnose_core_failure() {
 
     if grep -Eiq 'ERR_CRYPTO|certificate|x509|verify failed|unknown ca|self[- ]signed|handshake_failure|bad_certificate|tls:' "$CORE_LOG" 2>/dev/null; then
         if [ "$ALLOW_INSECURE" != "true" ]; then
-            log_hint "TLS/QUIC certificate verification failed. Please enable 'Allow Insecure' in the Main tab or verify your SNI configuration."
+            log_hint "TLS/QUIC certificate verification failed while UDP Custom Allow Insecure is OFF. Enable its checkbox in the Main tab or verify your SNI configuration."
         else
-            log_hint "TLS/QUIC handshake failed despite 'Allow Insecure' being enabled. Please verify your Server, Port, and SNI settings."
+            log_hint "TLS/QUIC handshake failed although UDP Custom Allow Insecure is ON. Verify the Server, Port, SNI, and server TLS/QUIC configuration."
         fi
         return 0
     fi
@@ -249,7 +257,7 @@ stop_core() {
 }
 
 stop_all() {
-    if [ -f "$TUN2SOCKS_PID" ] || [ -f "$DNSPROXY_PID" ] || ip link show tun0 >/dev/null 2>&1; then
+    if [ -f "$TUN2SOCKS_PID" ] || [ -f "$SMARTDNS_PID" ] || ip link show tun0 >/dev/null 2>&1; then
         sh "$ROUTING_SCRIPT" stop >/dev/null 2>&1 || true
     fi
     stop_core
@@ -277,7 +285,7 @@ write_runtime_config() {
     PORTS=$(uci_value ports)
     SNI=$(uci_value uc_sni)
     [ -n "$SNI" ] || SNI=$(uci_value sni)
-    ALLOW_INSECURE=$(uci -q get "$UCI_PACKAGE.main.allow_insecure" 2>/dev/null || true)
+    ALLOW_INSECURE=$(uci -q get "$UCI_PACKAGE.main.udp_allow_insecure" 2>/dev/null || true)
     USERNAME=$(uci_value username)
     PASSWORD=$(uci_value password)
     SEND_BPS=$(uci_value send_bps)
@@ -408,6 +416,12 @@ write_runtime_config() {
 
 start_core_and_routing() {
     write_runtime_config || return 1
+
+    if [ "$ALLOW_INSECURE" = "true" ]; then
+        log "TLS/QUIC certificate verification: DISABLED (UDP Custom Allow Insecure=on)."
+    else
+        log "TLS/QUIC certificate verification: ENABLED."
+    fi
 
     if [ -f "$PID_FILE" ]; then
         _old_pid=$(cat "$PID_FILE" 2>/dev/null || true)
@@ -547,9 +561,8 @@ supervise_loop() {
                     break
                 fi
 
-                _dns_pid=$(cat "$DNSPROXY_PID" 2>/dev/null || true)
-                if ! pid_running "$_dns_pid"; then
-                    log_error "dnsproxy stopped unexpectedly!"
+                if ! smartdns_ready; then
+                    log_error "SmartDNS process or listener 127.0.0.1:5335 stopped unexpectedly!"
                     break
                 fi
 

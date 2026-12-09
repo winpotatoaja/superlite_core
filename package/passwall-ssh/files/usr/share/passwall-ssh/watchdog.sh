@@ -214,7 +214,7 @@ while true; do
     LOOP_COUNTER=$((LOOP_COUNTER + 1))
 
     # Do not reset retry count merely because SOCKS is ready. Routing and
-    # DNSProxy must both finish; passwall-ssh.sh writes CONNECTED only then.
+    # SmartDNS must also finish; passwall-ssh.sh writes CONNECTED only then.
     if [ "$STABLE_RESET_DONE" = "0" ] &&
        [ "$(cat "$STATE_FILE" 2>/dev/null)" = "CONNECTED" ]; then
         rm -f "$RETRY_FILE"

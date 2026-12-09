@@ -13,7 +13,10 @@ BADVPN_LOG="/var/run/passwall-ssh-udpcustom/badvpn.log"
 UDPCUSTOM_IPS_FILE="/var/run/passwall-ssh-udpcustom/server.ips"
 UDPCUSTOM_CORE_LOG="/var/run/passwall-ssh-udpcustom/udp-custom.log"
 TUN2SOCKS_PID="/var/run/passwall-ssh-tun2socks.pid"
-DNSPROXY_PID="/var/run/pw_dnsproxy.pid"
+# Historical PID path is retained for passwall-ssh init cleanup.
+SMARTDNS_PID="/var/run/passwall-ssh-smartdns.pid"
+SMARTDNS_CONF="/var/run/passwall-ssh-smartdns.conf"
+SMARTDNS_LOG="/var/run/passwall-ssh-smartdns.log"
 ROUTE_START_PID="/var/run/passwall-ssh-route-start.pid"
 RP_FILTER_BACKUP="/var/run/passwall-ssh-rp_filter.all"
 DNSMASQ_SERVERS_BAK="/var/run/pw_dnsmasq_servers.bak"
@@ -420,41 +423,141 @@ restore_dnsmasq() {
     fi
 }
 
-launch_dnsproxy_instance() {
+find_smartdns_binary() {
+    for _candidate in /usr/sbin/smartdns /usr/bin/smartdns /usr/local/sbin/smartdns /tmp/smartdns; do
+        if [ -x "$_candidate" ]; then
+            SMARTDNS_BIN="$_candidate"
+            return 0
+        fi
+    done
+    return 1
+}
+
+write_smartdns_config() {
     local PROTO="$1"
     local SERVER="$2"
-    local UPSTREAM=""
+    local UPSTREAM_LINE=""
+    local UPSTREAM_URL=""
+    local NEED_BOOTSTRAP=0
+    local TMP_CONF="${SMARTDNS_CONF}.tmp.$$"
+
+    [ -n "$SERVER" ] || {
+        fatal "DNS upstream server is empty."
+        return 1
+    }
+
+    # Keep the generated config limited to a hostname/IP and URL characters.
+    if ! printf '%s\n' "$SERVER" | grep -qE '^[A-Za-z0-9._:/?=&%+-]+$'; then
+        fatal "DNS upstream contains unsupported characters."
+        return 1
+    fi
 
     case "$PROTO" in
-        "UDP") UPSTREAM="$SERVER" ;;
-        "TCP") UPSTREAM="tcp://$SERVER" ;;
-        "DoT") UPSTREAM="tls://$SERVER" ;;
-        "DoH") UPSTREAM="https://$SERVER" ;;
-        "DoQ") UPSTREAM="quic://$SERVER" ;;
-        "DoH3") UPSTREAM="h3://$SERVER" ;;
+        UDP) UPSTREAM_LINE="server $SERVER" ;;
+        TCP) UPSTREAM_LINE="server-tcp $SERVER" ;;
+        DoT) UPSTREAM_LINE="server-tls $SERVER" ;;
+        DoH)
+            case "$SERVER" in
+                https://*) UPSTREAM_URL="$SERVER" ;;
+                http://*)
+                    fatal "DoH upstream must use HTTPS."
+                    return 1
+                    ;;
+                *) UPSTREAM_URL="https://$SERVER" ;;
+            esac
+            UPSTREAM_LINE="server-https $UPSTREAM_URL"
+            ;;
+        DoQ) UPSTREAM_LINE="server-quic $SERVER" ;;
+        DoH3)
+            case "$SERVER" in
+                h3://*) UPSTREAM_URL="$SERVER" ;;
+                https://*) UPSTREAM_URL="h3://${SERVER#https://}" ;;
+                http://*)
+                    fatal "DoH3 upstream must use HTTPS/HTTP3."
+                    return 1
+                    ;;
+                *) UPSTREAM_URL="h3://$SERVER" ;;
+            esac
+            UPSTREAM_LINE="server-h3 $UPSTREAM_URL"
+            ;;
+        *)
+            fatal "Unsupported DNS protocol: $PROTO"
+            return 1
+            ;;
     esac
 
-    local DNS_OPTS="--listen=127.0.0.1 --port=5335 --cache --cache-optimistic --ipv6-disabled"
-    DNS_OPTS="$DNS_OPTS --upstream=$UPSTREAM"
+    # A hostname-based upstream needs IP-based bootstrap resolvers.
+    case "$SERVER" in
+        *[!0-9.:/]*)
+            NEED_BOOTSTRAP=1
+            ;;
+    esac
 
-    if echo "$SERVER" | grep -q "[a-zA-Z]"; then
-        DNS_OPTS="$DNS_OPTS --bootstrap=8.8.8.8 --bootstrap=1.1.1.1"
-    fi
+    mkdir -p /var/run
+    {
+        printf '%s\n' \
+            'bind 127.0.0.1:5335' \
+            'bind-tcp 127.0.0.1:5335' \
+            'cache-size 1024' \
+            'cache-persist yes' \
+            'dualstack-ip-selection no' \
+            'speed-check-mode none' \
+            'log-level off' \
+            'log-file /dev/null' \
+            'log-console no'
+        if [ "$NEED_BOOTSTRAP" = "1" ]; then
+            printf '%s\n' \
+                'server 1.1.1.1 -bootstrap-dns' \
+                'server 8.8.8.8 -bootstrap-dns'
+        fi
+        printf '%s\n' "$UPSTREAM_LINE"
+    } > "$TMP_CONF" || {
+        rm -f "$TMP_CONF"
+        fatal "Failed to write SmartDNS configuration."
+        return 1
+    }
 
-    if [ -f "$DNSPROXY_PID" ]; then
-        local OLD_DPID=$(cat "$DNSPROXY_PID" 2>/dev/null)
-        [ -n "$OLD_DPID" ] && kill "$OLD_DPID" 2>/dev/null || true
-        rm -f "$DNSPROXY_PID"
-        sleep 1
-    fi
+    chmod 600 "$TMP_CONF"
+    mv -f "$TMP_CONF" "$SMARTDNS_CONF" || {
+        rm -f "$TMP_CONF"
+        fatal "Failed to install SmartDNS configuration."
+        return 1
+    }
+    return 0
+}
 
-    dnsproxy $DNS_OPTS >/dev/null 2>&1 &
-    echo $! > "$DNSPROXY_PID"
-
+launch_smartdns_instance() {
+    local PROTO="$1"
+    local SERVER="$2"
+    local OLD_PID=""
     local DNS_WAIT=0
-    local DNS_PID
-    while [ "$DNS_WAIT" -lt 5 ]; do
-        DNS_PID=$(cat "$DNSPROXY_PID" 2>/dev/null)
+    local DNS_PID=""
+
+    find_smartdns_binary || {
+        fatal "SmartDNS binary not found. Install it at /usr/sbin/smartdns or /usr/bin/smartdns (or temporarily /tmp/smartdns)."
+        return 1
+    }
+
+    write_smartdns_config "$PROTO" "$SERVER" || return 1
+
+    if [ -f "$SMARTDNS_PID" ]; then
+        OLD_PID=$(cat "$SMARTDNS_PID" 2>/dev/null)
+        case "$OLD_PID" in
+            ""|*[!0-9]*) ;;
+            *)
+                kill "$OLD_PID" 2>/dev/null || true
+                sleep 1
+                ;;
+        esac
+        rm -f "$SMARTDNS_PID"
+    fi
+
+    : > "$SMARTDNS_LOG"
+    "$SMARTDNS_BIN" -f -c "$SMARTDNS_CONF" -p - >> "$SMARTDNS_LOG" 2>&1 &
+    echo $! > "$SMARTDNS_PID"
+
+    while [ "$DNS_WAIT" -lt 8 ]; do
+        DNS_PID=$(cat "$SMARTDNS_PID" 2>/dev/null)
         if [ -n "$DNS_PID" ] && pid_is_running "$DNS_PID" && port_listening; then
             return 0
         fi
@@ -464,16 +567,18 @@ launch_dnsproxy_instance() {
         sleep 1
         DNS_WAIT=$((DNS_WAIT + 1))
     done
+
+    [ -s "$SMARTDNS_LOG" ] && tail -n 12 "$SMARTDNS_LOG" >> "$LOG"
     return 1
 }
 
-start_dnsproxy() {
+start_smartdns() {
     if [ "$MODE" != "udpcustom" ]; then
-        log "Starting DNSProxy Resolver ($DNS_PROTO -> $DNS_SERVER)"
+        log "Starting SmartDNS Resolver ($DNS_PROTO -> $DNS_SERVER)"
     fi
 
-    if ! launch_dnsproxy_instance "$DNS_PROTO" "$DNS_SERVER"; then
-        fatal "DNSProxy failed to listen on port 5335!"
+    if ! launch_smartdns_instance "$DNS_PROTO" "$DNS_SERVER"; then
+        fatal "SmartDNS failed to listen on 127.0.0.1:5335!"
         return 1
     fi
 
@@ -527,7 +632,7 @@ start() {
     start_tun2socks || return 1
     setup_nft || return 1
     setup_route || return 1
-    start_dnsproxy || return 1
+    start_smartdns || return 1
     echo "<font color=\"#00FF00\">[$(date '+%Y-%m-%d %H:%M:%S')] Service Started</font>" >> "$LOG"
     echo "CONNECTED" > /tmp/etc/passwall-ssh.state
 }
@@ -577,18 +682,19 @@ stop() {
     cat "$TMP_HOSTS" > /etc/hosts
     rm -f "$TMP_HOSTS"
 
-    if [ -f "$DNSPROXY_PID" ]; then
-        PID=$(cat "$DNSPROXY_PID" 2>/dev/null)
+    if [ -f "$SMARTDNS_PID" ]; then
+        PID=$(cat "$SMARTDNS_PID" 2>/dev/null)
         if [ -n "$PID" ]; then
             kill "$PID" 2>/dev/null
             sleep 1
             kill -0 "$PID" 2>/dev/null && kill -9 "$PID" 2>/dev/null
         fi
-        rm -f "$DNSPROXY_PID"
+        rm -f "$SMARTDNS_PID"
     fi
 
     restore_dnsmasq
-    log "DNSProxy Stopped - DNS Restored"
+    rm -f "$SMARTDNS_CONF"
+    log "SmartDNS Stopped - DNS Restored"
     echo "<font color=\"#FF0000\">[$(date '+%Y-%m-%d %H:%M:%S')] Service Stopped</font>" >> "$LOG"
 }
 
