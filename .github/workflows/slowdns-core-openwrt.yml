@@ -1,19 +1,16 @@
-name: Build SlowDNS Core - OpenWrt 25 x86_64
+name: Build SlowDNS C - OpenWrt 25 x86_64 only
 
 on:
   push:
     branches:
       - fix/slow-dns-audit
     paths:
-      - "Slow-Dns/**"
       - "Slow-Dns-C/**"
-      - "package/passwall-ssh/**"
       - ".github/workflows/slowdns-core-openwrt.yml"
   workflow_dispatch:
 
-# Ensure only one OpenWrt x86_64 artifact build runs for this branch at a time.
 concurrency:
-  group: slowdns-openwrt25-x86_64-${{ github.ref }}
+  group: slowdns-c-openwrt25-x86_64-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -21,15 +18,15 @@ permissions:
 
 jobs:
   c-port-tests:
-    name: C HTTP Custom and KCP compatibility tests
+    name: C protocol tests and sanitizers
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
       - name: Install OpenSSL development headers
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y libssl-dev
-      - name: Set up Go for Noise interoperability test
+      - name: Set up Go for C/Go interoperability tests
         uses: actions/setup-go@v5
         with:
           go-version: "1.24.4"
@@ -41,59 +38,119 @@ jobs:
         run: make -C Slow-Dns-C clean test CFLAGS="-O1 -g -std=c11 -Wall -Wextra -Wpedantic -fsanitize=address,undefined -fno-omit-frame-pointer"
 
   build:
-    name: Build standalone SlowDNS core (linux/amd64)
+    name: Cross-compile SlowDNS C for OpenWrt 25.12.5 x86_64
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
+    env:
+      OPENWRT_VERSION: "25.12.5"
+      TARGET: x86
+      SUBTARGET: "64"
+      PACKAGE_ARCH: x86_64
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: "1.24.4"
-          cache: true
-          cache-dependency-path: Slow-Dns/go.sum
-
-      - name: Download Go modules
-        working-directory: Slow-Dns
-        run: go mod download
-
-      - name: Run Go tests
-        working-directory: Slow-Dns
-        run: go test ./...
-
-      - name: Run go vet
-        working-directory: Slow-Dns
-        run: go vet ./...
-
-      - name: Build static OpenWrt x86_64 binary
-        working-directory: Slow-Dns
-        env:
-          GOOS: linux
-          GOARCH: amd64
-          GOAMD64: v1
-          CGO_ENABLED: "0"
+      - name: Install host build dependencies
         run: |
-          mkdir -p dist
-          go build -trimpath -buildvcs=false -tags "netgo osusergo" -ldflags="-s -w -buildid=" -o dist/slowdns ./slowdns
-          file dist/slowdns
-          if readelf -l dist/slowdns | grep -q 'INTERP'; then
-            echo "Unexpected ELF interpreter: binary is not fully static"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential flex bison gawk gettext git libncurses-dev \
+            libssl-dev python3 rsync unzip wget zstd curl ca-certificates \
+            binutils file perl
+
+      - name: Download and verify OpenWrt 25.12.5 x86_64 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/$TARGET/$SUBTARGET"
+          SDK_LINE="$(curl -fsSL --retry 3 "$BASE/sha256sums" | awk '!found && /openwrt-sdk-.*Linux-x86_64\\.tar\\.zst$/ { found=1; print }')"
+          test -n "$SDK_LINE"
+          SDK_SHA256="$(printf '%s\\n' "$SDK_LINE" | awk '{print $1}')"
+          SDK_FILE="$(printf '%s\\n' "$SDK_LINE" | awk '{sub(/^\\*/, "", $2); print $2}')"
+          echo "Resolved SDK: $SDK_FILE"
+          curl -fL --retry 3 --connect-timeout 20 --max-time 1200 \
+            "$BASE/$SDK_FILE" -o /tmp/openwrt-sdk.tar.zst
+          echo "$SDK_SHA256  /tmp/openwrt-sdk.tar.zst" | sha256sum -c -
+          tar --zstd -xf /tmp/openwrt-sdk.tar.zst
+          SDK_DIR="$(find . -maxdepth 1 -type d -name "${SDK_FILE%.tar.zst}" -print -quit)"
+          test -n "$SDK_DIR"
+          mv "$SDK_DIR" sdk
+
+          OPENWRT_SOURCE="/tmp/openwrt-$OPENWRT_VERSION-source"
+          git clone --depth 1 --filter=blob:none --sparse --branch "v$OPENWRT_VERSION" \
+            https://github.com/openwrt/openwrt.git "$OPENWRT_SOURCE"
+          git -C "$OPENWRT_SOURCE" sparse-checkout set package/libs/openssl
+          mkdir -p sdk/package/libs
+          cp -a "$OPENWRT_SOURCE/package/libs/openssl" sdk/package/libs/openssl
+
+      - name: Configure target OpenSSL and SlowDNS C package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sdk
+          mkdir -p package/slowdns-c
+          cp "$GITHUB_WORKSPACE/Slow-Dns-C/openwrt/Makefile" package/slowdns-c/Makefile
+          cp -a "$GITHUB_WORKSPACE/Slow-Dns-C/src" package/slowdns-c/src
+          cp -a "$GITHUB_WORKSPACE/Slow-Dns-C/include" package/slowdns-c/include
+          cp -a "$GITHUB_WORKSPACE/Slow-Dns-C/vendor" package/slowdns-c/vendor
+
+          cat >> .config <<'PACKAGE_CONFIG'
+          CONFIG_PACKAGE_libopenssl=y
+          CONFIG_OPENSSL_WITH_CHACHA_POLY1305=y
+          CONFIG_OPENSSL_WITH_TLS13=y
+          CONFIG_PACKAGE_slowdns-c=y
+          # CONFIG_ALL is not set
+          # CONFIG_ALL_KMODS is not set
+          # CONFIG_ALL_NONSHARED is not set
+          PACKAGE_CONFIG
+          make defconfig
+
+          grep -Fxq 'CONFIG_PACKAGE_libopenssl=y' .config
+          grep -Fxq 'CONFIG_PACKAGE_slowdns-c=y' .config
+          if grep -Fxq 'CONFIG_OPENSSL_WITH_BLAKE2=y' .config; then
+            echo "::error::SlowDNS C build must not depend on optional OpenSSL BLAKE2."
             exit 1
           fi
-          ./dist/slowdns -h > dist/usage.txt 2>&1
-          sha256sum dist/slowdns > dist/slowdns.sha256
-          tar -C dist -czf dist/slowdns-openwrt-25-x86_64.tar.gz slowdns slowdns.sha256 usage.txt
 
-      - name: Upload SlowDNS core artifact
+          make package/libs/openssl/compile -j"$(nproc)" V=s
+
+      - name: Cross-compile and inspect SlowDNS C package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sdk
+          make package/slowdns-c/compile -j"$(nproc)" V=s
+
+          SLOWDNS_C_PKG="$(find bin/packages -type f -name 'slowdns-c-*.apk' -print -quit)"
+          test -n "$SLOWDNS_C_PKG"
+          echo "SlowDNS C package: $SLOWDNS_C_PKG"
+
+          APK_TOOL="$GITHUB_WORKSPACE/sdk/staging_dir/host/bin/apk"
+          test -x "$APK_TOOL"
+          OUTPUT="$GITHUB_WORKSPACE/slowdns-c-openwrt25-x86_64"
+          mkdir -p "$OUTPUT"
+          "$APK_TOOL" extract --allow-untrusted --destination "$OUTPUT" "$SLOWDNS_C_PKG"
+
+          BIN="$OUTPUT/usr/bin/slowdns-c"
+          test -x "$BIN"
+          file "$BIN"
+          readelf -h "$BIN" | grep -E 'Class:|Machine:'
+          readelf -d "$BIN" | grep -F 'libcrypto.so.3'
+          if nm -D --undefined-only "$BIN" | grep -Fq 'EVP_blake2s256'; then
+            echo "::error::slowdns-c still imports optional EVP_blake2s256."
+            exit 1
+          fi
+          echo "PASS: OpenWrt x86_64 SlowDNS C has no optional EVP_blake2s256 dependency."
+
+          cp "$SLOWDNS_C_PKG" "$OUTPUT/"
+          sha256sum "$BIN" > "$OUTPUT/slowdns-c.sha256"
+          readelf -d "$BIN" > "$OUTPUT/slowdns-c.dynamic.txt"
+          readelf -Ws "$BIN" | grep -E 'EVP_|OPENSSL|X25519' > "$OUTPUT/slowdns-c.openssl-symbols.txt" || true
+
+      - name: Upload OpenWrt 25 x86_64 SlowDNS C artifact
         uses: actions/upload-artifact@v4
         with:
-          name: slowdns-openwrt-25-x86_64
-          path: |
-            Slow-Dns/dist/slowdns
-            Slow-Dns/dist/slowdns-openwrt-25-x86_64.tar.gz
-            Slow-Dns/dist/slowdns.sha256
-            Slow-Dns/dist/usage.txt
+          name: slowdns-c-openwrt-25.12.5-x86_64
+          path: slowdns-c-openwrt25-x86_64/
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
