@@ -29,6 +29,7 @@ grep -Fq '[ -s "$C_STATUS_FILE" ]' "$SUPERVISOR"
 grep -Fq 'dnstt_process_alive' "$SUPERVISOR"
 grep -Fq 'stop_c_client' "$SUPERVISOR"
 grep -Fq 'passwall-ssh-slowdns-c' "$MAIN_INIT"
+grep -Fq 'pidof slowdns-c' "package/passwall-ssh/files/usr/lib/lua/luci/controller/passwall-ssh.lua"
 grep -Fq 'chmod 0755 $(1)/etc/init.d/passwall-ssh-slowdns-c' "$PACKAGE"
 
 # Keep the legacy Go CLI invocation intact and preserve its default path.
