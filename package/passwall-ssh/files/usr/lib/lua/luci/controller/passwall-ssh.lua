@@ -738,6 +738,29 @@ function action_get_log()
         end
     end
 
+    if debug_log == "1" and active_mode == "slowdns" then
+        local corelog = io.open("/var/run/passwall-ssh-slowdns/slowdns.log", "r")
+        if corelog then
+            local lines = {}
+            for line in corelog:lines() do
+                lines[#lines + 1] = line
+                if #lines > 100 then
+                    table.remove(lines, 1)
+                end
+            end
+            corelog:close()
+
+            if #lines > 0 then
+                local escaped_lines = {}
+                for i = 1, #lines do
+                    escaped_lines[i] = escape_log_line(lines[i])
+                end
+                data = data .. "\nSlowDNS core output (last 100 lines):\n"
+                    .. table.concat(escaped_lines, "\n")
+            end
+        end
+    end
+
     luci.http.prepare_content("text/plain")
     luci.http.write(data ~= "" and data or "Loading...")
 end
