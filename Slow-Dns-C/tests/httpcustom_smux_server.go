@@ -19,7 +19,7 @@ import (
 const zone = "ns-ten.duduls.my.id"
 const dnsIncomingQueueCapacity = 1 << 14
 const dnsTokenQueueCapacity = 1 << 18
-const streamCount = 3
+const streamCount = 5
 const requestSize = (1 << 20) + 123
 const responseSize = (3 << 19) + 77
 
