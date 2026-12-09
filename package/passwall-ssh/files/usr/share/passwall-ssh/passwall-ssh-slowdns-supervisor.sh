@@ -14,6 +14,7 @@ DNSTT_LOG="$RUN/slowdns.log"
 DNSTT_BIN="/usr/bin/slowdns"
 DNSTT_C_BIN="/usr/bin/slowdns-c"
 DNSTT_C_INIT="/etc/init.d/passwall-ssh-slowdns-c"
+DNSTT_C_REQUEST="$RUN/c-managed"
 C_STATUS_FILE="$RUN/connected"
 DNSTT_LOCAL_PORT="2222"
 DNSTT_LOCAL_ADDR="127.0.0.1:$DNSTT_LOCAL_PORT"
@@ -342,7 +343,7 @@ stop_c_client() {
     if [ -x "$DNSTT_C_INIT" ]; then
         "$DNSTT_C_INIT" stop >/dev/null 2>&1 || true
     fi
-    rm -f "$C_STATUS_FILE"
+    rm -f "$DNSTT_C_REQUEST" "$C_STATUS_FILE"
 }
 
 routing_fail() {
@@ -1001,7 +1002,9 @@ start_dnstt_client() {
         fi
         : > "$DNSTT_LOG"
         if ! pidof slowdns-c >/dev/null 2>&1; then
+            : > "$DNSTT_C_REQUEST"
             if ! "$DNSTT_C_INIT" start >/dev/null 2>&1; then
+                rm -f "$DNSTT_C_REQUEST"
                 log_error "Failed to start the C SlowDNS procd service."
                 return 1
             fi
