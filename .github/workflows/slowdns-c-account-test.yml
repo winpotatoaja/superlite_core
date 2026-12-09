@@ -99,7 +99,8 @@ jobs:
               sudo kill -INT "$TCPDUMP_PID" 2>/dev/null
               wait "$TCPDUMP_PID" 2>/dev/null
             fi
-            rm -f /tmp/slowdns-account.pubkey "$PCAP"
+            rm -f /tmp/slowdns-account.pubkey
+            sudo rm -f "$PCAP"
           }
           trap cleanup EXIT
 
@@ -176,6 +177,8 @@ jobs:
             -p 2222 \
             -vv -E artifacts/ssh.log \
             -N -D 127.0.0.1:1080 \
+            -o Ciphers=aes128-ctr \
+            -o MACs=hmac-sha2-256 \
             -o ConnectTimeout=20 \
             -o ExitOnForwardFailure=yes \
             -o ServerAliveInterval=15 \
