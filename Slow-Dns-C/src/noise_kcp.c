@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 #include "noise_kcp.h"
 #include "noise.h"
 #include "kcp_tunnel.h"
