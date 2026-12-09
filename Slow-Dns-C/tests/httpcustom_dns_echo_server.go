@@ -92,7 +92,10 @@ func main() {
             length := int(frame[12])
             if length == 0 || length > len(frame)-13 { continue }
             kcpPacket := frame[13:13+length]
-            b32 := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(kcpPacket))
+            /* DNSPacketConn payload format: repeated uint16 BE length + packet. */
+            framed := []byte{byte(length >> 8), byte(length)}
+            framed = append(framed, kcpPacket...)
+            b32 := strings.ToLower(base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(framed))
             labels := append(split63(b32), "dnstt", "invalid")
             response.Answer = []dnsttdns.RR{{
                 Name: request.Question[0].Name,
