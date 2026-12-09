@@ -1,4 +1,4 @@
-name: SlowDNS Account Test (C Binary)
+name: SlowDNS Account Test (C Binary, NS control)
 
 on:
   push:
@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   account-test:
-    name: C AUTO + real SlowDNS account + SSH/SOCKS5
+    name: C NS + real SlowDNS account + SSH/SOCKS5
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
@@ -133,7 +133,7 @@ jobs:
             exit 1
           fi
 
-          echo "Starting C slowdns with QTYPE=AUTO against the configured account."
+          echo "Starting C slowdns with QTYPE=NS against the configured account."
           Slow-Dns-C/build/slowdns \
             -noise-timeout 60s \
             -qtype ns \
@@ -243,7 +243,8 @@ jobs:
             echo "DNS query type counts (numeric IANA QTYPE):"
             sort /tmp/slowdns-qtypes.txt | uniq -c | sort -nr
           } > artifacts/dns-qtype-counts.txt
-          rm -f /tmp/slowdns-qtypes.txt "$PCAP"
+          rm -f /tmp/slowdns-qtypes.txt
+          sudo rm -f "$PCAP"
 
           grep -E "AUTO|Noise NK and smux|connection attempt failed|reconnect|KCP tunnel" \
             artifacts/slowdns.log > artifacts/slowdns-key-events.txt || true
