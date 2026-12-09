@@ -51,8 +51,8 @@ func traceSmuxFrames(direction string, pending *[]byte, data []byte) {
                     uint32(frame[10])<<16 | uint32(frame[11])<<24
                 window := uint32(frame[12]) | uint32(frame[13])<<8 |
                     uint32(frame[14])<<16 | uint32(frame[15])<<24
-                fmt.Printf("TRACE %s UPD sid=%d consumed=%d window=%d\\n",
-                    direction, sid, consumed, window)
+                fmt.Printf("TRACE %s UPD sid=%d consumed=%d window=%d raw=%x\\n",
+                    direction, sid, consumed, window, frame[8:16])
             } else {
                 fmt.Printf("TRACE %s invalid UPD length=%d\\n", direction, length)
             }
