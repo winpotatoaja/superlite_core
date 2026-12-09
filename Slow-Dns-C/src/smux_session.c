@@ -82,12 +82,6 @@ static int send_frame(sd_smux_session *s, uint8_t command,
     put_le16(wire + 2, (uint16_t)len);
     put_le32(wire + 4, 1);
     if (len) memcpy(wire + SD_SMUX_HEADER_SIZE, payload, len);
-    if (command == SD_SMUX_CMD_UPD && len == SD_SMUX_UPD_SIZE) {
-        fprintf(stderr,
-                "smux TX UPD wire bytes=%02x%02x%02x%02x%02x%02x%02x%02x\\n",
-                wire[8], wire[9], wire[10], wire[11],
-                wire[12], wire[13], wire[14], wire[15]);
-    }
     pthread_mutex_lock(&s->tx_lock);
     rc = atomic_load(&s->stop) ? -1 :
          sd_noise_kcp_write(s->transport, wire, SD_SMUX_HEADER_SIZE + len);
@@ -172,13 +166,6 @@ static int handle_frame(sd_smux_session *s, uint8_t cmd,
         if (!rc) {
             s->peer_consumed = w.peer_consumed;
             s->peer_window = w.peer_window;
-            fprintf(stderr,
-                    "smux peer UPD: consumed=%u window=%u num_written=%u\\n",
-                    update_consumed, update_window, s->num_written);
-        } else {
-            fprintf(stderr,
-                    "smux peer UPD rejected: consumed=%u window=%u num_written=%u\\n",
-                    update_consumed, update_window, s->num_written);
         }
     } else if (sid == 0 && cmd == SD_SMUX_CMD_NOP && len == 0) {
         /* Keepalive frame. */
@@ -397,10 +384,6 @@ ssize_t sd_smux_session_read(sd_smux_session *s, void *buffer,
         if (timeout_ms < 0) rc = pthread_cond_wait(&s->changed, &s->lock);
         else rc = pthread_cond_timedwait(&s->changed, &s->lock, &deadline);
         if (rc == ETIMEDOUT) {
-            fprintf(stderr,
-                    "smux read timeout: buffered=%zu peer_fin=%d failed=%d num_read=%u consumed_pending=%u\\n",
-                    s->buffer_length, s->peer_fin, s->failed, s->num_read,
-                    s->consumed_since_update);
             pthread_mutex_unlock(&s->lock);
             errno = ETIMEDOUT;
             return -1;
@@ -423,8 +406,6 @@ ssize_t sd_smux_session_read(sd_smux_session *s, void *buffer,
         uint8_t payload[SD_SMUX_UPD_SIZE];
         put_le32(payload, consumed);
         put_le32(payload + 4, SMUX_BUFFER_MAX);
-        fprintf(stderr, "smux local UPD: consumed=%u window=%u\\n",
-                consumed, SMUX_BUFFER_MAX);
         if (send_frame(s, SD_SMUX_CMD_UPD, payload, sizeof(payload))) {
             errno = EPIPE; return -1;
         }
