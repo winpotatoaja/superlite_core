@@ -11,7 +11,7 @@ printf '%s\n' "$help" | grep -q 'QTYPE NS only'
 key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 set +e
 ./build/slowdns -udp 127.0.0.1:53 -pubkey "$key" -qtype auto \
-    ns-ten.duduls.my.id 127.0.0.1:7000 >build/slowdns-invalid-qtype.log 2>&1
+    ns.test.example.com 127.0.0.1:7000 >build/slowdns-invalid-qtype.log 2>&1
 rc=$?
 set -e
 [ "$rc" -eq 2 ]
@@ -19,7 +19,7 @@ grep -q 'supports NS only' build/slowdns-invalid-qtype.log
 
 set +e
 ./build/slowdns -udp 127.0.0.1:53 -pubkey not-a-key \
-    ns-ten.duduls.my.id 127.0.0.1:7000 >build/slowdns-invalid-key.log 2>&1
+    ns.test.example.com 127.0.0.1:7000 >build/slowdns-invalid-key.log 2>&1
 rc=$?
 set -e
 [ "$rc" -eq 2 ]
