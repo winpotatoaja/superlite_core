@@ -63,7 +63,7 @@ jobs:
         run: |
           set -euo pipefail
           BASE="https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/$TARGET/$SUBTARGET"
-          SDK_LINE="$(curl -fsSL --retry 3 "$BASE/sha256sums" | awk 'index($0, "openwrt-sdk-") { print; exit }')"
+          SDK_LINE="$(curl -fsSL --retry 3 "$BASE/sha256sums" | awk 'index($0, "openwrt-sdk-") && !found { print; found=1 }')"
           test -n "$SDK_LINE"
           SDK_SHA256="$(printf '%s\n' "$SDK_LINE" | awk '{print $1}')"
           SDK_FILE="$(printf '%s\n' "$SDK_LINE" | awk '{name=$2; if (substr(name,1,1)=="*") name=substr(name,2); print name}')"
