@@ -273,6 +273,7 @@ static void bridge_fail(client_worker *worker, const char *direction,
         fprintf(stderr, "stream %u %s failed: %s\n",
                 worker->stream_id, direction, strerror(error_code));
     }
+    (void)sd_smux_stream_cancel(worker->stream);
     shutdown(worker->fd, SHUT_RDWR);
 }
 
