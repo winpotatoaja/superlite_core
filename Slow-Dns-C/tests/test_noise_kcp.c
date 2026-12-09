@@ -24,7 +24,7 @@ int main(int argc, char **argv) {
     sd_noise_kcp *conn;
     assert(argc == 3);
     assert(unhex(argv[2], pubkey) == 0);
-    conn = sd_noise_kcp_open(argv[1], "ns-ten.duduls.my.id", pubkey, 0x12345678u);
+    conn = sd_noise_kcp_open(argv[1], "ns.test.example.com", pubkey, 0x12345678u);
     assert(conn != NULL);
     assert(sd_noise_kcp_conv(conn) == 0x12345678u);
     assert(read_exact(conn, buf, sizeof("server-ready") - 1) == 0);

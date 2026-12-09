@@ -120,7 +120,7 @@ int main(int argc, char **argv) {
 
     assert(argc == 3);
     assert(unhex(argv[2], pubkey) == 0);
-    session = sd_smux_session_open(argv[1], "ns-ten.duduls.my.id",
+    session = sd_smux_session_open(argv[1], "ns.test.example.com",
                                    pubkey, 0x12345678u);
     assert(session != NULL);
     assert(sd_smux_session_conv(session) == 0x12345678u);

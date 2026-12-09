@@ -10,7 +10,7 @@ int main(int argc, char **argv) {
     sd_kcp_tunnel *t;
     ssize_t n;
     assert(argc == 2);
-    t = sd_kcp_tunnel_open(argv[1], "ns-ten.duduls.my.id", 0x12345678u);
+    t = sd_kcp_tunnel_open(argv[1], "ns.test.example.com", 0x12345678u);
     assert(t != NULL);
     assert(sd_kcp_tunnel_mtu(t) == 130);
     assert(sd_kcp_tunnel_conv(t) == 0x12345678u);
