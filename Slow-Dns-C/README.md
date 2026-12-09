@@ -21,7 +21,6 @@ No-delay 1, interval 20 ms, fast-resend 2, no congestion window, stream mode, 51
 
 - UDP DNS packet transport and response-driven polling/replay.
 - KCP connection lifecycle, timers, receive/write synchronization and Noise-over-KCP adapter.
-- smux v2 session loop with multiple streams and proper half-close/window backpressure.
 - TCP listener, command-line compatibility, reconnect/cleanup and OpenWrt integration.
 
 Do not replace \`/usr/bin/slowdns\` with this test-stage source. The Go binary remains the known-good implementation until the complete C client passes an end-to-end test against the real server.
