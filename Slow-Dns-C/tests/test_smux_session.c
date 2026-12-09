@@ -109,6 +109,9 @@ int main(int argc, char **argv) {
                                    pubkey, 0x12345678u);
     assert(session != NULL);
     assert(sd_smux_session_conv(session) == 0x12345678u);
+    errno = 0;
+    assert(sd_smux_session_accept_stream(session, 0) == NULL);
+    assert(errno == EAGAIN);
 
     for (i = 0; i < STREAM_COUNT; ++i) {
         size_t j;
@@ -138,6 +141,7 @@ int main(int argc, char **argv) {
                                 sizeof(client_ack) - 1u, 30000) ==
            (ssize_t)(sizeof(client_ack) - 1u));
     assert(sd_smux_stream_close_write(server_stream) == 0);
+    assert(sd_smux_stream_close(server_stream) == 0);
 
     /* Three independent writers fill their own windows concurrently. */
     for (i = 0; i < STREAM_COUNT; ++i) {
