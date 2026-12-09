@@ -168,15 +168,15 @@ func handleClientStream(stream *smux.Stream, index int, wg *sync.WaitGroup) {
     if _, err := io.Copy(io.Discard, stream); err != nil { panic(fmt.Sprintf("stream %d wait client FIN: %v", index, err)) }
     fmt.Printf("client stream %d verified: request=%d response=%d\n", index, requestSize, responseSize)
 }
-func handleServerStream(stream *smux.Stream) {
-    message := []byte("server-even-stream")
-    if _, err := stream.Write(message); err != nil { panic(err) }
+func handleServerStream(stream *smux.Stream, message string, expectedACK string, wg *sync.WaitGroup) {
+    defer wg.Done()
+    if _, err := stream.Write([]byte(message)); err != nil { panic(err) }
     if err := stream.CloseWrite(); err != nil { panic(err) }
-    ack := make([]byte, len("client-even-ack"))
+    ack := make([]byte, len(expectedACK))
     if _, err := io.ReadFull(stream, ack); err != nil { panic(fmt.Sprintf("server stream ACK: %v", err)) }
-    if string(ack) != "client-even-ack" { panic("server stream ACK mismatch") }
+    if string(ack) != expectedACK { panic("server stream ACK mismatch") }
     if _, err := io.Copy(io.Discard, stream); err != nil { panic(err) }
-    fmt.Println("server-created even stream verified")
+    fmt.Printf("server-created even stream %d verified\\n", stream.ID())
 }
 func main() {
     priv := make([]byte, dnoise.KeyLen)
@@ -220,12 +220,16 @@ func main() {
         clientStreams[i], err = sm.AcceptStream()
         if err != nil { panic(fmt.Sprintf("accept client stream %d: %v", i, err)) }
     }
-    serverStream, err := sm.OpenStream()
-    if err != nil { panic(fmt.Sprintf("open server stream: %v", err)) }
+    serverStream2, err := sm.OpenStream()
+    if err != nil { panic(fmt.Sprintf("open first server stream: %v", err)) }
+    serverStream4, err := sm.OpenStream()
+    if err != nil { panic(fmt.Sprintf("open second server stream: %v", err)) }
 
     time.Sleep(300 * time.Millisecond)
-    go handleServerStream(serverStream)
     var wg sync.WaitGroup
+    wg.Add(2)
+    go handleServerStream(serverStream2, "server-even-stream-2", "client-even-ack-2", &wg)
+    go handleServerStream(serverStream4, "server-even-stream-4", "client-even-ack-4", &wg)
     for i, stream := range clientStreams {
         wg.Add(1)
         go handleClientStream(stream, i, &wg)
