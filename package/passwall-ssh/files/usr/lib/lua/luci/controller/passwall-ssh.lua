@@ -564,7 +564,10 @@ function action_check_services()
             core_pid = sys.exec("pidof udp-custom 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
         end
     elseif core_pid == "" and active_mode == "slowdns" then
-        core_pid = sys.exec("pidof dnstt-client 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
+        core_pid = sys.exec("pidof slowdns-c 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
+        if core_pid == "" then
+            core_pid = sys.exec("pidof dnstt-client 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
+        end
         if core_pid == "" then
             local sd_pid = read_file("/var/run/passwall-ssh-slowdns.pid")
             if sd_pid:match("^%d+$") and fs.stat("/proc/" .. sd_pid, "type") == "dir" then
