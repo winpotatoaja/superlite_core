@@ -222,7 +222,7 @@ static int parse_kcp_window(const char *text, int *window) {
     if (!text || !*text || !window) return -1;
     errno = 0;
     value = strtol(text, &end, 10);
-    if (errno || end == text || *end != '\\0' ||
+    if (errno || end == text || *end != '\0' ||
         value < 1 || value > 4096)
         return -1;
     *window = (int)value;
@@ -291,14 +291,14 @@ static int parse_options(int argc, char **argv, const char **resolver,
         } else if (!strcmp(arg, "-kcp-window") ||
                    !strcmp(arg, "--kcp-window")) {
             if (++i >= argc || parse_kcp_window(argv[i], kcp_window)) {
-                fprintf(stderr, "invalid -kcp-window: expected 1..4096\\n");
+                fprintf(stderr, "invalid -kcp-window: expected 1..4096\n");
                 return -1;
             }
         } else if (!strcmp(arg, "-noise-timeout") ||
                    !strcmp(arg, "--noise-timeout")) {
             if (++i >= argc ||
                 parse_noise_timeout_ms(argv[i], noise_timeout_ms)) {
-                fprintf(stderr, "invalid -noise-timeout: use 0 or a duration such as 60s\\n");
+                fprintf(stderr, "invalid -noise-timeout: use 0 or a duration such as 60s\n");
                 return -1;
             }
         } else if (!strcmp(arg, "-status-file") ||
