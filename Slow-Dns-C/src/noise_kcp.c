@@ -1,21 +1,51 @@
 #include "noise_kcp.h"
 #include "noise.h"
 #include "kcp_tunnel.h"
+#include <errno.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/types.h>
+#include <time.h>
+
+#define SD_NOISE_HANDSHAKE_TIMEOUT_MS 60000u
 
 struct sd_noise_kcp {
     sd_kcp_tunnel *tunnel;
     sd_noise noise;
+    uint64_t handshake_deadline_ms;
     int noise_ready;
 };
 
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
 static ssize_t tunnel_read(void *ctx, void *buf, size_t len) {
-    return sd_kcp_tunnel_read((sd_kcp_tunnel *)ctx, buf, len, -1);
+    sd_noise_kcp *conn = (sd_noise_kcp *)ctx;
+    int timeout_ms = -1;
+    if (conn->handshake_deadline_ms) {
+        uint64_t now = monotonic_ms();
+        uint64_t remaining;
+        ssize_t n;
+        if (now >= conn->handshake_deadline_ms) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        remaining = conn->handshake_deadline_ms - now;
+        timeout_ms = remaining > (uint64_t)INT_MAX
+            ? INT_MAX : (int)remaining;
+        n = sd_kcp_tunnel_read(conn->tunnel, buf, len, timeout_ms);
+        if (n == 0) errno = ETIMEDOUT;
+        return n;
+    }
+    return sd_kcp_tunnel_read(conn->tunnel, buf, len, timeout_ms);
 }
 static ssize_t tunnel_write(void *ctx, const void *buf, size_t len) {
-    return sd_kcp_tunnel_write((sd_kcp_tunnel *)ctx, buf, len, -1);
+    sd_noise_kcp *conn = (sd_noise_kcp *)ctx;
+    return sd_kcp_tunnel_write(conn->tunnel, buf, len, -1);
 }
 
 sd_noise_kcp *sd_noise_kcp_open(const char *resolver, const char *domain,
@@ -28,7 +58,9 @@ sd_noise_kcp *sd_noise_kcp_open(const char *resolver, const char *domain,
     if (!conn) return NULL;
     conn->tunnel = sd_kcp_tunnel_open(resolver, domain, kcp_conv);
     if (!conn->tunnel) { free(conn); return NULL; }
-    io.ctx = conn->tunnel;
+    conn->handshake_deadline_ms =
+        monotonic_ms() + SD_NOISE_HANDSHAKE_TIMEOUT_MS;
+    io.ctx = conn;
     io.read = tunnel_read;
     io.write = tunnel_write;
     if (sd_noise_client_handshake(&conn->noise, &io, server_pubkey) != 0) {
@@ -36,6 +68,7 @@ sd_noise_kcp *sd_noise_kcp_open(const char *resolver, const char *domain,
         free(conn);
         return NULL;
     }
+    conn->handshake_deadline_ms = 0;
     conn->noise_ready = 1;
     return conn;
 }
