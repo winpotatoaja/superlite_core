@@ -97,9 +97,17 @@ static int aead_decrypt(const uint8_t key[32],uint64_t nonce,const uint8_t*aad,s
     total+=n;*out_len=(size_t)total;rc=0;
 done:EVP_CIPHER_CTX_free(c);OPENSSL_cleanse(iv,sizeof(iv));return rc;
 }
-static int x25519_public(const uint8_t priv[32],uint8_t pub[32]){
-    EVP_PKEY*k=EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519,NULL,priv,32);size_t n=32;int rc=-1;
-    if(k&&EVP_PKEY_get_raw_public_key(k,pub,&n)==1&&n==32)rc=0;EVP_PKEY_free(k);return rc;
+static int x25519_public(const uint8_t priv[32], uint8_t pub[32]) {
+    EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, priv, 32);
+    size_t public_len = 32;
+    int rc = -1;
+
+    if (key != NULL && EVP_PKEY_get_raw_public_key(key, pub, &public_len) == 1 &&
+        public_len == 32) {
+        rc = 0;
+    }
+    EVP_PKEY_free(key);
+    return rc;
 }
 static int x25519_dh(const uint8_t priv[32],const uint8_t pub[32],uint8_t out[32]){
     EVP_PKEY*sk=NULL,*pk=NULL;EVP_PKEY_CTX*c=NULL;size_t n=32;int rc=-1;
@@ -174,8 +182,22 @@ int sd_noise_read(sd_noise*n,void*buf,size_t cap,size_t*out_len){
     uint8_t prefix[2],ct[SD_NOISE_MAX_CIPHERTEXT];uint16_t z;size_t plain=0,copy;int rc=-1;
     if(!n||!buf||!cap||!out_len||!n->mutex_ready)return -1;
     pthread_mutex_lock(&n->recv_lock);
-    while(n->recv_off==n->recv_len){
-        if(n->recv_nonce==UINT64_MAX||read_all(&n->io,prefix,2))goto done;z=get_be16(prefix);if(z<16||z>sizeof(ct)||read_all(&n->io,ct,z)||aead_decrypt(n->recv_key,n->recv_nonce,NULL,0,ct,z,n->recv_plain,&plain))goto done;n->recv_nonce++;n->recv_off=0;n->recv_len=plain;OPENSSL_cleanse(ct,sizeof(ct));if(plain==0)continue;
+    while (n->recv_off == n->recv_len) {
+        if (n->recv_nonce == UINT64_MAX || read_all(&n->io, prefix, 2)) {
+            goto done;
+        }
+        z = get_be16(prefix);
+        if (z < SD_NOISE_TAG_LEN || z > sizeof(ct) ||
+            read_all(&n->io, ct, z) ||
+            aead_decrypt(n->recv_key, n->recv_nonce, NULL, 0, ct, z,
+                         n->recv_plain, &plain)) {
+            goto done;
+        }
+        n->recv_nonce++;
+        n->recv_off = 0;
+        n->recv_len = plain;
+        OPENSSL_cleanse(ct, sizeof(ct));
+        if (plain == 0) continue;
     }
     copy=n->recv_len-n->recv_off;if(copy>cap)copy=cap;memcpy(buf,n->recv_plain+n->recv_off,copy);n->recv_off+=copy;*out_len=copy;rc=0;
 done:pthread_mutex_unlock(&n->recv_lock);return rc;
