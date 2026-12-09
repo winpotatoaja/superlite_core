@@ -35,6 +35,8 @@ int main(int argc, char **argv) {
     assert(sd_noise_kcp_write(conn, "client-ack", sizeof("client-ack") - 1) == 0);
     assert(read_exact(conn, buf, sizeof("server-final") - 1) == 0);
     assert(memcmp(buf, "server-final", sizeof("server-final") - 1) == 0);
+    assert(sd_noise_kcp_write(conn, "client-final-ack",
+                              sizeof("client-final-ack") - 1) == 0);
     sd_noise_kcp_close(conn);
     puts("Noise NK over KCP over HTTP Custom NS C/Go interoperability: PASS");
     return 0;

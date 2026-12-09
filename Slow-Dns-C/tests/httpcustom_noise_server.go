@@ -54,7 +54,9 @@ func (c *dnsKCPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 func (c *dnsKCPPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
     var token dnsToken
     select { case token = <-c.tokens: case <-c.closed: return 0, net.ErrClosed }
-    fmt.Printf("Go KCP TX via DNS: %d bytes, token peer=%s\\n", len(p), token.peer)
+    cmd := byte(0)
+    if len(p) > 4 { cmd = p[4] }
+    fmt.Printf("Go KCP TX via DNS: %d bytes cmd=%d, token peer=%s\\n", len(p), cmd, token.peer)
     if addr != nil && token.peer.String() != addr.String() {
         return 0, fmt.Errorf("DNS token peer %s does not match KCP destination %s", token.peer, addr)
     }
@@ -139,4 +141,8 @@ func main() {
     fmt.Println("Go client-ack received")
     if n, err := rw.Write([]byte("server-final")); err != nil || n != len("server-final") { panic(fmt.Sprintf("server-final write n=%d err=%v", n, err)) }
     fmt.Println("Go server-final written")
+    finalAck := make([]byte, len("client-final-ack"))
+    if _, err := io.ReadFull(rw, finalAck); err != nil { panic(err) }
+    if string(finalAck) != "client-final-ack" { panic("invalid client final ack") }
+    fmt.Println("Go client-final-ack received")
 }
