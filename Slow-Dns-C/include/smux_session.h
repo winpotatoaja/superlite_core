@@ -41,6 +41,8 @@ ssize_t sd_smux_session_write(sd_smux_session *session, const void *buffer,
 int sd_smux_session_close_write(sd_smux_session *session);
 
 int sd_smux_session_is_closed(sd_smux_session *session);
+/* Stops transport I/O and wakes stream operations without freeing session state. */
+void sd_smux_session_shutdown(sd_smux_session *session);
 uint32_t sd_smux_session_conv(const sd_smux_session *session);
 void sd_smux_session_close(sd_smux_session *session);
 #endif
