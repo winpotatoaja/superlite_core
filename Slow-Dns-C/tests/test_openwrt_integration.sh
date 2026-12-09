@@ -18,4 +18,5 @@ grep -Fq 'sd_hc_dns_open_qtype' 'Slow-Dns-C/src/httpcustom_udp.c'
 grep -Fq 'sd_smux_session_open_cancellable_qtype' 'Slow-Dns-C/src/main.c'
 grep -Fq '$(PKG_BUILD_DIR)/src/blake2s.c' "$OPENWRT_PACKAGE"
 ! grep -Fq 'EVP_blake2s256' 'Slow-Dns-C/src/noise.c'
+! grep -R -Fq 'ns-ten.duduls.my.id' Slow-Dns-C
 echo "SlowDNS standalone OpenWrt packaging checks: PASS"

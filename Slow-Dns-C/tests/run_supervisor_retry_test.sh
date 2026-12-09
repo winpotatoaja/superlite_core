@@ -54,7 +54,7 @@ grep -q '^READY$' build/supervisor-fake-dns.log
 
 ./build/slowdns -udp "127.0.0.1:$udp_port" \
     -pubkey "0000000000000000000000000000000000000000000000000000000000000000" \
-    -qtype ns ns-ten.duduls.my.id "127.0.0.1:$local_port" \
+    -qtype ns ns.test.example.com "127.0.0.1:$local_port" \
     > build/supervisor-client.log 2>&1 &
 client_pid=$!
 
@@ -132,7 +132,7 @@ grep -q '^READY$' build/supervisor-blackhole-dns.log
 
 ./build/slowdns -udp "127.0.0.1:$blackhole_port" \
     -pubkey "0000000000000000000000000000000000000000000000000000000000000000" \
-    -qtype ns ns-ten.duduls.my.id "127.0.0.1:$second_local_port" \
+    -qtype ns ns.test.example.com "127.0.0.1:$second_local_port" \
     > build/supervisor-signal-client.log 2>&1 &
 second_client_pid=$!
 
