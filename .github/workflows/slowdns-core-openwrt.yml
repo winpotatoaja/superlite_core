@@ -7,6 +7,7 @@ on:
     paths:
       - "Slow-Dns/**"
       - "Slow-Dns-C/**"
+      - "package/passwall-ssh/**"
       - ".github/workflows/slowdns-core-openwrt.yml"
   workflow_dispatch:
 
