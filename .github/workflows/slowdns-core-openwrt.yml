@@ -6,7 +6,7 @@ on:
       - fix/slow-dns-audit
     paths:
       - "Slow-Dns-C/**"
-      - ".github/workflows/slowdnsore-openwrt.yml"
+      - ".github/workflows/slowdns-core-openwrt.yml"
   workflow_dispatch:
 
 concurrency:
