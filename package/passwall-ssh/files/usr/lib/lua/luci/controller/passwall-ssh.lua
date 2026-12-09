@@ -564,10 +564,7 @@ function action_check_services()
             core_pid = sys.exec("pidof udp-custom 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
         end
     elseif core_pid == "" and active_mode == "slowdns" then
-        core_pid = sys.exec("pidof slowdns-c 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
-        if core_pid == "" then
-            core_pid = sys.exec("pidof dnstt-client 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
-        end
+        core_pid = sys.exec("pidof dnstt-client 2>/dev/null | awk '{print $1}'"):gsub("%s+", "")
         if core_pid == "" then
             local sd_pid = read_file("/var/run/passwall-ssh-slowdns.pid")
             if sd_pid:match("^%d+$") and fs.stat("/proc/" .. sd_pid, "type") == "dir" then
@@ -733,29 +730,6 @@ function action_get_log()
                     escaped_lines[i] = escape_log_line(lines[i])
                 end
                 data = data .. "\nUDP Custom core output (last 100 lines):\n"
-                    .. table.concat(escaped_lines, "\n")
-            end
-        end
-    end
-
-    if debug_log == "1" and active_mode == "slowdns" then
-        local corelog = io.open("/var/run/passwall-ssh-slowdns/slowdns.log", "r")
-        if corelog then
-            local lines = {}
-            for line in corelog:lines() do
-                lines[#lines + 1] = line
-                if #lines > 100 then
-                    table.remove(lines, 1)
-                end
-            end
-            corelog:close()
-
-            if #lines > 0 then
-                local escaped_lines = {}
-                for i = 1, #lines do
-                    escaped_lines[i] = escape_log_line(lines[i])
-                end
-                data = data .. "\nSlowDNS core output (last 100 lines):\n"
                     .. table.concat(escaped_lines, "\n")
             end
         end

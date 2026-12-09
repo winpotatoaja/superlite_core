@@ -189,9 +189,6 @@ _stop() {
 
     UDPCUSTOM_CLEANED=0
     stop_slowdns_supervisor
-    if [ -x /etc/init.d/passwall-ssh-slowdns-c ]; then
-        /etc/init.d/passwall-ssh-slowdns-c stop >/dev/null 2>&1 || true
-    fi
     stop_udpcustom
     stop_pid_file "$WATCHDOG_PID_FILE"
 
