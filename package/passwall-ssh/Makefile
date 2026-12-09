@@ -38,6 +38,7 @@ define Package/passwall-ssh/install
 	$(CP) ./files/* $(1)/
 	[ ! -d $(1)/usr/bin ] || chmod 0755 $(1)/usr/bin/*
 	chmod 0755 $(1)/etc/init.d/passwall-ssh
+	chmod 0755 $(1)/etc/init.d/passwall-ssh-slowdns-c
 	chmod 0755 $(1)/usr/share/passwall-ssh/*.sh
 endef
 
