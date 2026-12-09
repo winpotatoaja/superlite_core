@@ -12,6 +12,9 @@ SSH_OUTPUT_LOG="$RUN/ssh-output.log"
 DNSTT_LOG="$RUN/slowdns.log"
 
 DNSTT_BIN="/usr/bin/slowdns"
+DNSTT_C_BIN="/usr/bin/slowdns-c"
+DNSTT_C_INIT="/etc/init.d/passwall-ssh-slowdns-c"
+C_STATUS_FILE="$RUN/connected"
 DNSTT_LOCAL_PORT="2222"
 DNSTT_LOCAL_ADDR="127.0.0.1:$DNSTT_LOCAL_PORT"
 DNSTT_NOISE_TIMEOUT="60s"
@@ -66,6 +69,7 @@ WAN_GW=""
 WAN_IF=""
 WAN_IP=""
 DNS_TRANSPORT="UDP"
+DNS_ENGINE="go"
 DNS_RESOLVER=""
 DNS_RESOLVER_HOST=""
 DNS_RESOLVER_IPS=""
@@ -160,6 +164,7 @@ read_config() {
     fi
 
     DNS_TRANSPORT=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dns_transport" 2>/dev/null)
+    DNS_ENGINE=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.slowdns_engine" 2>/dev/null)
     DNS_RESOLVER=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.dns_resolver" 2>/dev/null)
     _legacy_dns_ip=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.DNS_UDP_IP" 2>/dev/null)
     DNS_QTYPE=$(uci -q get "$UCI_PACKAGE.$UCI_SECTION.type_dns" 2>/dev/null)
@@ -170,6 +175,15 @@ read_config() {
 
     [ -n "$DNS_TRANSPORT" ] || DNS_TRANSPORT="UDP"
     DNS_TRANSPORT=$(printf '%s' "$DNS_TRANSPORT" | tr 'abcdefghijklmnopqrstuvwxyz' 'ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+    [ -n "$DNS_ENGINE" ] || DNS_ENGINE="go"
+    DNS_ENGINE=$(printf '%s' "$DNS_ENGINE" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz')
+    case "$DNS_ENGINE" in
+        go|c) ;;
+        *)
+            CONFIG_ERROR="Unsupported SlowDNS Core: $DNS_ENGINE"
+            return 1
+            ;;
+    esac
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="$_legacy_dns_ip"
     [ -n "$DNS_RESOLVER" ] || DNS_RESOLVER="1.1.1.1"
     [ -n "$DNS_QTYPE" ] || DNS_QTYPE="AUTO"
@@ -220,6 +234,11 @@ read_config() {
         CONFIG_ERROR="DNS endpoint has no valid IPv4 address"
         return 1
     }
+
+    if [ "$DNS_ENGINE" = "c" ] && [ "$DNS_QTYPE" != "ns" ]; then
+        CONFIG_ERROR="The experimental C core currently supports NS QTYPE only; select NS or switch to Go"
+        return 1
+    fi
 
     [ -n "$DNSTT_DOMAIN" ] || {
         CONFIG_ERROR="Name Server (SlowDNS domain) is required"
@@ -305,6 +324,25 @@ pid_alive() {
     _pid=$(cat "$_file" 2>/dev/null) || return 1
     [ -n "$_pid" ] || return 1
     kill -0 "$_pid" 2>/dev/null
+}
+
+dnstt_process_alive() {
+    if [ "$DNS_ENGINE" = "c" ]; then
+        _c_pid=$(awk 'NR == 1 { print $1; exit }' "$C_STATUS_FILE" 2>/dev/null)
+        case "$_c_pid" in
+            ""|*[!0-9]*) return 1 ;;
+        esac
+        kill -0 "$_c_pid" 2>/dev/null
+    else
+        [ -n "$DNSTT_PID" ] && kill -0 "$DNSTT_PID" 2>/dev/null
+    fi
+}
+
+stop_c_client() {
+    if [ -x "$DNSTT_C_INIT" ]; then
+        "$DNSTT_C_INIT" stop >/dev/null 2>&1 || true
+    fi
+    rm -f "$C_STATUS_FILE"
 }
 
 routing_fail() {
@@ -952,6 +990,36 @@ routing_watchdog() {
 }
 
 start_dnstt_client() {
+    if [ "$DNS_ENGINE" = "c" ]; then
+        if [ ! -x "$DNSTT_C_BIN" ] || [ ! -x "$DNSTT_C_INIT" ]; then
+            log_error "C SlowDNS core is not installed. Expected $DNSTT_C_BIN and $DNSTT_C_INIT."
+            return 1
+        fi
+        if [ "$DNS_QTYPE" != "ns" ]; then
+            log_error "The experimental C core supports NS QTYPE only."
+            return 1
+        fi
+        : > "$DNSTT_LOG"
+        if ! pidof slowdns-c >/dev/null 2>&1; then
+            if ! "$DNSTT_C_INIT" start >/dev/null 2>&1; then
+                log_error "Failed to start the C SlowDNS procd service."
+                return 1
+            fi
+        fi
+        _c_wait=0
+        while [ "$_c_wait" -lt 5 ]; do
+            if pidof slowdns-c >/dev/null 2>&1; then
+                DNSTT_PID=""
+                log "C SlowDNS core is managed by procd; waiting for Noise NK session."
+                return 0
+            fi
+            sleep 1
+            _c_wait=$((_c_wait + 1))
+        done
+        log_error "C SlowDNS procd service did not start its client process."
+        return 1
+    fi
+
     if [ ! -x "$DNSTT_BIN" ] && [ -x /tmp/slowdns ]; then
         DNSTT_BIN="/tmp/slowdns"
     fi
@@ -993,6 +1061,12 @@ start_dnstt_client() {
 }
 
 dnstt_ready() {
+    if [ "$DNS_ENGINE" = "c" ]; then
+        [ -s "$C_STATUS_FILE" ] || return 1
+        dnstt_process_alive || return 1
+        port_listening "$DNSTT_LOCAL_PORT" || return 1
+        return 0
+    fi
     port_listening "$DNSTT_LOCAL_PORT" || return 1
     if grep -q 'Noise NK handshake started' "$DNSTT_LOG" 2>/dev/null; then
         grep -q 'Noise NK handshake completed' "$DNSTT_LOG" 2>/dev/null || return 1
@@ -1173,7 +1247,9 @@ trigger_stop() {
 stop_children() {
     stop_routing
     terminate_pid "$SSH_PID"
-    terminate_pid "$DNSTT_PID"
+    if [ "$DNS_ENGINE" != "c" ]; then
+        terminate_pid "$DNSTT_PID"
+    fi
     SSH_PID=""
     DNSTT_PID=""
 }
@@ -1183,6 +1259,7 @@ on_signal() {
     write_status "STOPPING"
     log "Stopping service and cleaning rules..."
     stop_children
+    stop_c_client
 }
 
 trap on_signal TERM INT
@@ -1234,8 +1311,10 @@ else
             DNSTT_EARLY_EXIT=0
             if start_dnstt_client; then
                 count=0
-                while [ "$count" -lt "$DNSTT_START_TIMEOUT" ] && [ "$STOPPING" = "0" ]; do
-                    if ! kill -0 "$DNSTT_PID" 2>/dev/null; then
+                while [ "$STOPPING" = "0" ] && {
+                    [ "$DNS_ENGINE" = "c" ] || [ "$count" -lt "$DNSTT_START_TIMEOUT" ];
+                }; do
+                    if [ "$DNS_ENGINE" != "c" ] && ! dnstt_process_alive; then
                         wait "$DNSTT_PID" 2>/dev/null
                         log_error "SlowDNS Timeout."
                         DNSTT_PID=""
@@ -1297,7 +1376,7 @@ else
                     if ! kill -0 "$SSH_PID" 2>/dev/null; then
                         break
                     fi
-                    if ! kill -0 "$DNSTT_PID" 2>/dev/null; then
+                    if ! dnstt_process_alive; then
                         break
                     fi
                     sleep 1
@@ -1338,7 +1417,7 @@ else
                 if [ "$AUTH_OK" = "1" ] &&
                    [ "$SOCKS_OK" = "1" ] &&
                    kill -0 "$SSH_PID" 2>/dev/null &&
-                   kill -0 "$DNSTT_PID" 2>/dev/null &&
+                   dnstt_process_alive &&
                    [ "$STOPPING" = "0" ]; then
                     log "SSH authentication succeeded. Preparing VPN routes..."
                     if start_routing; then
@@ -1347,7 +1426,7 @@ else
                         _tick=0
                         while [ "$STOPPING" = "0" ] &&
                               kill -0 "$SSH_PID" 2>/dev/null &&
-                              kill -0 "$DNSTT_PID" 2>/dev/null &&
+                              dnstt_process_alive &&
                               pid_alive "$TUN2SOCKS_PID"
                         do
                             _tick=$((_tick + 1))
@@ -1418,6 +1497,7 @@ elif [ "$AUTO_STOP" = "1" ]; then
 fi
 
 stop_children
+stop_c_client
 write_status "$END_STATUS"
 if [ "$END_STATUS" = "ERROR" ]; then
     log_error "Service stopped due to invalid SlowDNS configuration or startup failure."
