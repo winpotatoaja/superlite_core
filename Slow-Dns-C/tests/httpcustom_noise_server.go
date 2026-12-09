@@ -89,7 +89,7 @@ func (c *dnsKCPPacketConn) readDNS() {
         for _, label := range qname[:len(qname)-len(zoneLabels)] { carrier = append(carrier, label...) }
         frame, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(string(carrier)))
         if err != nil || len(frame) < 9 { continue }
-        token := dnsToken{request: request, peer: peer}
+        token := dnsToken{request: &request, peer: peer}
         select { case c.tokens <- token: case <-c.closed: return; default: continue }
         if frame[8] != 0xE3 { continue }
         if len(frame) < 13 { continue }
