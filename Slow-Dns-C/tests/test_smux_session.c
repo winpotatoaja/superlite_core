@@ -95,7 +95,7 @@ int main(int argc, char **argv) {
         assert(pthread_join(writer, NULL) == 0);
         if (close_rc != 0 || job.result != (ssize_t)TRANSFER_SIZE) {
             fprintf(stderr,
-                    "smux stream TX failed: close_rc=%d close_errno=%d write_result=%ld write_errno=%d\\n",
+                    "smux stream TX failed: close_rc=%d close_errno=%d write_result=%ld write_errno=%d\n",
                     close_rc, close_error, (long)job.result, job.error);
             sd_smux_session_close(session);
             free(request);
