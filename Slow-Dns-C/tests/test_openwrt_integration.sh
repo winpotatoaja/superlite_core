@@ -1,0 +1,38 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)"
+cd "$ROOT"
+
+CONFIG="package/passwall-ssh/files/etc/config/passwall-ssh"
+EDIT="package/passwall-ssh/files/usr/lib/lua/luci/model/cbi/passwall-ssh/edit.lua"
+APPLY="package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-apply.sh"
+SUPERVISOR="package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh"
+MAIN_INIT="package/passwall-ssh/files/etc/init.d/passwall-ssh"
+C_INIT="package/passwall-ssh/files/etc/init.d/passwall-ssh-slowdns-c"
+PACKAGE="package/passwall-ssh/Makefile"
+
+for script in "$APPLY" "$SUPERVISOR" "$MAIN_INIT" "$C_INIT"; do
+    sh -n "$script"
+done
+
+grep -Fq "option slowdns_engine 'go'" "$CONFIG"
+grep -Fq 'sd_engine:value("go", "Go (Stable)")' "$EDIT"
+grep -Fq 'sd_engine:value("c", "C (Experimental — NS only)")' "$EDIT"
+grep -Fq 'DNS_ENGINE=$(uci_value slowdns_engine)' "$APPLY"
+grep -Fq 'experimental C core currently supports NS QTYPE only' "$APPLY"
+grep -Fq '[ -f "$REQUEST_FILE" ] || return 0' "$C_INIT"
+grep -Fq '"-status-file "$STATUS_FILE"' "$C_INIT"
+grep -Fq 'if [ "$DNS_ENGINE" != "c" ]; then' "$SUPERVISOR"
+grep -Fq '[ -s "$C_STATUS_FILE" ]' "$SUPERVISOR"
+grep -Fq 'dnstt_process_alive' "$SUPERVISOR"
+grep -Fq 'stop_c_client' "$SUPERVISOR"
+grep -Fq 'passwall-ssh-slowdns-c' "$MAIN_INIT"
+grep -Fq 'chmod 0755 $(1)/etc/init.d/passwall-ssh-slowdns-c' "$PACKAGE"
+
+# Keep the legacy Go CLI invocation intact and preserve its default path.
+grep -Fq '"$DNSTT_BIN" \' "$SUPERVISOR"
+grep -Fq -- '-noise-timeout "$DNSTT_NOISE_TIMEOUT"' "$SUPERVISOR"
+grep -Fq -- '-kcp-window 512' "$SUPERVISOR"
+
+echo "SlowDNS OpenWrt UCI/procd integration checks: PASS"
