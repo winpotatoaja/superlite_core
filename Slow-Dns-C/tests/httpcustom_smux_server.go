@@ -193,4 +193,11 @@ func main() {
     if err := stream.CloseWrite(); err != nil { panic(err) }
     fmt.Println("smux server CloseWrite sent")
     if _, err := io.Copy(io.Discard, stream); err != nil { panic(err) }
+
+    /*
+     * The client half-closes immediately after its request is sent, before it
+     * has drained this response. Keep the DNS/KCP peer alive while the client
+     * receives the remaining response packets and their retransmissions.
+     */
+    time.Sleep(2 * time.Second)
 }
