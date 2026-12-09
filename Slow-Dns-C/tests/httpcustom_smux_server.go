@@ -16,6 +16,66 @@ import (
 const zone = "ns-ten.duduls.my.id"
 const dnsQueueCapacity = 1 << 14
 type dnsToken struct { request *dnsttdns.Message; peer *net.UDPAddr }
+
+type smuxTraceConn struct {
+    io.ReadWriteCloser
+    readBuf  []byte
+    writeBuf []byte
+}
+
+func traceSmuxFrames(direction string, pending *[]byte, data []byte) {
+    *pending = append(*pending, data...)
+    for len(*pending) >= 8 {
+        frame := *pending
+        length := int(frame[2]) | int(frame[3])<<8
+        if length > 32768 {
+            fmt.Printf("TRACE %s invalid frame length=%d\\n", direction, length)
+            *pending = nil
+            return
+        }
+        total := 8 + length
+        if len(frame) < total {
+            return
+        }
+        command := frame[1]
+        sid := uint32(frame[4]) | uint32(frame[5])<<8 |
+            uint32(frame[6])<<16 | uint32(frame[7])<<24
+        switch command {
+        case 1:
+            fmt.Printf("TRACE %s FIN sid=%d\\n", direction, sid)
+        case 2:
+            fmt.Printf("TRACE %s PSH sid=%d len=%d\\n", direction, sid, length)
+        case 4:
+            if length == 8 {
+                consumed := uint32(frame[8]) | uint32(frame[9])<<8 |
+                    uint32(frame[10])<<16 | uint32(frame[11])<<24
+                window := uint32(frame[12]) | uint32(frame[13])<<8 |
+                    uint32(frame[14])<<16 | uint32(frame[15])<<24
+                fmt.Printf("TRACE %s UPD sid=%d consumed=%d window=%d\\n",
+                    direction, sid, consumed, window)
+            } else {
+                fmt.Printf("TRACE %s invalid UPD length=%d\\n", direction, length)
+            }
+        default:
+            fmt.Printf("TRACE %s CMD=%d sid=%d len=%d\\n", direction, command, sid, length)
+        }
+        *pending = (*pending)[total:]
+    }
+}
+
+func (c *smuxTraceConn) Read(p []byte) (int, error) {
+    n, err := c.ReadWriteCloser.Read(p)
+    if n > 0 { traceSmuxFrames("C->Go", &c.readBuf, p[:n]) }
+    return n, err
+}
+
+func (c *smuxTraceConn) Write(p []byte) (int, error) {
+    n, err := c.ReadWriteCloser.Write(p)
+    if n > 0 { traceSmuxFrames("Go->C", &c.writeBuf, p[:n]) }
+    return n, err
+}
+
+func (c *smuxTraceConn) Close() error { return c.ReadWriteCloser.Close() }
 type kcpDatagram struct { data []byte; peer *net.UDPAddr }
 type dnsKCPPacketConn struct {
     conn *net.UDPConn
@@ -152,7 +212,8 @@ func main() {
     cfg := smux.DefaultConfig()
     cfg.Version = 2
     cfg.MaxStreamBuffer = 1 << 20
-    sm, err := smux.Server(rw, cfg)
+    traced := &smuxTraceConn{ReadWriteCloser: rw}
+    sm, err := smux.Server(traced, cfg)
     if err != nil { panic(err) }
     defer sm.Close()
     stream, err := sm.AcceptStream()
@@ -182,7 +243,7 @@ func main() {
     responseSent := 0
     for len(response) > 0 {
         n, err := stream.Write(response)
-        if err != nil { panic(fmt.Sprintf("smux response write after %d/%d bytes: %v", responseSent, responseRemaining, err)) }
+        if err != nil { panic(fmt.Sprintf("smux response write after %d/%d bytes: n=%d err=%v", responseSent, responseRemaining, n, err)) }
         if n <= 0 { panic(io.ErrShortWrite) }
         responseSent += n
         response = response[n:]
