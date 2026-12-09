@@ -178,12 +178,20 @@ func main() {
     for i := range response {
         response[i] = byte((i*31 + i/7 + 0x5a) & 0xff)
     }
+    responseRemaining := len(response)
+    responseSent := 0
     for len(response) > 0 {
         n, err := stream.Write(response)
-        if err != nil { panic(err) }
+        if err != nil { panic(fmt.Sprintf("smux response write after %d/%d bytes: %v", responseSent, responseRemaining, err)) }
         if n <= 0 { panic(io.ErrShortWrite) }
+        responseSent += n
         response = response[n:]
+        if responseSent == n || responseSent%(256*1024) < n {
+            fmt.Printf("smux response progress: %d/%d bytes\\n", responseSent, responseRemaining)
+        }
     }
+    fmt.Printf("smux response write complete: %d bytes\\n", responseSent)
     if err := stream.CloseWrite(); err != nil { panic(err) }
+    fmt.Println("smux server CloseWrite sent")
     if _, err := io.Copy(io.Discard, stream); err != nil { panic(err) }
 }
