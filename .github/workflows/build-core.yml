@@ -7,7 +7,6 @@ on:
   push:
     branches:
       - main
-      - fix/slow-dns-audit
     paths:
       - ".github/workflows/build-core.yml"
       - "VERSION"
