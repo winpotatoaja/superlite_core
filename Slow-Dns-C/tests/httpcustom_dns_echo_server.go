@@ -9,7 +9,7 @@ import (
     dnsttdns "www.bamsoftware.com/git/dnstt.git/dns"
 )
 
-const zone = "ns-ten.duduls.my.id"
+const zone = "ns.test.example.com"
 
 func split63(s string) []string {
     var labels []string
