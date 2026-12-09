@@ -103,6 +103,14 @@ int main(int argc, char **argv) {
         }
     }
 
+    /*
+     * The upstream Go smux v1.5.58 accounts numWritten after its transport
+     * writer returns. On a zero-latency loopback, the first client read can
+     * race that bookkeeping and deliver UPD before the server counter advances.
+     * Let the server finish its initial 256 KiB write window before reading.
+     */
+    sleep_millis(100);
+
     /* Read in small pieces to exercise repeated v2 window updates. */
     while (received < TRANSFER_SIZE) {
         size_t j;
