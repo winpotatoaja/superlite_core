@@ -36,7 +36,7 @@ local_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",
 
 ./build/slowdns -udp "$endpoint" -pubkey "$pubkey" -qtype ns \
     -status-file build/slowdns-tunnel.ready \
-    ns-ten.duduls.my.id "127.0.0.1:$local_port" \
+    ns.test.example.com "127.0.0.1:$local_port" \
     > build/slowdns-client.log 2>&1 &
 client_pid=$!
 
