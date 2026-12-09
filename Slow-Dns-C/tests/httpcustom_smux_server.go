@@ -46,7 +46,6 @@ func (c *dnsKCPPacketConn) SetWriteDeadline(t time.Time) error { return c.conn.S
 func (c *dnsKCPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
     select {
     case item := <-c.incoming:
-        fmt.Printf("Go KCP RX from PacketConn: %d bytes\\n", len(item.data))
         if len(item.data) > len(p) { return 0, nil, io.ErrShortBuffer }
         return copy(p, item.data), item.peer, nil
     case <-c.closed: return 0, nil, net.ErrClosed
@@ -55,9 +54,6 @@ func (c *dnsKCPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 func (c *dnsKCPPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
     var token dnsToken
     select { case token = <-c.tokens: case <-c.closed: return 0, net.ErrClosed }
-    cmd := byte(0)
-    if len(p) > 4 { cmd = p[4] }
-    fmt.Printf("Go KCP TX via DNS: %d bytes cmd=%d, token peer=%s\\n", len(p), cmd, token.peer)
     if addr != nil && token.peer.String() != addr.String() {
         return 0, fmt.Errorf("DNS token peer %s does not match KCP destination %s", token.peer, addr)
     }
@@ -96,7 +92,6 @@ func (c *dnsKCPPacketConn) readDNS() {
         if err != nil || len(frame) < 9 { continue }
         token := dnsToken{request: &request, peer: peer}
         marker := frame[8]
-        fmt.Printf("Go DNS query marker=0x%02x frame=%d peer=%s\\n", marker, len(frame), peer)
         select { case c.tokens <- token: case <-c.closed: return; default: continue }
         if marker != 0xE3 { continue }
         if len(frame) < 13 { continue }
@@ -139,19 +134,31 @@ func main() {
     stream, err := sm.AcceptStream()
     if err != nil { panic(err) }
 
-    hello := make([]byte, len("client-hello"))
-    if _, err := io.ReadFull(stream, hello); err != nil { panic(err) }
-    if string(hello) != "client-hello" { panic("invalid smux client hello") }
-    if n, err := stream.Write([]byte("reply")); err != nil || n != len("reply") {
-        panic(fmt.Sprintf("smux reply write n=%d err=%v", n, err))
-    }
+    /*
+     * Do not consume the client's initial 256 KiB smux peer window yet.
+     * The C test calls CloseWrite while its >1 MiB write is backpressured;
+     * FIN must remain behind every PSH frame.
+     */
+    time.Sleep(300 * time.Millisecond)
 
-    ack := make([]byte, len("client-ack"))
-    if _, err := io.ReadFull(stream, ack); err != nil { panic(err) }
-    if string(ack) != "client-ack" { panic("invalid smux client ack") }
-    if n, err := stream.Write([]byte("server-final")); err != nil || n != len("server-final") {
-        panic(fmt.Sprintf("smux final write n=%d err=%v", n, err))
+    const transferSize = (1 << 20) + 123
+    request := make([]byte, transferSize)
+    if _, err := io.ReadFull(stream, request); err != nil { panic(err) }
+    for i, value := range request {
+        expected := byte((i*31 + i/7 + 0x5a) & 0xff)
+        if value != expected { panic(fmt.Sprintf("request payload mismatch at byte %d", i)) }
+    }
+    fmt.Printf("smux request verified: %d bytes\\n", len(request))
+
+    response := make([]byte, transferSize)
+    for i := range response {
+        response[i] = byte((i*31 + i/7 + 0x5a) & 0xff)
+    }
+    for len(response) > 0 {
+        n, err := stream.Write(response)
+        if err != nil { panic(err) }
+        if n <= 0 { panic(io.ErrShortWrite) }
+        response = response[n:]
     }
     if err := stream.CloseWrite(); err != nil { panic(err) }
     if _, err := io.Copy(io.Discard, stream); err != nil { panic(err) }
-}
