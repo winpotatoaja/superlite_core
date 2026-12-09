@@ -53,7 +53,7 @@ jobs:
           mkdir -p artifacts
 
           PUBKEY_RAW_LENGTH="${#SLOWDNS_PUBKEY}"
-          PUBKEY_NORMALIZED="$(printf '%s' "$SLOWDNS_PUBKEY" | tr -d '\r\n')"
+          PUBKEY_NORMALIZED="$(printf '%s' "$SLOWDNS_PUBKEY" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
           PUBKEY_NORMALIZED_LENGTH="${#PUBKEY_NORMALIZED}"
           if [[ "$PUBKEY_NORMALIZED" =~ ^[[:xdigit:]]{64}$ ]]; then
             PUBKEY_HEX_VALID=yes
@@ -259,7 +259,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: slowdns-account-c-auto-\${{ github.run_id }}
+          name: slowdns-account-c-auto
           path: artifacts/
           if-no-files-found: warn
           retention-days: 7
