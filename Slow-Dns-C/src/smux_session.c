@@ -15,6 +15,7 @@
 #define SMUX_STREAM_BUFFER_MAX SD_SMUX_DEFAULT_STREAM_WINDOW
 #define SMUX_SESSION_BUFFER_MAX (4u * 1024u * 1024u)
 #define SMUX_MAX_STREAMS 128u
+#define SMUX_KEEPALIVE_INTERVAL_MS 10000
 
 struct sd_smux_stream {
     struct sd_smux_stream *next;
@@ -45,11 +46,13 @@ struct sd_smux_session {
     pthread_cond_t tx_changed;
     pthread_cond_t changed;
     pthread_t rx_thread;
+    pthread_t keepalive_thread;
     int lock_ready;
     int tx_ready;
     int tx_cond_ready;
     int cond_ready;
     int rx_started;
+    int keepalive_started;
     atomic_int stop;
     int failed;
     uint32_t conv;
@@ -386,6 +389,38 @@ static void *rx_worker(void *arg) {
     return NULL;
 }
 
+
+static void *keepalive_worker(void *arg) {
+    sd_smux_session *s = arg;
+    while (!atomic_load(&s->stop)) {
+        struct timespec deadline;
+        int rc = 0;
+        int send_nop = 0;
+        deadline_from_now(&deadline, SMUX_KEEPALIVE_INTERVAL_MS);
+        pthread_mutex_lock(&s->lock);
+        while (!s->failed && !atomic_load(&s->stop)) {
+            rc = pthread_cond_timedwait(&s->changed, &s->lock, &deadline);
+            if (rc == ETIMEDOUT) {
+                send_nop = 1;
+                break;
+            }
+            if (rc != 0) break;
+        }
+        if (s->failed || atomic_load(&s->stop)) {
+            pthread_mutex_unlock(&s->lock);
+            break;
+        }
+        pthread_mutex_unlock(&s->lock);
+        if (send_nop && send_frame(s, SD_SMUX_CMD_NOP, 0, NULL, 0))
+            break;
+        if (rc != 0 && rc != ETIMEDOUT) {
+            mark_failed(s);
+            break;
+        }
+    }
+    return NULL;
+}
+
 sd_smux_session *sd_smux_session_open(const char *resolver, const char *domain,
                                       const uint8_t pubkey[32], uint32_t conv) {
     sd_smux_session *s = calloc(1, sizeof(*s));
@@ -408,11 +443,20 @@ sd_smux_session *sd_smux_session_open(const char *resolver, const char *domain,
     rc = pthread_create(&s->rx_thread, NULL, rx_worker, s);
     if (rc) goto fail;
     s->rx_started = 1;
+    rc = pthread_create(&s->keepalive_thread, NULL, keepalive_worker, s);
+    if (rc) goto fail;
+    s->keepalive_started = 1;
     return s;
 fail:
     atomic_store(&s->stop, 1);
+    if (s->lock_ready) {
+        pthread_mutex_lock(&s->lock);
+        if (s->cond_ready) pthread_cond_broadcast(&s->changed);
+        pthread_mutex_unlock(&s->lock);
+    }
     if (s->transport) sd_noise_kcp_shutdown(s->transport);
     if (s->rx_started) pthread_join(s->rx_thread, NULL);
+    if (s->keepalive_started) pthread_join(s->keepalive_thread, NULL);
     if (s->transport) sd_noise_kcp_close(s->transport);
     if (s->cond_ready) pthread_cond_destroy(&s->changed);
     if (s->tx_cond_ready) pthread_cond_destroy(&s->tx_changed);
@@ -757,6 +801,7 @@ void sd_smux_session_close(sd_smux_session *s) {
     }
     if (s->transport) sd_noise_kcp_shutdown(s->transport);
     if (s->rx_started) pthread_join(s->rx_thread, NULL);
+    if (s->keepalive_started) pthread_join(s->keepalive_thread, NULL);
     if (s->transport) sd_noise_kcp_close(s->transport);
     for (st = s->streams; st; st = next) {
         next = st->next;
