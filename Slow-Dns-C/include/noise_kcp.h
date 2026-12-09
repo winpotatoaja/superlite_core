@@ -5,7 +5,11 @@
 
 typedef struct sd_noise_kcp sd_noise_kcp;
 
-/* Opens HTTP Custom NS + native KCP, then performs Noise NK client handshake. */
+/*
+ * Opens HTTP Custom NS + native KCP, then performs the Noise NK client
+ * handshake. The handshake read phase is bounded to 60 seconds; established
+ * transport reads remain blocking until data or tunnel failure.
+ */
 sd_noise_kcp *sd_noise_kcp_open(const char *resolver, const char *domain,
                                 const uint8_t server_pubkey[32],
                                 uint32_t kcp_conv);
