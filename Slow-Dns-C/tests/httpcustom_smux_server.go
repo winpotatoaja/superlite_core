@@ -1,4 +1,5 @@
 package main
+
 import (
     "encoding/base32"
     "errors"
@@ -8,16 +9,21 @@ import (
     "strings"
     "sync"
     "time"
+
     kcp "github.com/xtaci/kcp-go/v5"
+    "github.com/xtaci/smux"
     dnsttdns "www.bamsoftware.com/git/dnstt.git/dns"
     dnoise "www.bamsoftware.com/git/dnstt.git/noise"
-    "github.com/xtaci/smux"
 )
+
 const zone = "ns-ten.duduls.my.id"
 const dnsIncomingQueueCapacity = 1 << 14
 const dnsTokenQueueCapacity = 1 << 18
-type dnsToken struct { request *dnsttdns.Message; peer *net.UDPAddr }
+const streamCount = 3
+const requestSize = (1 << 20) + 123
+const responseSize = (3 << 19) + 77
 
+type dnsToken struct { request *dnsttdns.Message; peer *net.UDPAddr }
 type kcpDatagram struct { data []byte; peer *net.UDPAddr }
 type dnsKCPPacketConn struct {
     conn *net.UDPConn
@@ -71,7 +77,8 @@ func (c *dnsKCPPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
         ID: token.request.ID, Flags: 0x8180, Question: token.request.Question,
         Answer: []dnsttdns.RR{{Name: token.request.Question[0].Name, Type: 2, Class: dnsttdns.ClassIN, TTL: 60, Data: wireName(labels)}},
     }
-    wire, err := response.WireFormat(); if err != nil { return 0, err }
+    wire, err := response.WireFormat()
+    if err != nil { return 0, err }
     if _, err = c.conn.WriteToUDP(wire, token.peer); err != nil { return 0, err }
     return len(p), nil
 }
@@ -99,12 +106,11 @@ func (c *dnsKCPPacketConn) readDNS() {
         marker := frame[8]
         select {
         case c.tokens <- token:
-        case <-c.closed:
-            return
+        case <-c.closed: return
         default:
             c.tokenDrops++
             if c.tokenDrops <= 8 {
-                fmt.Printf("DNS token queue full: dropped=%d queued=%d capacity=%d marker=0x%02x\\n",
+                fmt.Printf("DNS token queue full: dropped=%d queued=%d capacity=%d marker=0x%02x\n",
                     c.tokenDrops, len(c.tokens), cap(c.tokens), marker)
             }
             continue
@@ -117,34 +123,81 @@ func (c *dnsKCPPacketConn) readDNS() {
         if first { first = false; select { case c.firstPeer <- peer: case <-c.closed: return } }
         select {
         case c.incoming <- item:
-        case <-c.closed:
-            return
+        case <-c.closed: return
         default:
             c.incomingDrops++
             if c.incomingDrops <= 8 {
-                fmt.Printf("DNS KCP input queue full: dropped=%d queued=%d capacity=%d\\n",
+                fmt.Printf("DNS KCP input queue full: dropped=%d queued=%d capacity=%d\n",
                     c.incomingDrops, len(c.incoming), cap(c.incoming))
             }
         }
     }
 }
 func newDNSKCPPacketConn(conn *net.UDPConn) *dnsKCPPacketConn {
-    c := &dnsKCPPacketConn{conn: conn, incoming: make(chan kcpDatagram, dnsIncomingQueueCapacity), tokens: make(chan dnsToken, dnsTokenQueueCapacity), firstPeer: make(chan *net.UDPAddr, 1), closed: make(chan struct{})}
+    c := &dnsKCPPacketConn{
+        conn: conn,
+        incoming: make(chan kcpDatagram, dnsIncomingQueueCapacity),
+        tokens: make(chan dnsToken, dnsTokenQueueCapacity),
+        firstPeer: make(chan *net.UDPAddr, 1),
+        closed: make(chan struct{}),
+    }
     go c.readDNS()
     return c
+}
+func patternByte(i int, stream int) byte {
+    return byte((i*31 + i/7 + 0x5a + stream*17) & 0xff)
+}
+func handleClientStream(stream *smux.Stream, index int, wg *sync.WaitGroup) {
+    defer wg.Done()
+    request := make([]byte, requestSize)
+    if _, err := io.ReadFull(stream, request); err != nil { panic(fmt.Sprintf("stream %d request read: %v", index, err)) }
+    for i, value := range request {
+        if value != patternByte(i, index) { panic(fmt.Sprintf("stream %d request mismatch at byte %d", index, i)) }
+    }
+    response := make([]byte, responseSize)
+    for i := range response { response[i] = patternByte(i, index) }
+    sent := 0
+    for len(response) > 0 {
+        n, err := stream.Write(response)
+        if err != nil { panic(fmt.Sprintf("stream %d response write after %d bytes: %v", index, sent, err)) }
+        if n <= 0 { panic(io.ErrShortWrite) }
+        sent += n
+        response = response[n:]
+    }
+    if err := stream.CloseWrite(); err != nil { panic(fmt.Sprintf("stream %d close write: %v", index, err)) }
+    if _, err := io.Copy(io.Discard, stream); err != nil { panic(fmt.Sprintf("stream %d wait client FIN: %v", index, err)) }
+    fmt.Printf("client stream %d verified: request=%d response=%d\n", index, requestSize, responseSize)
+}
+func handleServerStream(stream *smux.Stream) {
+    message := []byte("server-even-stream")
+    if _, err := stream.Write(message); err != nil { panic(err) }
+    if err := stream.CloseWrite(); err != nil { panic(err) }
+    ack := make([]byte, len("client-even-ack"))
+    if _, err := io.ReadFull(stream, ack); err != nil { panic(fmt.Sprintf("server stream ACK: %v", err)) }
+    if string(ack) != "client-even-ack" { panic("server stream ACK mismatch") }
+    if _, err := io.Copy(io.Discard, stream); err != nil { panic(err) }
+    fmt.Println("server-created even stream verified")
 }
 func main() {
     priv := make([]byte, dnoise.KeyLen)
     for i := range priv { priv[i] = byte(i + 1) }
     pub := dnoise.PubkeyFromPrivkey(priv)
-    addr, err := net.ResolveUDPAddr("udp4", "127.0.0.1:0"); if err != nil { panic(err) }
-    udp, err := net.ListenUDP("udp4", addr); if err != nil { panic(err) }
-    packetConn := newDNSKCPPacketConn(udp); defer packetConn.Close()
+    addr, err := net.ResolveUDPAddr("udp4", "127.0.0.1:0")
+    if err != nil { panic(err) }
+    udp, err := net.ListenUDP("udp4", addr)
+    if err != nil { panic(err) }
+    packetConn := newDNSKCPPacketConn(udp)
+    defer packetConn.Close()
     fmt.Printf("READY %s %x\n", udp.LocalAddr().String(), pub)
     peer := <-packetConn.firstPeer
-    sess, err := kcp.NewConn3(0x12345678, peer, nil, 0, 0, packetConn); if err != nil { panic(err) }
+    sess, err := kcp.NewConn3(0x12345678, peer, nil, 0, 0, packetConn)
+    if err != nil { panic(err) }
     defer sess.Close()
-    sess.SetStreamMode(true); sess.SetNoDelay(1, 20, 2, 1); sess.SetACKNoDelay(true); sess.SetWriteDelay(false); sess.SetWindowSize(512, 512)
+    sess.SetStreamMode(true)
+    sess.SetNoDelay(1, 20, 2, 1)
+    sess.SetACKNoDelay(true)
+    sess.SetWriteDelay(false)
+    sess.SetWindowSize(512, 512)
     if !sess.SetMtu(130) { panic("KCP MTU 130 rejected") }
     fmt.Println("Go KCP session accepted")
     rw, err := dnoise.NewServer(sess, priv)
@@ -157,47 +210,31 @@ func main() {
     sm, err := smux.Server(rw, cfg)
     if err != nil { panic(err) }
     defer sm.Close()
-    stream, err := sm.AcceptStream()
-    if err != nil { panic(err) }
 
     /*
-     * Do not consume the client's initial 256 KiB smux peer window yet.
-     * The C test calls CloseWrite while its >1 MiB write is backpressured;
-     * FIN must remain behind every PSH frame.
+     * The C client opens odd stream IDs 1, 3, and 5. The Go peer also opens
+     * stream ID 2 to verify server-initiated even stream acceptance in C.
      */
+    var clientStreams [streamCount]*smux.Stream
+    for i := 0; i < streamCount; i++ {
+        clientStreams[i], err = sm.AcceptStream()
+        if err != nil { panic(fmt.Sprintf("accept client stream %d: %v", i, err)) }
+    }
+    serverStream, err := sm.OpenStream()
+    if err != nil { panic(fmt.Sprintf("open server stream: %v", err)) }
+
     time.Sleep(300 * time.Millisecond)
-
-    const transferSize = (1 << 20) + 123
-    request := make([]byte, transferSize)
-    if _, err := io.ReadFull(stream, request); err != nil { panic(err) }
-    for i, value := range request {
-        expected := byte((i*31 + i/7 + 0x5a) & 0xff)
-        if value != expected { panic(fmt.Sprintf("request payload mismatch at byte %d", i)) }
+    go handleServerStream(serverStream)
+    var wg sync.WaitGroup
+    for i, stream := range clientStreams {
+        wg.Add(1)
+        go handleClientStream(stream, i, &wg)
     }
-    fmt.Printf("smux request verified: %d bytes\n", len(request))
-
-    response := make([]byte, transferSize)
-    for i := range response {
-        response[i] = byte((i*31 + i/7 + 0x5a) & 0xff)
-    }
-    responseRemaining := len(response)
-    responseSent := 0
-    for len(response) > 0 {
-        n, err := stream.Write(response)
-        if err != nil { panic(fmt.Sprintf("smux response write after %d/%d bytes: n=%d err=%v", responseSent, responseRemaining, n, err)) }
-        if n <= 0 { panic(io.ErrShortWrite) }
-        responseSent += n
-        response = response[n:]
-    }
-    fmt.Printf("smux response write complete: %d bytes\\n", responseSent)
-    if err := stream.CloseWrite(); err != nil { panic(err) }
-    fmt.Println("smux server CloseWrite sent")
-    if _, err := io.Copy(io.Discard, stream); err != nil { panic(err) }
+    wg.Wait()
 
     /*
-     * The client half-closes immediately after its request is sent, before it
-     * has drained this response. Keep the DNS/KCP peer alive while the client
-     * receives the remaining response packets and their retransmissions.
+     * The C RX loop is deliberately required to handle >4 MiB across streams.
+     * Keep the peer alive while clients drain queued responses and retransmits.
      */
     time.Sleep(2 * time.Second)
 }
