@@ -483,7 +483,7 @@ jobs:
             test -n "$SLOWDNS_C_PKG"
 
             SDK_PACKAGE_ARCH="$(basename "$(dirname "$(dirname "$CORE_PKG")")")"
-            for pkg in "$LIBSSH2_PKG" "$BADVPN_PKG" "$SLOWDNS_C_PKG";
+            for pkg in "$LIBSSH2_PKG" "$BADVPN_PKG" "$SLOWDNS_C_PKG"; do
               pkg_arch="$(basename "$(dirname "$(dirname "$pkg")")")"
               if [[ "$pkg_arch" != "$SDK_PACKAGE_ARCH" ]]; then
                 echo "Package architecture mismatch: core=$SDK_PACKAGE_ARCH other=$pkg_arch ($pkg)"
@@ -492,7 +492,7 @@ jobs:
             done
             echo "Selected OpenWrt 24.10 package architecture: $SDK_PACKAGE_ARCH"
 
-            for pair in "core:$CORE_PKG" "libssh2:$LIBSSH2_PKG" "badvpn:$BADVPN_PKG" "slowdns-c:$SLOWDNS_C_PKG";
+            for pair in "core:$CORE_PKG" "libssh2:$LIBSSH2_PKG" "badvpn:$BADVPN_PKG" "slowdns-c:$SLOWDNS_C_PKG"; do
               name="${pair%%:*}"
               pkg="${pair#*:}"
               case "$name" in
@@ -526,7 +526,7 @@ jobs:
             test -n "$SLOWDNS_C_PKG"
 
             SDK_PACKAGE_ARCH="$(basename "$(dirname "$(dirname "$CORE_PKG")")")"
-            for pkg in "$LIBSSH2_PKG" "$BADVPN_PKG" "$SLOWDNS_C_PKG";
+            for pkg in "$LIBSSH2_PKG" "$BADVPN_PKG" "$SLOWDNS_C_PKG"; do
               pkg_arch="$(basename "$(dirname "$(dirname "$pkg")")")"
               if [[ "$pkg_arch" != "$SDK_PACKAGE_ARCH" ]]; then
                 echo "Package architecture mismatch: core=$SDK_PACKAGE_ARCH other=$pkg_arch ($pkg)"
@@ -583,7 +583,7 @@ jobs:
           printf '%s\n' "$UDPC_DYNAMIC" | grep -Fq 'libngtcp2_crypto_gnutls.so.8'
           test -f "$OUT/usr/lib/libngtcp2.so.16.2.3"
           test -f "$OUT/usr/lib/libngtcp2_crypto_gnutls.so.8.1.1"
-          for bin in passwall-ssh-core dnstt-client slowdns-c badvpn-tun2socks udp-custom;
+          for bin in passwall-ssh-core dnstt-client slowdns-c badvpn-tun2socks udp-custom; do
             test -x "$OUT/usr/bin/$bin"
             file "$OUT/usr/bin/$bin"
             readelf -h "$OUT/usr/bin/$bin" | grep -E 'Class:|Machine:'
