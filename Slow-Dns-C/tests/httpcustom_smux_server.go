@@ -148,7 +148,7 @@ func main() {
         expected := byte((i*31 + i/7 + 0x5a) & 0xff)
         if value != expected { panic(fmt.Sprintf("request payload mismatch at byte %d", i)) }
     }
-    fmt.Printf("smux request verified: %d bytes\\n", len(request))
+    fmt.Printf("smux request verified: %d bytes\n", len(request))
 
     response := make([]byte, transferSize)
     for i := range response {
