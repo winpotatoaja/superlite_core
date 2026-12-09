@@ -16,7 +16,7 @@ import (
     dnoise "www.bamsoftware.com/git/dnstt.git/noise"
 )
 
-const zone = "ns-ten.duduls.my.id"
+const zone = "ns.test.example.com"
 const dnsIncomingQueueCapacity = 1 << 14
 const dnsTokenQueueCapacity = 1 << 18
 const streamCount = 5
