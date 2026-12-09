@@ -218,9 +218,6 @@ int sd_hc_dns_recv(sd_hc_dns *dns, uint8_t *packet, size_t packet_cap,
                 break;
             }
             if (poll_rc < 0 || !(pfd.revents & POLLIN)) {
-                fprintf(stderr,
-                        "HTTP Custom DNS poll failed: poll_rc=%d revents=0x%x errno=%d\\n",
-                        poll_rc, (unsigned)pfd.revents, errno);
                 rc = -1;
                 break;
             }
@@ -229,7 +226,6 @@ int sd_hc_dns_recv(sd_hc_dns *dns, uint8_t *packet, size_t packet_cap,
             } while (wire_len < 0 && errno == EINTR);
             if (wire_len < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-                fprintf(stderr, "HTTP Custom DNS recv failed: errno=%d\\n", errno);
                 rc = -1;
                 break;
             }
