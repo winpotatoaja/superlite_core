@@ -1,0 +1,251 @@
+name: SlowDNS Account Test (C Binary)
+
+on:
+  push:
+    branches:
+      - fix/slow-dns-audit
+    paths:
+      - ".github/workflows/slowdns-c-account-test.yml"
+
+concurrency:
+  group: slowdns-real-account-test
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  account-test:
+    name: C AUTO + real SlowDNS account + SSH/SOCKS5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SLOWDNS_DOMAIN: ns-ten.duduls.my.id
+      SLOWDNS_RESOLVER: 8.8.8.8
+      SLOWDNS_USERNAME: yah
+      SLOWDNS_PUBKEY: \${{ secrets.SLOWDNS_PUBKEY }}
+      SLOWDNS_PASSWORD: \${{ secrets.SLOWDNS_PASSWORD }}
+
+    steps:
+      - name: Checkout C client
+        uses: actions/checkout@v4
+        with:
+          ref: fix/slow-dns-audit
+
+      - name: Install account-test tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
+            build-essential libssl-dev tcpdump tshark sshpass curl
+
+      - name: Build the C slowdns executable
+        run: |
+          set -euo pipefail
+          make -C Slow-Dns-C build/slowdns
+          test -x Slow-Dns-C/build/slowdns
+          Slow-Dns-C/build/slowdns -help >/dev/null
+
+      - name: Test AUTO against the configured SlowDNS account
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          mkdir -p artifacts
+
+          if [[ -z "$SLOWDNS_PUBKEY" || ! "$SLOWDNS_PUBKEY" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "::error::SLOWDNS_PUBKEY is empty or is not a 64-character hexadecimal Actions Secret."
+            exit 1
+          fi
+          if [[ -z "$SLOWDNS_PASSWORD" ]]; then
+            echo "::error::SLOWDNS_PASSWORD is empty or unavailable to this workflow."
+            exit 1
+          fi
+
+          # Keep credentials out of the command line and generated artifacts.
+          printf '%s\n' "$SLOWDNS_PUBKEY" > /tmp/slowdns-account.pubkey
+          chmod 600 /tmp/slowdns-account.pubkey
+          unset SLOWDNS_PUBKEY
+
+          PCAP="/tmp/slowdns-c-account-test.pcap"
+          TCPDUMP_PID=""
+          SLOWDNS_PID=""
+          SSH_PID=""
+
+          cleanup() {
+            set +e
+            if [[ -n "$SSH_PID" ]]; then
+              kill "$SSH_PID" 2>/dev/null
+              wait "$SSH_PID" 2>/dev/null
+            fi
+            if [[ -n "$SLOWDNS_PID" ]]; then
+              kill "$SLOWDNS_PID" 2>/dev/null
+              wait "$SLOWDNS_PID" 2>/dev/null
+            fi
+            if [[ -n "$TCPDUMP_PID" ]]; then
+              sudo kill -INT "$TCPDUMP_PID" 2>/dev/null
+              wait "$TCPDUMP_PID" 2>/dev/null
+            fi
+            rm -f /tmp/slowdns-account.pubkey "$PCAP"
+          }
+          trap cleanup EXIT
+
+          RESOLVER_IFACE="$(ip -4 route get "$SLOWDNS_RESOLVER" | awk '{for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}')"
+          if [[ -z "$RESOLVER_IFACE" ]]; then
+            echo "::error::Could not determine the route interface to the DNS resolver."
+            ip -4 route get "$SLOWDNS_RESOLVER" || true
+            exit 1
+          fi
+          {
+            echo "binary=Slow-Dns-C/build/slowdns"
+            sha256sum Slow-Dns-C/build/slowdns
+            echo "domain=$SLOWDNS_DOMAIN"
+            echo "resolver=$SLOWDNS_RESOLVER:53"
+            echo "resolver_interface=$RESOLVER_IFACE"
+            echo "qtype=AUTO"
+            echo "kcp_window=512"
+            echo "noise_timeout=60s"
+            echo "ssh_username=$SLOWDNS_USERNAME"
+          } > artifacts/test-info.txt
+
+          sudo tcpdump -i "$RESOLVER_IFACE" -nn -s 0 -U -w "$PCAP" \
+            "udp and host $SLOWDNS_RESOLVER and port 53" \
+            2> artifacts/tcpdump.log &
+          TCPDUMP_PID=$!
+          sleep 2
+          if ! kill -0 "$TCPDUMP_PID" 2>/dev/null; then
+            echo "::error::DNS packet capture did not start."
+            cat artifacts/tcpdump.log || true
+            exit 1
+          fi
+
+          echo "Starting C slowdns with QTYPE=AUTO against the configured account."
+          Slow-Dns-C/build/slowdns \
+            -noise-timeout 60s \
+            -qtype auto \
+            -kcp-window 512 \
+            -udp "$SLOWDNS_RESOLVER:53" \
+            -pubkey-file /tmp/slowdns-account.pubkey \
+            "$SLOWDNS_DOMAIN" 127.0.0.1:2222 \
+            > artifacts/slowdns.log 2>&1 &
+          SLOWDNS_PID=$!
+
+          SESSION_READY=0
+          for _ in $(seq 1 95); do
+            if grep -Fq "Noise NK and smux v2 session ready" artifacts/slowdns.log; then
+              SESSION_READY=1
+              break
+            fi
+            if ! kill -0 "$SLOWDNS_PID" 2>/dev/null; then
+              echo "::error::C slowdns exited before the Noise NK/smux session became ready."
+              tail -n 180 artifacts/slowdns.log || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if [[ "$SESSION_READY" != "1" ]]; then
+            echo "::error::C slowdns did not establish Noise NK/smux within 95 seconds."
+            tail -n 180 artifacts/slowdns.log || true
+            exit 1
+          fi
+
+          if ! grep -Fq "HTTP Custom AUTO selected QTYPE=" artifacts/slowdns.log; then
+            echo "::error::The tunnel came up without recording an AUTO QTYPE lock."
+            tail -n 180 artifacts/slowdns.log || true
+            exit 1
+          fi
+
+          echo "C slowdns reached Noise NK/smux. Testing SSH password authentication and SOCKS5."
+          export SSHPASS="$SLOWDNS_PASSWORD"
+          unset SLOWDNS_PASSWORD
+          sshpass -e ssh \
+            -l "$SLOWDNS_USERNAME" \
+            -p 2222 \
+            -vv -E artifacts/ssh.log \
+            -N -D 127.0.0.1:1080 \
+            -o ConnectTimeout=20 \
+            -o ExitOnForwardFailure=yes \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=3 \
+            -o Compression=no \
+            -o NumberOfPasswordPrompts=1 \
+            -o PubkeyAuthentication=no \
+            -o PreferredAuthentications=password \
+            -o UserKnownHostsFile=/dev/null \
+            -o StrictHostKeyChecking=no \
+            127.0.0.1 \
+            > artifacts/ssh-output.log 2>&1 &
+          SSH_PID=$!
+          unset SSHPASS
+
+          SSH_READY=0
+          for _ in $(seq 1 35); do
+            if grep -Fq "Authenticated to" artifacts/ssh.log 2>/dev/null &&
+               kill -0 "$SSH_PID" 2>/dev/null; then
+              SSH_READY=1
+              break
+            fi
+            if ! kill -0 "$SSH_PID" 2>/dev/null; then
+              echo "::error::SSH authentication or SOCKS5 startup failed."
+              tail -n 180 artifacts/ssh.log || true
+              cat artifacts/ssh-output.log || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if [[ "$SSH_READY" != "1" ]]; then
+            echo "::error::SSH did not authenticate within 35 seconds."
+            tail -n 180 artifacts/ssh.log || true
+            exit 1
+          fi
+
+          echo "Running a 60-second HTTP download through SSH SOCKS5."
+          set +e
+          curl --ipv4 --silent --show-error --location \
+            --socks5-hostname 127.0.0.1:1080 \
+            --connect-timeout 20 --max-time 60 \
+            --output /dev/null \
+            --write-out $'http_code=%{http_code}\nbytes_downloaded=%{size_download}\naverage_bytes_per_second=%{speed_download}\ntotal_seconds=%{time_total}\nremote_ip=%{remote_ip}\n' \
+            http://sgp.download.datapacket.com/100mb.bin \
+            > artifacts/curl-result.txt 2> artifacts/curl-error.log
+          CURL_RC=$?
+          set -e
+          printf 'curl_exit_code=%s\n' "$CURL_RC" >> artifacts/curl-result.txt
+          cat artifacts/curl-result.txt
+
+          BYTES="$(awk -F= '$1=="bytes_downloaded"{print $2}' artifacts/curl-result.txt)"
+          HTTP_CODE="$(awk -F= '$1=="http_code"{print $2}' artifacts/curl-result.txt)"
+          if [[ "$CURL_RC" != "0" && "$CURL_RC" != "28" ]] ||
+             [[ -z "$BYTES" || "$BYTES" == "0" || "$HTTP_CODE" != "200" ]]; then
+            echo "::error::The SSH/SOCKS5 transfer did not return HTTP 200 with downloaded data."
+            cat artifacts/curl-error.log || true
+            exit 1
+          fi
+
+          # Upload only aggregate QTYPE counts, not raw DNS payload packets.
+          sudo kill -INT "$TCPDUMP_PID" 2>/dev/null || true
+          wait "$TCPDUMP_PID" 2>/dev/null || true
+          TCPDUMP_PID=""
+          tshark -r "$PCAP" -Y "dns.flags.response == 0" \
+            -T fields -e dns.qry.type \
+            > /tmp/slowdns-qtypes.txt 2> artifacts/tshark.log || true
+          {
+            echo "DNS query type counts (numeric IANA QTYPE):"
+            sort /tmp/slowdns-qtypes.txt | uniq -c | sort -nr
+          } > artifacts/dns-qtype-counts.txt
+          rm -f /tmp/slowdns-qtypes.txt "$PCAP"
+
+          grep -E "AUTO|Noise NK and smux|connection attempt failed|reconnect|KCP tunnel" \
+            artifacts/slowdns.log > artifacts/slowdns-key-events.txt || true
+
+          echo "PASS: C slowdns AUTO established Noise NK/smux, authenticated SSH, and transferred data through SOCKS5."
+          cat artifacts/dns-qtype-counts.txt
+          cat artifacts/slowdns-key-events.txt
+
+      - name: Upload sanitized account-test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slowdns-account-c-auto-\${{ github.run_id }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
