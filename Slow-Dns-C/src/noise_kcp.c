@@ -51,8 +51,13 @@ int sd_noise_kcp_write(sd_noise_kcp *conn, const void *buf, size_t len) {
 uint32_t sd_noise_kcp_conv(const sd_noise_kcp *conn) {
     return conn && conn->tunnel ? sd_kcp_tunnel_conv(conn->tunnel) : 0;
 }
+void sd_noise_kcp_shutdown(sd_noise_kcp *conn) {
+    if (conn && conn->tunnel) sd_kcp_tunnel_shutdown(conn->tunnel);
+}
+
 void sd_noise_kcp_close(sd_noise_kcp *conn) {
     if (!conn) return;
+    sd_noise_kcp_shutdown(conn);
     if (conn->noise_ready) sd_noise_clear(&conn->noise);
     if (conn->tunnel) sd_kcp_tunnel_close(conn->tunnel);
     memset(conn, 0, sizeof(*conn));
