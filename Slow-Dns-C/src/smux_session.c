@@ -6,6 +6,7 @@
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -82,7 +83,11 @@ static int send_frame(sd_smux_session *s, uint8_t command,
     rc = atomic_load(&s->stop) ? -1 :
          sd_noise_kcp_write(s->transport, wire, SD_SMUX_HEADER_SIZE + len);
     pthread_mutex_unlock(&s->tx_lock);
-    if (rc) mark_failed(s);
+    if (rc) {
+        fprintf(stderr, "smux tx: frame cmd=%u len=%zu failed\\n",
+                (unsigned)command, len);
+        mark_failed(s);
+    }
     return rc;
 }
 static int reserve_buffer(sd_smux_session *s, size_t need) {
@@ -180,27 +185,46 @@ static void *rx_worker(void *arg) {
         uint32_t sid;
         int rc;
         if (noise_read_exact(s, h, sizeof(h))) {
-            if (!atomic_load(&s->stop)) mark_failed(s);
+            if (!atomic_load(&s->stop)) {
+                fprintf(stderr, "smux rx: transport read failed\\n");
+                mark_failed(s);
+            }
             break;
         }
-        if (h[0] != SD_SMUX_VERSION) { mark_failed(s); break; }
+        if (h[0] != SD_SMUX_VERSION) {
+            fprintf(stderr, "smux rx: invalid version=%u\\n", (unsigned)h[0]);
+            mark_failed(s);
+            break;
+        }
         cmd = h[1]; len = le16(h + 2); sid = le32(h + 4);
         if (cmd > SD_SMUX_CMD_UPD || len > SMUX_FRAME_MAX ||
             ((cmd == SD_SMUX_CMD_SYN || cmd == SD_SMUX_CMD_FIN || cmd == SD_SMUX_CMD_NOP) && len != 0) ||
             (cmd == SD_SMUX_CMD_UPD && len != SD_SMUX_UPD_SIZE)) {
-            mark_failed(s); break;
+            fprintf(stderr, "smux rx: invalid frame cmd=%u sid=%u len=%u\\n",
+                    (unsigned)cmd, sid, (unsigned)len);
+            mark_failed(s);
+            break;
         }
         if (len) {
             payload = malloc(len);
             if (!payload || noise_read_exact(s, payload, len)) {
                 free(payload);
-                if (!atomic_load(&s->stop)) mark_failed(s);
+                if (!atomic_load(&s->stop)) {
+                    fprintf(stderr, "smux rx: payload read failed cmd=%u sid=%u len=%u\\n",
+                            (unsigned)cmd, sid, (unsigned)len);
+                    mark_failed(s);
+                }
                 break;
             }
         }
         rc = handle_frame(s, cmd, sid, payload, len);
         free(payload);
-        if (rc) { mark_failed(s); break; }
+        if (rc) {
+            fprintf(stderr, "smux rx: rejected frame cmd=%u sid=%u len=%u\\n",
+                    (unsigned)cmd, sid, (unsigned)len);
+            mark_failed(s);
+            break;
+        }
     }
     return NULL;
 }
