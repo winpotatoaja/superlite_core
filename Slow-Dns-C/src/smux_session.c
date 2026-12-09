@@ -57,6 +57,7 @@ struct sd_smux_session {
     uint32_t next_server_stream_id;
     size_t stream_count;
     size_t buffered_bytes;
+    size_t buffer_capacity_total;
     struct sd_smux_stream *streams;
     struct sd_smux_stream *default_stream;
     int tx_active;
@@ -184,7 +185,7 @@ static struct sd_smux_stream *new_stream_locked(sd_smux_session *s,
     return st;
 }
 
-static int reserve_buffer(sd_smux_stream *st, size_t need) {
+static int reserve_buffer(sd_smux_session *s, sd_smux_stream *st, size_t need) {
     size_t cap = st->buffer_capacity ? st->buffer_capacity : 65536u;
     uint8_t *next;
     size_t first;
@@ -198,6 +199,11 @@ static int reserve_buffer(sd_smux_stream *st, size_t need) {
     }
     if (cap < need) return -1;
     if (cap == st->buffer_capacity) return 0;
+    while (cap - st->buffer_capacity >
+               SMUX_SESSION_BUFFER_MAX - s->buffer_capacity_total &&
+           !s->failed && !atomic_load(&s->stop))
+        pthread_cond_wait(&s->changed, &s->lock);
+    if (s->failed || atomic_load(&s->stop)) return -1;
     next = malloc(cap);
     if (!next) return -1;
     if (st->buffer_length) {
@@ -208,16 +214,18 @@ static int reserve_buffer(sd_smux_stream *st, size_t need) {
             memcpy(next + first, st->buffer, st->buffer_length - first);
     }
     free(st->buffer);
+    s->buffer_capacity_total += cap - st->buffer_capacity;
     st->buffer = next;
     st->buffer_capacity = cap;
     st->buffer_head = 0;
     return 0;
 }
-static int append_buffer(sd_smux_stream *st, const uint8_t *data, size_t len) {
+static int append_buffer(sd_smux_session *s, sd_smux_stream *st,
+                         const uint8_t *data, size_t len) {
     size_t tail, first;
     if (len == 0) return 0;
     if (len > SMUX_STREAM_BUFFER_MAX - st->buffer_length ||
-        reserve_buffer(st, st->buffer_length + len))
+        reserve_buffer(s, st, st->buffer_length + len))
         return -1;
     tail = (st->buffer_head + st->buffer_length) % st->buffer_capacity;
     first = st->buffer_capacity - tail;
@@ -227,7 +235,8 @@ static int append_buffer(sd_smux_stream *st, const uint8_t *data, size_t len) {
     st->buffer_length += len;
     return 0;
 }
-static size_t take_buffer(sd_smux_stream *st, uint8_t *out, size_t cap) {
+static size_t take_buffer(sd_smux_session *s, sd_smux_stream *st,
+                          uint8_t *out, size_t cap) {
     size_t n, first;
     if (!st->buffer_length) return 0;
     n = st->buffer_length < cap ? st->buffer_length : cap;
@@ -237,7 +246,17 @@ static size_t take_buffer(sd_smux_stream *st, uint8_t *out, size_t cap) {
     if (n > first) memcpy(out + first, st->buffer, n - first);
     st->buffer_head = (st->buffer_head + n) % st->buffer_capacity;
     st->buffer_length -= n;
-    if (!st->buffer_length) st->buffer_head = 0;
+    if (!st->buffer_length) {
+        st->buffer_head = 0;
+        if (st->buffer_capacity <= s->buffer_capacity_total)
+            s->buffer_capacity_total -= st->buffer_capacity;
+        else
+            s->buffer_capacity_total = 0;
+        free(st->buffer);
+        st->buffer = NULL;
+        st->buffer_capacity = 0;
+        pthread_cond_broadcast(&s->changed);
+    }
     return n;
 }
 
@@ -274,7 +293,7 @@ static int handle_frame(sd_smux_session *s, uint8_t cmd,
                     pthread_cond_wait(&s->changed, &s->lock);
                 if (s->failed || atomic_load(&s->stop)) {
                     rc = -1;
-                } else if (append_buffer(st, payload, len)) {
+                } else if (append_buffer(s, st, payload, len)) {
                     rc = -1;
                 } else {
                     st->num_received += (uint32_t)len;
@@ -598,7 +617,7 @@ ssize_t sd_smux_stream_read(sd_smux_stream *st, void *buffer,
     }
     {
         uint32_t before = st->num_read;
-        n = take_buffer(st, buffer, capacity);
+        n = take_buffer(s, st, buffer, capacity);
         st->num_read += (uint32_t)n;
         st->consumed_since_update += (uint32_t)n;
         s->buffered_bytes -= n;
