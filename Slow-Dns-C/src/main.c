@@ -65,7 +65,7 @@ static int write_connected_status(const char *path, uint32_t conv) {
     int n;
 
     if (!path || !*path) return 0;
-    n = snprintf(line, sizeof(line), "%ld %08x\\n", (long)getpid(), conv);
+    n = snprintf(line, sizeof(line), "%ld %08x\n", (long)getpid(), conv);
     if (n <= 0 || (size_t)n >= sizeof(line)) {
         errno = EOVERFLOW;
         return -1;
