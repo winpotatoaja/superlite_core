@@ -12,7 +12,7 @@ import (
     dnsttdns "www.bamsoftware.com/git/dnstt.git/dns"
     dnoise "www.bamsoftware.com/git/dnstt.git/noise"
 )
-const zone = "ns-ten.duduls.my.id"
+const zone = "ns.test.example.com"
 type dnsToken struct { request *dnsttdns.Message; peer *net.UDPAddr }
 type kcpDatagram struct { data []byte; peer *net.UDPAddr }
 type dnsKCPPacketConn struct {
