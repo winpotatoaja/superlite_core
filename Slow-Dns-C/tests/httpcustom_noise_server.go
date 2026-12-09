@@ -45,6 +45,7 @@ func (c *dnsKCPPacketConn) SetWriteDeadline(t time.Time) error { return c.conn.S
 func (c *dnsKCPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
     select {
     case item := <-c.incoming:
+        fmt.Printf("Go KCP RX from PacketConn: %d bytes\\n", len(item.data))
         if len(item.data) > len(p) { return 0, nil, io.ErrShortBuffer }
         return copy(p, item.data), item.peer, nil
     case <-c.closed: return 0, nil, net.ErrClosed
@@ -53,6 +54,7 @@ func (c *dnsKCPPacketConn) ReadFrom(p []byte) (int, net.Addr, error) {
 func (c *dnsKCPPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
     var token dnsToken
     select { case token = <-c.tokens: case <-c.closed: return 0, net.ErrClosed }
+    fmt.Printf("Go KCP TX via DNS: %d bytes, token peer=%s\\n", len(p), token.peer)
     if addr != nil && token.peer.String() != addr.String() {
         return 0, fmt.Errorf("DNS token peer %s does not match KCP destination %s", token.peer, addr)
     }
@@ -90,8 +92,10 @@ func (c *dnsKCPPacketConn) readDNS() {
         frame, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(string(carrier)))
         if err != nil || len(frame) < 9 { continue }
         token := dnsToken{request: &request, peer: peer}
+        marker := frame[8]
+        fmt.Printf("Go DNS query marker=0x%02x frame=%d peer=%s\\n", marker, len(frame), peer)
         select { case c.tokens <- token: case <-c.closed: return; default: continue }
-        if frame[8] != 0xE3 { continue }
+        if marker != 0xE3 { continue }
         if len(frame) < 13 { continue }
         packetLen := int(frame[12])
         if packetLen <= 0 || packetLen > len(frame)-13 { continue }
@@ -118,13 +122,21 @@ func main() {
     defer sess.Close()
     sess.SetStreamMode(true); sess.SetNoDelay(1, 20, 2, 1); sess.SetACKNoDelay(true); sess.SetWriteDelay(false); sess.SetWindowSize(512, 512)
     if !sess.SetMtu(130) { panic("KCP MTU 130 rejected") }
+    fmt.Println("Go KCP session accepted")
     rw, err := dnoise.NewServer(sess, priv); if err != nil { panic(err) }
-    if _, err := rw.Write([]byte("server-ready")); err != nil { panic(err) }
+    fmt.Println("Go Noise NK handshake complete")
+    if n, err := rw.Write([]byte("server-ready")); err != nil || n != len("server-ready") { panic(fmt.Sprintf("server-ready write n=%d err=%v", n, err)) }
+    fmt.Println("Go server-ready written")
     hello := make([]byte, len("client-hello"))
     if _, err := io.ReadFull(rw, hello); err != nil { panic(err) }
     if string(hello) != "client-hello" { panic("invalid client hello") }
-    if _, err := rw.Write([]byte("server-done")); err != nil { panic(err) }
+    fmt.Println("Go client-hello received")
+    if n, err := rw.Write([]byte("server-done")); err != nil || n != len("server-done") { panic(fmt.Sprintf("server-done write n=%d err=%v", n, err)) }
+    fmt.Println("Go server-done written")
     ack := make([]byte, len("client-ack"))
     if _, err := io.ReadFull(rw, ack); err != nil { panic(err) }
     if string(ack) != "client-ack" { panic("invalid client ack") }
+    fmt.Println("Go client-ack received")
+    if n, err := rw.Write([]byte("server-final")); err != nil || n != len("server-final") { panic(fmt.Sprintf("server-final write n=%d err=%v", n, err)) }
+    fmt.Println("Go server-final written")
 }
