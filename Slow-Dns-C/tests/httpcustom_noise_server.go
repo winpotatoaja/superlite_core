@@ -112,7 +112,7 @@ func main() {
     addr, err := net.ResolveUDPAddr("udp4", "127.0.0.1:0"); if err != nil { panic(err) }
     udp, err := net.ListenUDP("udp4", addr); if err != nil { panic(err) }
     packetConn := newDNSKCPPacketConn(udp); defer packetConn.Close()
-    fmt.Printf("READY %s %x\\n", udp.LocalAddr().String(), pub)
+    fmt.Printf("READY %s %x\n", udp.LocalAddr().String(), pub)
     peer := <-packetConn.firstPeer
     sess, err := kcp.NewConn3(0x12345678, peer, nil, 0, 0, packetConn); if err != nil { panic(err) }
     defer sess.Close()
