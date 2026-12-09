@@ -10,7 +10,9 @@ The Go client under \`../Slow-Dns\` remains the production reference and fallbac
 - NS transport MTU derived from the configured domain. For \`ns-ten.duduls.my.id\`, the calculated MTU is 130 bytes.
 - KCP C source pinned to skywind3000/kcp commit \`7346e366f1928dd727ecbb53253454fdaecaebb7\`, with stream mode and immediate ACK flush matching the current native Go profile.
 - Noise_NK_25519_ChaChaPoly_BLAKE2s C client and encrypted stream, verified against the Go Noise server.
-- smux v2 frame codec and stream window update primitives, verified against \`github.com/xtaci/smux v1.5.58\`.
+- smux v2 C session verified against `github.com/xtaci/smux v1.5.58`: odd client IDs, even server IDs, ordered accept, per-stream flow control, FIN half-close lifecycle, and 10-second NOP keepalive.
+- Shared receive memory is capped at 4 MiB; PSH frames are FIFO-scheduled while SYN/FIN/UPD/NOP control frames retain priority and FIFO ordering.
+- C/Go interop covers five concurrent client streams, two server-created streams, and 7.5 MiB of aggregate response data, including shared-buffer backpressure, flow-control and stream cleanup.
 - Unit, cross-language interoperability, AddressSanitizer, and UndefinedBehaviorSanitizer tests.
 
 ## Current KCP profile
