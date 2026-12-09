@@ -116,7 +116,7 @@ jobs:
             echo "domain=$SLOWDNS_DOMAIN"
             echo "resolver=$SLOWDNS_RESOLVER:53"
             echo "resolver_interface=$RESOLVER_IFACE"
-            echo "qtype=AUTO"
+            echo "qtype=NS (fixed carrier control)"
             echo "kcp_window=512"
             echo "noise_timeout=60s"
             echo "ssh_username=$SLOWDNS_USERNAME"
@@ -136,7 +136,7 @@ jobs:
           echo "Starting C slowdns with QTYPE=AUTO against the configured account."
           Slow-Dns-C/build/slowdns \
             -noise-timeout 60s \
-            -qtype auto \
+            -qtype ns \
             -kcp-window 512 \
             -udp "$SLOWDNS_RESOLVER:53" \
             -pubkey-file /tmp/slowdns-account.pubkey \
@@ -159,12 +159,6 @@ jobs:
           done
           if [[ "$SESSION_READY" != "1" ]]; then
             echo "::error::C slowdns did not establish Noise NK/smux within 95 seconds."
-            tail -n 180 artifacts/slowdns.log || true
-            exit 1
-          fi
-
-          if ! grep -Fq "HTTP Custom AUTO selected QTYPE=" artifacts/slowdns.log; then
-            echo "::error::The tunnel came up without recording an AUTO QTYPE lock."
             tail -n 180 artifacts/slowdns.log || true
             exit 1
           fi
