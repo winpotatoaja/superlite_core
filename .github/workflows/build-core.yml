@@ -189,7 +189,7 @@ jobs:
 
           for source in \
             Slow-Dns/go.mod \
-            Slow-Dns/dnstt-client/main.go \
+            Slow-Dns/slowdns/main.go \
             Slow-Dns-C/openwrt/Makefile \
             Slow-Dns-C/src/main.c \
             Slow-Dns-C/src/noise_kcp.c \
@@ -431,7 +431,7 @@ jobs:
           mkdir -p "$(dirname "$BIN")"
           GOOS=linux GOARCH="$GOARCH" GOMIPS="$GOMIPS" GOARM="$GOARM" GO386="$GO386" \
             CGO_ENABLED=0 go build -trimpath -buildvcs=false -ldflags="-s -w" \
-            -o "$BIN" ./dnstt-client
+            -o "$BIN" ./slowdns
           test -s "$BIN"
           chmod 0755 "$BIN"
           file "$BIN"
