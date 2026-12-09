@@ -584,7 +584,10 @@ static int run_session(sd_smux_session *session, int listener) {
     sd_smux_session_shutdown(session);
     wait_active_clients(&app);
     pthread_cond_destroy(&app.workers_changed);
-    pthread_mutex_destroy(&app.wor
+    pthread_mutex_destroy(&app.workers_lock);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     const char *resolver, *pubkey_hex, *pubkey_file, *qtype, *domain, *local_addr;
     uint8_t pubkey[32];
