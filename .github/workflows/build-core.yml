@@ -170,7 +170,7 @@ jobs:
         with:
           ref: ${{ github.ref_name }}
 
-      - name: Validate core, SlowDNS, and BadVPN source
+      - name: Validate core, SlowDNS C, and BadVPN source
         shell: bash
         run: |
           set -euo pipefail
@@ -180,23 +180,46 @@ jobs:
             io_worker_completion_tracker.c io_worker_completion_tracker.h \
             io_worker_pool.c io_worker_pool.h libssh2_diag.h spsc_rb.h \
             tls_engine.c tls_engine.h; do
-            test -s "SSH-Core/$source"
+            if [[ ! -s "SSH-Core/$source" ]]; then
+              echo "::error::Missing SSH-Core/$source"
+              exit 1
+            fi
           done
-          test -s Slow-Dns/go.mod
-          test -s Slow-Dns/dnstt-client/main.go
-          test -s Slow-Dns-C/openwrt/Makefile
-          test -s Slow-Dns-C/src/main.c
-          test -s Slow-Dns-C/src/noise_kcp.c
-          test -s BadVpn/Makefile
-          test -s SSH-Core/tools/prepare-libssh2.sh
-          test -s UDP-Custom/scripts/build-openwrt-matrix.sh
-          test -s UDP-Custom/src/quic_transport.c
-          test -s UDP-Custom/cmd/udpc-hysteria-socks5/main.c
-          bash -n UDP-Custom/scripts/build-openwrt-matrix.sh
-          sh -n SSH-Core/tools/prepare-libssh2.sh
-          python3 -m py_compile SSH-Core/tools/libssh2/patches/*.py
-          echo "PASS: SSH core, DNSTT client, BadVPN, and libssh2 patch sources found."
+          echo "PASS: SSH-Core source files"
 
+          for source in \
+            Slow-Dns/go.mod \
+            Slow-Dns/dnstt-client/main.go \
+            Slow-Dns-C/openwrt/Makefile \
+            Slow-Dns-C/src/main.c \
+            Slow-Dns-C/src/noise_kcp.c \
+            BadVpn/Makefile \
+            SSH-Core/tools/prepare-libssh2.sh \
+            UDP-Custom/scripts/build-openwrt-matrix.sh \
+            UDP-Custom/src/quic_transport.c \
+            UDP-Custom/cmd/udpc-hysteria-socks5/main.c; do
+            if [[ ! -s "$source" ]]; then
+              echo "::error::Missing source: $source"
+              exit 1
+            fi
+          done
+          echo "PASS: SlowDNS Go/C, BadVPN, libssh2 and UDP-Custom source files"
+
+          if ! bash -n UDP-Custom/scripts/build-openwrt-matrix.sh; then
+            echo "::error::UDP-Custom build script syntax failed"
+            exit 1
+          fi
+          echo "PASS: UDP-Custom bash syntax"
+          if ! sh -n SSH-Core/tools/prepare-libssh2.sh; then
+            echo "::error::libssh2 prepare script syntax failed"
+            exit 1
+          fi
+          echo "PASS: libssh2 shell syntax"
+          if ! python3 -m py_compile SSH-Core/tools/libssh2/patches/*.py; then
+            echo "::error::libssh2 Python patch syntax failed"
+            exit 1
+          fi
+          echo "PASS: libssh2 Python patch syntax"
       - name: Install build dependencies
         shell: bash
         run: |
