@@ -44,4 +44,6 @@ grep -Fq -- '-kcp-window 512' "$SUPERVISOR"
 grep -Fq '$(PKG_BUILD_DIR)/src/blake2s.c' 'Slow-Dns-C/openwrt/Makefile'
 ! grep -Fq 'EVP_blake2s256' 'Slow-Dns-C/src/noise.c'
 grep -Fq 'PKG_RELEASE:=2' 'Slow-Dns-C/openwrt/Makefile'
+! grep -R -Fq 'ns-ten.duduls.my.id' Slow-Dns-C/src Slow-Dns-C/README.md
+grep -Fq 'ns.test.example.com' 'Slow-Dns-C/tests/test_httpcustom.c'
 echo "SlowDNS OpenWrt UCI/procd integration checks: PASS"
