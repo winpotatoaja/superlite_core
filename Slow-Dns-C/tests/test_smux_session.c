@@ -10,7 +10,7 @@
 #include <string.h>
 #include <time.h>
 
-#define STREAM_COUNT 3u
+#define STREAM_COUNT 5u
 #define REQUEST_SIZE ((size_t)(1u << 20) + 123u)
 #define RESPONSE_SIZE ((size_t)(3u << 19) + 77u)
 #define READ_CHUNK 4093u
@@ -178,7 +178,7 @@ int main(int argc, char **argv) {
     }
 
     /*
-     * CloseWrite races with all three large writes. Each FIN must remain behind
+     * CloseWrite races with all five large writes. Each FIN must remain behind
      * every PSH on its own stream, while other streams continue making progress.
      */
     sleep_millis(50);
@@ -197,9 +197,11 @@ int main(int argc, char **argv) {
     }
 
     /*
-     * The peer sends 4.5 MiB in total. Readers run concurrently so the shared
+     * The peer sends 7.5 MiB in total. Readers run concurrently so the shared
      * 4 MiB receive budget is released fairly while the RX worker is backpressured.
      */
+    /* Let the peer queue responses before consumers release shared RX memory. */
+    sleep_millis(100);
     for (i = 0; i < STREAM_COUNT; ++i) {
         read_jobs[i].stream = streams[i];
         read_jobs[i].length = RESPONSE_SIZE;
