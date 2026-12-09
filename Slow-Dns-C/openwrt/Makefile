@@ -33,6 +33,7 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/src/httpcustom.c \
 		$(PKG_BUILD_DIR)/src/httpcustom_udp.c \
 		$(PKG_BUILD_DIR)/src/kcp_tunnel.c \
+		$(PKG_BUILD_DIR)/src/blake2s.c \
 		$(PKG_BUILD_DIR)/src/noise.c \
 		$(PKG_BUILD_DIR)/src/noise_kcp.c \
 		$(PKG_BUILD_DIR)/src/smux_session.c \
