@@ -86,9 +86,11 @@ static size_t nsresp(uint8_t *wire, size_t cap, const char *suffix) {
     rdata_start = offset;
 
     {
-        const char *encoded_labels[] = {encoded};
-        n = nameput(wire + offset, encoded_labels, 1);
-        offset += n;
+        size_t encoded_len = strlen(encoded);
+        assert(encoded_len > 0 && encoded_len <= 63);
+        wire[offset++] = (uint8_t)encoded_len;
+        memcpy(wire + offset, encoded, encoded_len);
+        offset += encoded_len;
     }
 
     snprintf(suffix_copy, sizeof(suffix_copy), "%s", suffix);
