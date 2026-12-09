@@ -106,8 +106,16 @@ int main(int argc, char **argv) {
     /* Read in small pieces to exercise repeated v2 window updates. */
     while (received < TRANSFER_SIZE) {
         size_t j;
+        errno = 0;
         n = sd_smux_session_read(session, buffer, sizeof(buffer), 30000);
-        assert(n > 0);
+        if (n <= 0) {
+            fprintf(stderr,
+                    "smux response read stopped: received=%zu expected=%zu rc=%ld errno=%d\\n",
+                    received, TRANSFER_SIZE, (long)n, errno);
+            sd_smux_session_close(session);
+            free(request);
+            return 1;
+        }
         for (j = 0; j < (size_t)n; ++j)
             assert(buffer[j] == pattern_byte(received + j));
         received += (size_t)n;
