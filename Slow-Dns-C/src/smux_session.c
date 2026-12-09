@@ -65,6 +65,8 @@ struct sd_smux_session {
     struct sd_smux_stream *default_stream;
     int tx_active;
     unsigned int tx_control_waiters;
+    uint64_t tx_next_ticket;
+    uint64_t tx_serving_ticket;
 };
 
 static uint16_t le16(const uint8_t *p) {
@@ -123,6 +125,7 @@ static int send_frame(sd_smux_session *s, uint8_t command, uint32_t sid,
     uint8_t wire[SD_SMUX_HEADER_SIZE + SMUX_FRAME_MAX];
     int is_data = command == SD_SMUX_CMD_PSH;
     int rc;
+    uint64_t ticket = 0;
     if (len > SMUX_FRAME_MAX || (!payload && len)) return -1;
     wire[0] = SD_SMUX_VERSION;
     wire[1] = command;
@@ -131,27 +134,42 @@ static int send_frame(sd_smux_session *s, uint8_t command, uint32_t sid,
     if (len) memcpy(wire + SD_SMUX_HEADER_SIZE, payload, len);
 
     pthread_mutex_lock(&s->tx_lock);
-    if (!is_data) s->tx_control_waiters++;
-    while ((s->tx_active || (is_data && s->tx_control_waiters != 0)) &&
-           !atomic_load(&s->stop))
+    if (is_data) ticket = s->tx_next_ticket++;
+    else s->tx_control_waiters++;
+
+    for (;;) {
+        if (atomic_load(&s->stop)) {
+            if (is_data) {
+                /* Retire canceled data tickets in order during session shutdown. */
+                while (ticket != s->tx_serving_ticket)
+                    pthread_cond_wait(&s->tx_changed, &s->tx_lock);
+                s->tx_serving_ticket++;
+            } else {
+                s->tx_control_waiters--;
+            }
+            pthread_cond_broadcast(&s->tx_changed);
+            pthread_mutex_unlock(&s->tx_lock);
+            return -1;
+        }
+        if (!s->tx_active &&
+            (!is_data || (s->tx_control_waiters == 0 &&
+                          ticket == s->tx_serving_ticket)))
+            break;
         pthread_cond_wait(&s->tx_changed, &s->tx_lock);
-    if (!is_data) s->tx_control_waiters--;
-    if (atomic_load(&s->stop)) {
-        pthread_cond_broadcast(&s->tx_changed);
-        pthread_mutex_unlock(&s->tx_lock);
-        return -1;
     }
+    if (!is_data) s->tx_control_waiters--;
     s->tx_active = 1;
     pthread_mutex_unlock(&s->tx_lock);
 
     rc = sd_noise_kcp_write(s->transport, wire, SD_SMUX_HEADER_SIZE + len);
 
     pthread_mutex_lock(&s->tx_lock);
+    if (is_data) s->tx_serving_ticket++;
     s->tx_active = 0;
     pthread_cond_broadcast(&s->tx_changed);
     pthread_mutex_unlock(&s->tx_lock);
     if (rc) {
-        fprintf(stderr, "smux tx: frame cmd=%u sid=%u len=%zu failed\n",
+        fprintf(stderr, "smux tx: frame cmd=%u sid=%u len=%zu failed\\n",
                 (unsigned)command, (unsigned)sid, len);
         mark_failed(s);
     }
