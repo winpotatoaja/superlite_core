@@ -21,5 +21,6 @@ ssize_t sd_kcp_tunnel_read(sd_kcp_tunnel *tunnel, void *data,
                            size_t capacity, int timeout_ms);
 uint32_t sd_kcp_tunnel_conv(const sd_kcp_tunnel *tunnel);
 int sd_kcp_tunnel_mtu(const sd_kcp_tunnel *tunnel);
+void sd_kcp_tunnel_shutdown(sd_kcp_tunnel *tunnel);
 void sd_kcp_tunnel_close(sd_kcp_tunnel *tunnel);
 #endif
