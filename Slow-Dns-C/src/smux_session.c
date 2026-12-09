@@ -499,17 +499,22 @@ sd_smux_stream *sd_smux_session_accept_stream(sd_smux_session *s,
                                              int timeout_ms) {
     struct timespec deadline;
     struct sd_smux_stream *st;
+    struct sd_smux_stream *it;
     int rc;
     if (!s || timeout_ms < -1) { errno = EINVAL; return NULL; }
     if (timeout_ms >= 0) deadline_from_now(&deadline, timeout_ms);
     pthread_mutex_lock(&s->lock);
     for (;;) {
-        for (st = s->streams; st; st = st->next) {
-            if (!st->local_initiated && !st->accepted) {
-                st->accepted = 1;
-                pthread_mutex_unlock(&s->lock);
-                return st;
-            }
+        st = NULL;
+        for (it = s->streams; it; it = it->next) {
+            if (!it->local_initiated && !it->accepted &&
+                (!st || it->id < st->id))
+                st = it;
+        }
+        if (st) {
+            st->accepted = 1;
+            pthread_mutex_unlock(&s->lock);
+            return st;
         }
         if (s->failed || atomic_load(&s->stop)) {
             pthread_mutex_unlock(&s->lock);
