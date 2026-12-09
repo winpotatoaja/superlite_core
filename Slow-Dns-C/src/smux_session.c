@@ -54,6 +54,7 @@ struct sd_smux_session {
     int failed;
     uint32_t conv;
     uint32_t next_client_stream_id;
+    uint32_t next_server_stream_id;
     size_t stream_count;
     size_t buffered_bytes;
     struct sd_smux_stream *streams;
@@ -248,10 +249,14 @@ static int handle_frame(sd_smux_session *s, uint8_t cmd,
     if (cmd == SD_SMUX_CMD_NOP && sid == 0 && len == 0) {
         /* Keepalive frame. */
     } else if (cmd == SD_SMUX_CMD_SYN && sid != 0 && (sid & 1u) == 0 && len == 0) {
-        if (find_stream_locked(s, sid)) {
+        if (sid != s->next_server_stream_id ||
+            s->next_server_stream_id > UINT32_MAX - 2u ||
+            find_stream_locked(s, sid)) {
             rc = -1;
         } else if (!new_stream_locked(s, sid, 0)) {
             rc = -1;
+        } else {
+            s->next_server_stream_id += 2u;
         }
     } else {
         st = find_stream_locked(s, sid);
@@ -369,6 +374,7 @@ sd_smux_session *sd_smux_session_open(const char *resolver, const char *domain,
     if (!s) return NULL;
     atomic_init(&s->stop, 0);
     s->next_client_stream_id = 1;
+    s->next_server_stream_id = 2;
     s->transport = sd_noise_kcp_open(resolver, domain, pubkey, conv);
     if (!s->transport) goto fail;
     s->conv = sd_noise_kcp_conv(s->transport);
@@ -640,6 +646,38 @@ int sd_smux_stream_close_write(sd_smux_stream *st) {
     rc = send_frame(s, SD_SMUX_CMD_FIN, st->id, NULL, 0);
     pthread_mutex_unlock(&st->write_lock);
     if (rc) { errno = EPIPE; return -1; }
+    return 0;
+}
+
+int sd_smux_stream_close(sd_smux_stream *st) {
+    sd_smux_session *s;
+    struct sd_smux_stream **link;
+    if (!st) { errno = EINVAL; return -1; }
+    s = st->session;
+    pthread_mutex_lock(&st->write_lock);
+    pthread_mutex_lock(&s->lock);
+    if (!st->local_fin || !st->peer_fin || st->buffer_length != 0) {
+        pthread_mutex_unlock(&s->lock);
+        pthread_mutex_unlock(&st->write_lock);
+        errno = EBUSY;
+        return -1;
+    }
+    for (link = &s->streams; *link && *link != st; link = &(*link)->next) { }
+    if (*link != st) {
+        pthread_mutex_unlock(&s->lock);
+        pthread_mutex_unlock(&st->write_lock);
+        errno = ENOENT;
+        return -1;
+    }
+    *link = st->next;
+    if (s->stream_count) s->stream_count--;
+    if (s->default_stream == st) s->default_stream = NULL;
+    pthread_cond_broadcast(&s->changed);
+    pthread_mutex_unlock(&s->lock);
+    pthread_mutex_unlock(&st->write_lock);
+    free(st->buffer);
+    if (st->write_lock_ready) pthread_mutex_destroy(&st->write_lock);
+    free(st);
     return 0;
 }
 
