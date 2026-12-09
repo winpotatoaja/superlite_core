@@ -19,5 +19,8 @@ while [ "$tries" -lt 50 ]; do
 done
 endpoint="$(awk '/^READY / {print $2; exit}' build/httpcustom_dns_echo_server.log)"
 [ -n "$endpoint" ] || { cat build/httpcustom_dns_echo_server.log; exit 1; }
-./build/test_httpcustom_udp "$endpoint"
+if ! ./build/test_httpcustom_udp "$endpoint"; then
+    cat build/httpcustom_dns_echo_server.log
+    exit 1
+fi
 wait "$server_pid"

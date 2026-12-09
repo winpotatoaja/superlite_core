@@ -43,11 +43,18 @@ func main() {
     for {
         n, peer, err := conn.ReadFromUDP(buf)
         if err != nil { panic(err) }
+        fmt.Printf("RX DNS bytes=%d peer=%s\n", n, peer)
         request, err := dnsttdns.MessageFromWireFormat(buf[:n])
-        if err != nil || len(request.Question) != 1 || request.Question[0].Type != 2 {
+        if err != nil {
+            fmt.Printf("DNS parse error: %v\n", err)
+            continue
+        }
+        if len(request.Question) != 1 || request.Question[0].Type != 2 {
+            fmt.Printf("unexpected question count/type: %d\n", len(request.Question))
             continue
         }
         qname := request.Question[0].Name
+        fmt.Printf("QNAME=%s\n", qname.String())
         if len(qname) < 3 { continue }
         zoneLabels := strings.Split(zone, ".")
         if len(qname) <= len(zoneLabels) { continue }
@@ -58,14 +65,21 @@ func main() {
                 break
             }
         }
-        if !matched { continue }
+        if !matched {
+            fmt.Println("QNAME zone suffix mismatch")
+            continue
+        }
 
         var encoded []byte
         for _, label := range qname[:len(qname)-len(zoneLabels)] {
             encoded = append(encoded, label...)
         }
         frame, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(string(encoded)))
-        if err != nil || len(frame) < 9 { continue }
+        if err != nil || len(frame) < 9 {
+            fmt.Printf("HTTP Custom frame decode error=%v frame_len=%d\n", err, len(frame))
+            continue
+        }
+        fmt.Printf("Frame marker=0x%02x len=%d\n", frame[8], len(frame))
 
         response := &dnsttdns.Message{
             ID: request.ID,
@@ -93,6 +107,7 @@ func main() {
 
         wire, err := response.WireFormat()
         if err != nil { panic(err) }
+        fmt.Printf("TX DNS response bytes=%d answers=%d\n", len(wire), len(response.Answer))
         if _, err := conn.WriteToUDP(wire, peer); err != nil { panic(err) }
     }
 }

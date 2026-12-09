@@ -33,7 +33,10 @@ int main(int argc, char **argv) {
     assert(dns != NULL);
     assert(sd_hc_dns_send(dns, packet, sizeof(packet)) == 0);
     rc = sd_hc_dns_recv(dns, echoed, sizeof(echoed), &echoed_len, 5000);
-    assert(rc == 1);
+    if (rc != 1) {
+        fprintf(stderr, "HTTP Custom UDP receive returned rc=%d len=%zu\n", rc, echoed_len);
+        return 1;
+    }
     assert(echoed_len == sizeof(packet));
     assert(memcmp(echoed, packet, sizeof(packet)) == 0);
 
