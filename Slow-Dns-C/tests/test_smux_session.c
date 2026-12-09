@@ -77,7 +77,11 @@ static void *reader_main(void *arg) {
         received += (size_t)n;
     }
     if (sd_smux_stream_read(job->stream, buffer, sizeof(buffer), 30000) != 0) {
-        fprintf(stderr, "stream %zu did not deliver EOF\n", job->stream_index);
+        fprintf(stderr, "stream %zu did not deliver EOF\\n", job->stream_index);
+        job->result = -1;
+    } else if (sd_smux_stream_close(job->stream) != 0) {
+        fprintf(stderr, "stream %zu close failed: errno=%d\\n",
+                job->stream_index, errno);
         job->result = -1;
     }
     return NULL;
