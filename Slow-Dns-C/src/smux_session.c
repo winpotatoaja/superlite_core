@@ -28,6 +28,7 @@ struct sd_smux_stream {
     int accepted;
     int peer_fin;
     int local_fin;
+    int aborted;
     uint32_t num_written;
     uint32_t peer_consumed;
     uint32_t peer_window;
@@ -318,6 +319,8 @@ static int handle_frame(sd_smux_session *s, uint8_t cmd,
         st = find_stream_locked(s, sid);
         if (!st) {
             /* Frames for an already-closed or unknown stream are discarded. */
+        } else if (st->aborted) {
+            /* Discard late frames after a local TCP bridge has been canceled. */
         } else if (cmd == SD_SMUX_CMD_PSH) {
             int32_t outstanding =
                 (int32_t)(st->num_received - st->num_read);
@@ -608,7 +611,8 @@ ssize_t sd_smux_stream_write(sd_smux_stream *st, const void *buffer,
         pthread_mutex_lock(&s->lock);
         for (;;) {
             int32_t inflight, available;
-            if (s->failed || atomic_load(&s->stop) || st->local_fin) {
+            if (s->failed || atomic_load(&s->stop) || st->local_fin ||
+                st->aborted) {
                 pthread_mutex_unlock(&s->lock);
                 saved_errno = EPIPE;
                 result = sent ? (ssize_t)sent : -1;
@@ -674,6 +678,11 @@ ssize_t sd_smux_stream_read(sd_smux_stream *st, void *buffer,
     if (timeout_ms >= 0) deadline_from_now(&deadline, timeout_ms);
     pthread_mutex_lock(&s->lock);
     for (;;) {
+        if (st->aborted) {
+            pthread_mutex_unlock(&s->lock);
+            errno = ECANCELED;
+            return -1;
+        }
         if (st->buffer_length) break;
         if (st->peer_fin) {
             pthread_mutex_unlock(&s->lock);
@@ -736,7 +745,7 @@ int sd_smux_stream_close_write(sd_smux_stream *st) {
         return 0;
     }
     if ((!st->local_initiated && !st->accepted) ||
-        s->failed || atomic_load(&s->stop)) {
+        s->failed || atomic_load(&s->stop) || st->aborted) {
         pthread_mutex_unlock(&s->lock);
         pthread_mutex_unlock(&st->write_lock);
         errno = EPIPE;
@@ -747,6 +756,26 @@ int sd_smux_stream_close_write(sd_smux_stream *st) {
     rc = send_frame(s, SD_SMUX_CMD_FIN, st->id, NULL, 0);
     pthread_mutex_unlock(&st->write_lock);
     if (rc) { errno = EPIPE; return -1; }
+    return 0;
+}
+
+int sd_smux_stream_cancel(sd_smux_stream *st) {
+    sd_smux_session *s;
+    struct sd_smux_stream *it;
+    int found = 0;
+    if (!st) { errno = EINVAL; return -1; }
+    s = st->session;
+    pthread_mutex_lock(&s->lock);
+    for (it = s->streams; it; it = it->next) {
+        if (it == st) {
+            st->aborted = 1;
+            found = 1;
+            break;
+        }
+    }
+    pthread_cond_broadcast(&s->changed);
+    pthread_mutex_unlock(&s->lock);
+    if (!found) { errno = ENOENT; return -1; }
     return 0;
 }
 
