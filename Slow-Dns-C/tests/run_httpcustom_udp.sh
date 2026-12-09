@@ -23,4 +23,5 @@ if ! ./build/test_httpcustom_udp "$endpoint"; then
     cat build/httpcustom_dns_echo_server.log
     exit 1
 fi
-wait "$server_pid"
+kill "$server_pid" 2>/dev/null || true
+wait "$server_pid" 2>/dev/null || true
