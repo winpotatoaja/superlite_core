@@ -4,6 +4,7 @@
 #include "httpcustom_udp.h"
 #include "ikcp.h"
 #include <errno.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
