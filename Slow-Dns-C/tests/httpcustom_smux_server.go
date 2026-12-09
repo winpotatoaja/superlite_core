@@ -162,3 +162,4 @@ func main() {
     }
     if err := stream.CloseWrite(); err != nil { panic(err) }
     if _, err := io.Copy(io.Discard, stream); err != nil { panic(err) }
+}
