@@ -33,8 +33,8 @@ Slow-Dns-C/build/slowdns -udp 1.1.1.1:53 -pubkey-file server.pub -qtype ns \
 - Each accepted local TCP connection gets one smux v2 stream. TCP EOF is forwarded as smux FIN, and remote FIN becomes TCP write-side EOF.
 - The TCP listener is created once and remains bound while the tunnel reconnects. During an outage, new TCP connections wait in the kernel listen backlog; already-active client streams are closed when their session fails.
 - Failed initial handshakes and disconnected sessions are retried automatically with exponential backoff from 1 to 30 seconds. The backoff resets after a session remains established for at least 30 seconds.
-- Noise NK handshake reads have a 60-second deadline. After connection, KCP dead-link detection marks a session failed when the peer stops acknowledging retransmissions, allowing the supervisor to reconnect.
-- SIGINT/SIGTERM stop retrying and close the listener; established client workers are shut down and joined before session memory is released.
+- Noise NK handshake has a 60-second overall deadline and checks SIGINT/SIGTERM cancellation every 250 ms. After connection, KCP dead-link detection marks a session failed when the peer stops acknowledging retransmissions, allowing the supervisor to reconnect.
+- SIGINT/SIGTERM stop retrying and close the listener. Signals received during the handshake are checked every 250 ms; established client workers are shut down and joined before session memory is released.
 
 ## Current KCP profile
 
