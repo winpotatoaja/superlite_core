@@ -2,13 +2,14 @@ CC ?= cc
 CFLAGS ?= -O2 -std=c11 -Wall -Wextra -Wpedantic
 CPPFLAGS += -Ivendor/kcp
 .PHONY: test clean
-all: build/test_httpcustom build/test_httpcustom_udp build/test_kcp build/test_kcp_interop build/test_noise build/test_smux
+all: build/test_httpcustom build/test_httpcustom_udp build/test_kcp build/test_kcp_interop build/test_kcp_tunnel build/test_noise build/test_smux
 
 test: all
 	./build/test_httpcustom
 	./tests/run_httpcustom_udp.sh
 	./build/test_kcp
 	./tests/run_kcp_interop.sh
+	./tests/run_kcp_tunnel_loopback.sh
 	./tests/run_noise_interop.sh
 	./tests/run_smux_interop.sh
 
@@ -20,6 +21,8 @@ build/test_kcp_interop: vendor/kcp/ikcp.c vendor/kcp/ikcp.h tests/test_kcp_inter
 	$(CC) $(CPPFLAGS) $(CFLAGS) vendor/kcp/ikcp.c tests/test_kcp_interop.c -o $@
 build/test_httpcustom_udp: src/httpcustom.c src/httpcustom_udp.c tests/test_httpcustom_udp.c include/httpcustom.h include/httpcustom_udp.h | build
 	$(CC) -Iinclude $(CFLAGS) -Werror src/httpcustom.c src/httpcustom_udp.c tests/test_httpcustom_udp.c -lpthread -o $@
+build/test_kcp_tunnel: src/httpcustom.c src/httpcustom_udp.c src/kcp_tunnel.c vendor/kcp/ikcp.c tests/test_kcp_tunnel.c include/httpcustom.h include/httpcustom_udp.h include/kcp_tunnel.h vendor/kcp/ikcp.h | build
+	$(CC) -Iinclude -Ivendor/kcp $(CFLAGS) -Werror src/httpcustom.c src/httpcustom_udp.c src/kcp_tunnel.c vendor/kcp/ikcp.c tests/test_kcp_tunnel.c -lpthread -o $@
 build/test_noise: src/noise.c tests/test_noise.c include/noise.h | build
 	$(CC) -Iinclude $(CFLAGS) src/noise.c tests/test_noise.c -lcrypto -lpthread -o $@
 build/test_smux: src/smux_v2.c tests/test_smux_v2.c include/smux_v2.h | build
