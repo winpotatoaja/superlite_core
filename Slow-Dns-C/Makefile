@@ -5,7 +5,7 @@ CPPFLAGS += -Ivendor/kcp
 all: build/slowdns build/test_httpcustom build/test_httpcustom_udp build/test_kcp build/test_kcp_interop build/test_kcp_tunnel build/test_noise_kcp build/test_noise build/test_smux build/test_smux_session
 
 test: all
-	./tests/test_cli.sh
+	sh ./tests/test_cli.sh
 	./build/test_httpcustom
 	./tests/run_httpcustom_udp.sh
 	./build/test_kcp
