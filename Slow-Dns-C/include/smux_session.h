@@ -27,6 +27,8 @@ ssize_t sd_smux_stream_read(sd_smux_stream *stream, void *buffer,
 ssize_t sd_smux_stream_write(sd_smux_stream *stream, const void *buffer,
                              size_t length, int timeout_ms);
 int sd_smux_stream_close_write(sd_smux_stream *stream);
+/* Releases a stream after local FIN, peer FIN, and all received data are drained. */
+int sd_smux_stream_close(sd_smux_stream *stream);
 
 /* Compatibility wrappers for the original single-stream API. */
 int sd_smux_session_open_stream(sd_smux_session *session);
