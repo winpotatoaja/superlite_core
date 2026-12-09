@@ -305,14 +305,20 @@ int sd_kcp_tunnel_mtu(const sd_kcp_tunnel *t) {
     return t ? t->mtu : 0;
 }
 
-void sd_kcp_tunnel_close(sd_kcp_tunnel *t) {
+void sd_kcp_tunnel_shutdown(sd_kcp_tunnel *t) {
     if (!t) return;
     atomic_store(&t->stop, 1);
     if (t->lock_ready) {
         pthread_mutex_lock(&t->lock);
+        t->failed = 1;
         pthread_cond_broadcast(&t->changed);
         pthread_mutex_unlock(&t->lock);
     }
+}
+
+void sd_kcp_tunnel_close(sd_kcp_tunnel *t) {
+    if (!t) return;
+    sd_kcp_tunnel_shutdown(t);
     if (t->rx_started) pthread_join(t->rx_thread, NULL);
     if (t->timer_started) pthread_join(t->timer_thread, NULL);
     if (t->kcp) ikcp_release(t->kcp);
