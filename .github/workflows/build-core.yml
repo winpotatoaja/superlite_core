@@ -195,6 +195,7 @@ jobs:
             Slow-Dns-C/src/noise_kcp.c \
             BadVpn/Makefile \
             SSH-Core/tools/prepare-libssh2.sh \
+            SSH-Core/openwrt/Makefile \
             UDP-Custom/scripts/build-openwrt-matrix.sh \
             UDP-Custom/src/quic_transport.c \
             UDP-Custom/cmd/udpc-hysteria-socks5/main.c; do
@@ -324,7 +325,7 @@ jobs:
           cp -a "$GITHUB_WORKSPACE/Slow-Dns-C/vendor" package/slowdns-c/vendor
           rm -rf package/passwall-ssh-core
           mkdir -p package/passwall-ssh-core/src
-          cp "$GITHUB_WORKSPACE/Makefile" package/passwall-ssh-core/Makefile
+          cp "$GITHUB_WORKSPACE/SSH-Core/openwrt/Makefile" package/passwall-ssh-core/Makefile
           find "$GITHUB_WORKSPACE/SSH-Core" -maxdepth 1 -type f -name '*.c' -exec cp -t package/passwall-ssh-core/src/ {} +
           find "$GITHUB_WORKSPACE/SSH-Core" -maxdepth 1 -type f -name '*.h' -exec cp -t package/passwall-ssh-core/src/ {} +
 
