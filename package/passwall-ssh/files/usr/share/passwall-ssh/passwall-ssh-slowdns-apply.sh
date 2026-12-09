@@ -116,7 +116,7 @@ main() {
             ;;
     esac
 
-if [ "$DNS_ENGINE" = "c" ] && [ "$DNS_QTYPE" != "ns" ]; then
+    if [ "$DNS_ENGINE" = "c" ] && [ "$DNS_QTYPE" != "ns" ]; then
         log_error "The experimental C core currently supports NS QTYPE only. Select NS or switch to Go."
         return 1
     fi
