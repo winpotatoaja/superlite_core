@@ -16,11 +16,15 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 #define BRIDGE_BUFFER_SIZE 16384u
 #define LISTEN_BACKLOG 128
 #define SESSION_CHECK_INTERVAL_MS 500
+#define RECONNECT_INITIAL_DELAY_SEC 1u
+#define RECONNECT_MAX_DELAY_SEC 30u
+#define SESSION_STABLE_RESET_MS 30000u
 
 typedef struct app_state app_state;
 typedef struct client_worker client_worker;
@@ -46,6 +50,31 @@ static volatile sig_atomic_t stop_requested = 0;
 static void on_signal(int signo) {
     (void)signo;
     stop_requested = 1;
+}
+
+static uint64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static unsigned next_reconnect_delay(unsigned current) {
+    if (current >= RECONNECT_MAX_DELAY_SEC / 2u)
+        return RECONNECT_MAX_DELAY_SEC;
+    current *= 2u;
+    return current > RECONNECT_MAX_DELAY_SEC
+        ? RECONNECT_MAX_DELAY_SEC : current;
+}
+
+static int wait_reconnect_delay(unsigned seconds) {
+    struct timespec request, remaining;
+    request.tv_sec = (time_t)seconds;
+    request.tv_nsec = 0;
+    while (!stop_requested && nanosleep(&request, &remaining) != 0) {
+        if (errno != EINTR) return -1;
+        request = remaining;
+    }
+    return stop_requested ? 0 : 1;
 }
 
 static void usage(FILE *out, const char *program) {
@@ -447,10 +476,10 @@ static void wait_active_clients(app_state *app) {
     pthread_mutex_unlock(&app->workers_lock);
 }
 
-static int run_listener(sd_smux_session *session, const char *local_addr) {
+static int run_session(sd_smux_session *session, int listener) {
     app_state app;
-    int listener = -1;
-    int rc = -1;
+    int rc = 1;
+
     memset(&app, 0, sizeof(app));
     app.session = session;
     if (pthread_mutex_init(&app.workers_lock, NULL) != 0) return -1;
@@ -459,11 +488,6 @@ static int run_listener(sd_smux_session *session, const char *local_addr) {
         return -1;
     }
 
-    listener = open_tcp_listener(local_addr);
-    if (listener < 0) goto done;
-    fprintf(stderr, "local TCP listener ready at %s\n", local_addr);
-
-    rc = 0;
     while (!stop_requested && !sd_smux_session_is_closed(session)) {
         struct pollfd pfd;
         int poll_rc;
@@ -486,6 +510,7 @@ static int run_listener(sd_smux_session *session, const char *local_addr) {
             }
             continue;
         }
+
         {
             int fd = accept(listener, NULL, NULL);
             client_worker *worker;
@@ -500,15 +525,22 @@ static int run_listener(sd_smux_session *session, const char *local_addr) {
             }
             if (sd_smux_session_is_closed(session)) {
                 close(fd);
+                rc = 1;
                 break;
             }
+
             {
                 sd_smux_stream *stream =
                     sd_smux_session_open_stream_ex(session);
                 if (!stream) {
-                    fprintf(stderr, "cannot open smux stream: %s\n",
-                            strerror(errno));
+                    int saved = errno;
                     close(fd);
+                    if (sd_smux_session_is_closed(session)) {
+                        rc = 1;
+                        break;
+                    }
+                    fprintf(stderr, "cannot open smux stream: %s\n",
+                            strerror(saved));
                     continue;
                 }
                 worker = calloc(1, sizeof(*worker));
@@ -540,26 +572,25 @@ static int run_listener(sd_smux_session *session, const char *local_addr) {
         }
     }
 
-    if (stop_requested) fprintf(stderr, "shutdown requested\n");
-    else if (sd_smux_session_is_closed(session))
-        fprintf(stderr, "smux session closed; local listener is stopping\n");
+    if (stop_requested) {
+        fprintf(stderr, "shutdown requested\n");
+        rc = 0;
+    } else if (sd_smux_session_is_closed(session)) {
+        fprintf(stderr, "smux session closed; reconnect supervisor taking over\n");
+        rc = 1;
+    }
 
-done:
-    if (listener >= 0) close(listener);
     stop_active_clients(&app);
     sd_smux_session_shutdown(session);
     wait_active_clients(&app);
     pthread_cond_destroy(&app.workers_changed);
-    pthread_mutex_destroy(&app.workers_lock);
-    return rc;
-}
-
+    pthread_mutex_destroy(&app.wor
 int main(int argc, char **argv) {
     const char *resolver, *pubkey_hex, *pubkey_file, *qtype, *domain, *local_addr;
     uint8_t pubkey[32];
     uint32_t conv;
-    int parse_rc, mtu;
-    sd_smux_session *session;
+    unsigned reconnect_delay = RECONNECT_INITIAL_DELAY_SEC;
+    int parse_rc, mtu, listener, exit_status = 0;
     struct sigaction action;
 
     parse_rc = parse_options(argc, argv, &resolver, &pubkey_hex, &pubkey_file,
@@ -591,11 +622,6 @@ int main(int argc, char **argv) {
         memset(pubkey, 0, sizeof(pubkey));
         return 2;
     }
-    if (random_conv(&conv)) {
-        fprintf(stderr, "cannot generate random KCP conversation ID\n");
-        memset(pubkey, 0, sizeof(pubkey));
-        return 1;
-    }
 
     memset(&action, 0, sizeof(action));
     action.sa_handler = on_signal;
@@ -604,19 +630,71 @@ int main(int argc, char **argv) {
     (void)sigaction(SIGTERM, &action, NULL);
     (void)signal(SIGPIPE, SIG_IGN);
 
-    fprintf(stderr,
-            "starting SlowDNS C: resolver=%s qtype=NS mtu=%d conv=%08x\n",
-            resolver, mtu, conv);
-    fprintf(stderr, "starting Noise NK handshake\n");
-    session = sd_smux_session_open(resolver, domain, pubkey, conv);
-    memset(pubkey, 0, sizeof(pubkey));
-    if (!session) {
-        fprintf(stderr, "failed to establish HTTP Custom NS / KCP / Noise NK session\n");
+    listener = open_tcp_listener(local_addr);
+    if (listener < 0) {
+        memset(pubkey, 0, sizeof(pubkey));
         return 1;
     }
-    fprintf(stderr, "Noise NK and smux v2 session ready\n");
+    fprintf(stderr, "local TCP listener ready at %s\n", local_addr);
+    fprintf(stderr,
+            "starting SlowDNS C supervisor: resolver=%s qtype=NS mtu=%d "
+            "reconnect_backoff=1-30s\n",
+            resolver, mtu);
 
-    parse_rc = run_listener(session, local_addr);
-    sd_smux_session_close(session);
-    return parse_rc == 0 ? 0 : 1;
+    while (!stop_requested) {
+        sd_smux_session *session;
+        uint64_t session_started = 0;
+        int session_rc;
+
+        if (random_conv(&conv)) {
+            fprintf(stderr, "cannot generate random KCP conversation ID\n");
+            session = NULL;
+        } else {
+            fprintf(stderr, "connecting: new KCP conv=%08x\n", conv);
+            fprintf(stderr, "starting Noise NK handshake\n");
+            session = sd_smux_session_open(resolver, domain, pubkey, conv);
+        }
+
+        if (stop_requested) {
+            if (session) sd_smux_session_close(session);
+            break;
+        }
+
+        if (!session) {
+            fprintf(stderr,
+                    "HTTP Custom NS / KCP / Noise NK connection attempt failed\n");
+        } else {
+            session_started = monotonic_ms();
+            fprintf(stderr, "Noise NK and smux v2 session ready (conv=%08x)\n",
+                    sd_smux_session_conv(session));
+
+            session_rc = run_session(session, listener);
+            sd_smux_session_close(session);
+
+            if (session_rc == 0 || stop_requested) break;
+            if (session_rc < 0) {
+                exit_status = 1;
+                break;
+            }
+
+            if (monotonic_ms() - session_started >= SESSION_STABLE_RESET_MS)
+                reconnect_delay = RECONNECT_INITIAL_DELAY_SEC;
+        }
+
+        if (!stop_requested) {
+            fprintf(stderr, "reconnect in %u second%s\n",
+                    reconnect_delay, reconnect_delay == 1 ? "" : "s");
+            if (wait_reconnect_delay(reconnect_delay) < 0) {
+                fprintf(stderr, "reconnect delay failed: %s\n", strerror(errno));
+                exit_status = 1;
+                break;
+            }
+            reconnect_delay = next_reconnect_delay(reconnect_delay);
+        }
+    }
+
+    if (stop_requested) fprintf(stderr, "SlowDNS C stopped\n");
+    close(listener);
+    memset(pubkey, 0, sizeof(pubkey));
+    return exit_status;
 }
