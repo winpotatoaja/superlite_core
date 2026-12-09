@@ -144,12 +144,21 @@ static void *timer_worker(void *arg) {
     while (!atomic_load(&t->stop)) {
         sleep_ms(SD_KCP_TIMER_INTERVAL_MS);
         if (atomic_load(&t->stop)) break;
+        int dead_link = 0;
         pthread_mutex_lock(&t->lock);
         if (!t->failed && !atomic_load(&t->stop)) {
             ikcp_update(t->kcp, monotonic_ms32() - t->start_ms);
+            if (t->kcp->state == (IUINT32)-1) {
+                t->failed = 1;
+                dead_link = 1;
+            }
             pthread_cond_broadcast(&t->changed);
         }
         pthread_mutex_unlock(&t->lock);
+        if (dead_link)
+            fprintf(stderr,
+                    "KCP tunnel: peer did not acknowledge retransmissions; "
+                    "marking session failed\n");
     }
     return NULL;
 }
