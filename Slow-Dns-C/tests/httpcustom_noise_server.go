@@ -11,6 +11,7 @@ import (
     kcp "github.com/xtaci/kcp-go/v5"
     dnsttdns "www.bamsoftware.com/git/dnstt.git/dns"
     dnoise "www.bamsoftware.com/git/dnstt.git/noise"
+    "github.com/xtaci/smux"
 )
 const zone = "ns-ten.duduls.my.id"
 type dnsToken struct { request *dnsttdns.Message; peer *net.UDPAddr }
@@ -125,24 +126,32 @@ func main() {
     sess.SetStreamMode(true); sess.SetNoDelay(1, 20, 2, 1); sess.SetACKNoDelay(true); sess.SetWriteDelay(false); sess.SetWindowSize(512, 512)
     if !sess.SetMtu(130) { panic("KCP MTU 130 rejected") }
     fmt.Println("Go KCP session accepted")
-    rw, err := dnoise.NewServer(sess, priv); if err != nil { panic(err) }
+    rw, err := dnoise.NewServer(sess, priv)
+    if err != nil { panic(err) }
     fmt.Println("Go Noise NK handshake complete")
-    if n, err := rw.Write([]byte("server-ready")); err != nil || n != len("server-ready") { panic(fmt.Sprintf("server-ready write n=%d err=%v", n, err)) }
-    fmt.Println("Go server-ready written")
+
+    cfg := smux.DefaultConfig()
+    cfg.Version = 2
+    cfg.MaxStreamBuffer = 1 << 20
+    sm, err := smux.Server(rw, cfg)
+    if err != nil { panic(err) }
+    defer sm.Close()
+    stream, err := sm.AcceptStream()
+    if err != nil { panic(err) }
+
     hello := make([]byte, len("client-hello"))
-    if _, err := io.ReadFull(rw, hello); err != nil { panic(err) }
-    if string(hello) != "client-hello" { panic("invalid client hello") }
-    fmt.Println("Go client-hello received")
-    if n, err := rw.Write([]byte("server-done")); err != nil || n != len("server-done") { panic(fmt.Sprintf("server-done write n=%d err=%v", n, err)) }
-    fmt.Println("Go server-done written")
+    if _, err := io.ReadFull(stream, hello); err != nil { panic(err) }
+    if string(hello) != "client-hello" { panic("invalid smux client hello") }
+    if n, err := stream.Write([]byte("reply")); err != nil || n != len("reply") {
+        panic(fmt.Sprintf("smux reply write n=%d err=%v", n, err))
+    }
+
     ack := make([]byte, len("client-ack"))
-    if _, err := io.ReadFull(rw, ack); err != nil { panic(err) }
-    if string(ack) != "client-ack" { panic("invalid client ack") }
-    fmt.Println("Go client-ack received")
-    if n, err := rw.Write([]byte("server-final")); err != nil || n != len("server-final") { panic(fmt.Sprintf("server-final write n=%d err=%v", n, err)) }
-    fmt.Println("Go server-final written")
-    finalAck := make([]byte, len("client-final-ack"))
-    if _, err := io.ReadFull(rw, finalAck); err != nil { panic(err) }
-    if string(finalAck) != "client-final-ack" { panic("invalid client final ack") }
-    fmt.Println("Go client-final-ack received")
+    if _, err := io.ReadFull(stream, ack); err != nil { panic(err) }
+    if string(ack) != "client-ack" { panic("invalid smux client ack") }
+    if n, err := stream.Write([]byte("server-final")); err != nil || n != len("server-final") {
+        panic(fmt.Sprintf("smux final write n=%d err=%v", n, err))
+    }
+    if err := stream.CloseWrite(); err != nil { panic(err) }
+    if _, err := io.Copy(io.Discard, stream); err != nil { panic(err) }
 }
