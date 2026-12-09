@@ -52,8 +52,22 @@ jobs:
           umask 077
           mkdir -p artifacts
 
-          if [[ -z "$SLOWDNS_PUBKEY" || ! "$SLOWDNS_PUBKEY" =~ ^[[:xdigit:]]{64}$ ]]; then
-            echo "::error::SLOWDNS_PUBKEY is empty or is not a 64-character hexadecimal Actions Secret."
+          PUBKEY_RAW_LENGTH="${#SLOWDNS_PUBKEY}"
+          PUBKEY_NORMALIZED="$(printf '%s' "$SLOWDNS_PUBKEY" | tr -d '\r\n')"
+          PUBKEY_NORMALIZED_LENGTH="${#PUBKEY_NORMALIZED}"
+          if [[ "$PUBKEY_NORMALIZED" =~ ^[[:xdigit:]]{64}$ ]]; then
+            PUBKEY_HEX_VALID=yes
+          else
+            PUBKEY_HEX_VALID=no
+          fi
+          {
+            echo "pubkey_raw_length=$PUBKEY_RAW_LENGTH"
+            echo "pubkey_crlf_trimmed_length=$PUBKEY_NORMALIZED_LENGTH"
+            echo "pubkey_is_64_hex_digits=$PUBKEY_HEX_VALID"
+          } > artifacts/key-format-diagnostic.txt
+          if [[ "$PUBKEY_HEX_VALID" != "yes" ]]; then
+            cat artifacts/key-format-diagnostic.txt
+            echo "::error::SLOWDNS_PUBKEY does not match the 64-hex-character format expected by both SlowDNS clients."
             exit 1
           fi
           if [[ -z "$SLOWDNS_PASSWORD" ]]; then
@@ -62,9 +76,9 @@ jobs:
           fi
 
           # Keep credentials out of the command line and generated artifacts.
-          printf '%s\n' "$SLOWDNS_PUBKEY" > /tmp/slowdns-account.pubkey
+          printf '%s\n' "$PUBKEY_NORMALIZED" > /tmp/slowdns-account.pubkey
           chmod 600 /tmp/slowdns-account.pubkey
-          unset SLOWDNS_PUBKEY
+          unset SLOWDNS_PUBKEY PUBKEY_NORMALIZED
 
           PCAP="/tmp/slowdns-c-account-test.pcap"
           TCPDUMP_PID=""
