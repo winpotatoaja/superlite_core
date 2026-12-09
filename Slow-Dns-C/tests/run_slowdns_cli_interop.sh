@@ -12,6 +12,7 @@ cleanup() {
         kill "$client_pid" 2>/dev/null || true
         wait "$client_pid" 2>/dev/null || true
     fi
+    rm -f build/slowdns-tunnel.ready
     kill "$server_pid" 2>/dev/null || true
     wait "$server_pid" 2>/dev/null || true
 }
@@ -34,6 +35,7 @@ pubkey="$(printf '%s\n' "$ready" | cut -d' ' -f2)"
 local_port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 
 ./build/slowdns -udp "$endpoint" -pubkey "$pubkey" -qtype ns \
+    -status-file build/slowdns-tunnel.ready \
     ns-ten.duduls.my.id "127.0.0.1:$local_port" \
     > build/slowdns-client.log 2>&1 &
 client_pid=$!
@@ -83,3 +85,4 @@ PY
 
 grep -q 'Noise NK and smux v2 session ready' build/slowdns-client.log
 grep -q 'local TCP listener ready' build/slowdns-client.log
+test -s build/slowdns-tunnel.ready
