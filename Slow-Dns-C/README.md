@@ -17,14 +17,35 @@ The Go client under \`../Slow-Dns\` remains the production reference and fallbac
 - Shared receive memory is capped at 4 MiB; PSH frames are FIFO-scheduled while SYN/FIN/UPD/NOP control frames retain priority and FIFO ordering.
 - C/Go interop covers five concurrent client streams, two server-created streams, and 7.5 MiB of aggregate response data, including shared-buffer backpressure, flow-control and stream cleanup.
 - Unit, cross-language interoperability, AddressSanitizer, and UndefinedBehaviorSanitizer tests.
+## Standalone CLI
+
+Build and run the C client:
+
+```sh
+make -C Slow-Dns-C
+Slow-Dns-C/build/slowdns -udp 1.1.1.1:53 -pubkey-file server.pub -qtype ns \
+  ns-ten.duduls.my.id 127.0.0.1:7000
+```
+
+- `-pubkey` accepts a 64-digit hexadecimal server public key; `-pubkey-file` accepts the same key on one line.
+- The current C DNS transport supports `-qtype ns` only. AUTO/TXT/NULL/CNAME modes are not enabled in this C CLI.
+- KCP currently uses the verified native profile, 512/512 windows and domain-derived NS MTU.
+- Each accepted local TCP connection gets one smux v2 stream. TCP EOF is forwarded as smux FIN, and remote FIN becomes TCP write-side EOF.
+- The listener stops accepting new clients when the smux session fails or the process receives SIGINT/SIGTERM.
+
 ## Current KCP profile
 
 No-delay 1, interval 20 ms, fast-resend 2, no congestion window, stream mode, 512 send/receive windows, ACK no-delay enabled, and MTU derived from the domain's DNS wire-name capacity.
 
-## Still to port before a usable C client
+## Verified TCP/CLI coverage
 
-- TCP listener/local forwarding and command-line compatibility with the Go client.
-- Long-lived session supervision, reconnect/restart behavior and signal handling.
-- OpenWrt package/UCI/procd integration and production binary selection.
+- CLI help and argument validation, hex public-key parsing, QTYPE restriction and invalid DNS-zone checks.
+- C CLI against a Go HTTP Custom NS + KCP + Noise NK + smux v2 echo peer.
+- 400,123-byte TCP echo through the full C tunnel, with TCP half-close and response-to-EOF validation.
+- The C binary is built by the test workflow; the OpenWrt workflow also runs protocol, TCP echo, ASan and UBSan checks.
+## Still to port before a production replacement
+
+- Session supervisor with automatic reconnect/restart and retry/backoff policy.
+- OpenWrt package/UCI/procd integration and target-native C binary packaging.
 - End-to-end validation against the real DNS tunnel server, including throughput and stability tests on x86_64 and MT7621 hardware.
 Do not replace \`/usr/bin/slowdns\` with this test-stage source. The Go binary remains the known-good implementation until the complete C client passes an end-to-end test against the real server.
