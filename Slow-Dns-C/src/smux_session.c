@@ -23,6 +23,7 @@ struct sd_smux_stream {
     pthread_mutex_t write_lock;
     int write_lock_ready;
     uint32_t id;
+    uint64_t accept_order;
     int local_initiated;
     int accepted;
     int peer_fin;
@@ -57,7 +58,7 @@ struct sd_smux_session {
     int failed;
     uint32_t conv;
     uint32_t next_client_stream_id;
-    uint32_t next_server_stream_id;
+    uint64_t next_accept_order;
     size_t stream_count;
     size_t buffered_bytes;
     size_t buffer_capacity_total;
@@ -306,14 +307,12 @@ static int handle_frame(sd_smux_session *s, uint8_t cmd,
     if (cmd == SD_SMUX_CMD_NOP && sid == 0 && len == 0) {
         /* Keepalive frame. */
     } else if (cmd == SD_SMUX_CMD_SYN && sid != 0 && (sid & 1u) == 0 && len == 0) {
-        if (sid != s->next_server_stream_id ||
-            s->next_server_stream_id > UINT32_MAX - 2u ||
-            find_stream_locked(s, sid)) {
-            rc = -1;
-        } else if (!new_stream_locked(s, sid, 0)) {
+        if (find_stream_locked(s, sid)) {
             rc = -1;
         } else {
-            s->next_server_stream_id += 2u;
+            st = new_stream_locked(s, sid, 0);
+            if (!st) rc = -1;
+            else st->accept_order = s->next_accept_order++;
         }
     } else {
         st = find_stream_locked(s, sid);
@@ -463,7 +462,6 @@ sd_smux_session *sd_smux_session_open(const char *resolver, const char *domain,
     if (!s) return NULL;
     atomic_init(&s->stop, 0);
     s->next_client_stream_id = 1;
-    s->next_server_stream_id = 2;
     s->transport = sd_noise_kcp_open(resolver, domain, pubkey, conv);
     if (!s->transport) goto fail;
     s->conv = sd_noise_kcp_conv(s->transport);
@@ -543,7 +541,7 @@ sd_smux_stream *sd_smux_session_accept_stream(sd_smux_session *s,
         st = NULL;
         for (it = s->streams; it; it = it->next) {
             if (!it->local_initiated && !it->accepted &&
-                (!st || it->id < st->id))
+                (!st || it->accept_order < st->accept_order))
                 st = it;
         }
         if (st) {
