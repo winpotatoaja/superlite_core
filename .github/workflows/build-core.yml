@@ -13,6 +13,7 @@ on:
       - "Makefile"
       - "SSH-Core/**"
       - "Slow-Dns/**"
+      - "Slow-Dns-C/**"
       - "BadVpn/**"
       - "UDP-Custom/**"
 
@@ -182,6 +183,9 @@ jobs:
           done
           test -s Slow-Dns/go.mod
           test -s Slow-Dns/dnstt-client/main.go
+          test -s Slow-Dns-C/openwrt/Makefile
+          test -s Slow-Dns-C/src/main.c
+          test -s Slow-Dns-C/src/noise_kcp.c
           test -s BadVpn/Makefile
           test -s SSH-Core/tools/prepare-libssh2.sh
           test -s UDP-Custom/scripts/build-openwrt-matrix.sh
@@ -288,6 +292,12 @@ jobs:
           ./scripts/feeds install libssh2
 
           cp -a "$GITHUB_WORKSPACE/BadVpn" package/badvpn
+          rm -rf package/slowdns-c
+          mkdir -p package/slowdns-c
+          cp "$GITHUB_WORKSPACE/Slow-Dns-C/openwrt/Makefile" package/slowdns-c/Makefile
+          cp -a "$GITHUB_WORKSPACE/Slow-Dns-C/src" package/slowdns-c/src
+          cp -a "$GITHUB_WORKSPACE/Slow-Dns-C/include" package/slowdns-c/include
+          cp -a "$GITHUB_WORKSPACE/Slow-Dns-C/vendor" package/slowdns-c/vendor
           rm -rf package/passwall-ssh-core
           mkdir -p package/passwall-ssh-core/src
           cp "$GITHUB_WORKSPACE/Makefile" package/passwall-ssh-core/Makefile
@@ -299,13 +309,15 @@ jobs:
           CONFIG_LIBSSH2_OPENSSL=y
           CONFIG_PACKAGE_badvpn-tun2socks=y
           CONFIG_PACKAGE_passwall-ssh-core=y
+          CONFIG_PACKAGE_slowdns-c=y
           PACKAGE_CONFIG
           make defconfig
 
           for symbol in \
             CONFIG_PACKAGE_libssh2=y \
             CONFIG_PACKAGE_badvpn-tun2socks=y \
-            CONFIG_PACKAGE_passwall-ssh-core=y; do
+            CONFIG_PACKAGE_passwall-ssh-core=y \
+            CONFIG_PACKAGE_slowdns-c=y; do
             if ! grep -Fxq "$symbol" .config; then
               echo "Required SDK package selection missing after defconfig: $symbol"
               exit 1
@@ -409,7 +421,36 @@ jobs:
           cd "$GITHUB_WORKSPACE/sdk"
           make package/passwall-ssh-core/compile -j"$(nproc)" V=s
 
-      - name: Extract core, SlowDNS, BadVPN, UDP-Custom and patched libssh2 runtime
+      - name: Build SlowDNS C package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/sdk"
+          make package/slowdns-c/compile -j"$(nproc)" V=s
+          if [[ "$OPENWRT_VERSION" == 24.* ]]; then
+            SLOWDNS_C_PKG="$(find bin/packages -type f -name 'slowdns-c_*.ipk' -print -quit)"
+          else
+            SLOWDNS_C_PKG="$(find bin/packages -type f -name 'slowdns-c-*.apk' -print -quit)"
+          fi
+          test -n "$SLOWDNS_C_PKG"
+          echo "SlowDNS C package: $SLOWDNS_C_PKG"
+          mkdir -p "$GITHUB_WORKSPACE/slowdns-c-package"
+          if [[ "$OPENWRT_VERSION" == 24.* ]]; then
+            mkdir -p "$GITHUB_WORKSPACE/slowdns-c-package/ipk"
+            tar -xzf "$SLOWDNS_C_PKG" -C "$GITHUB_WORKSPACE/slowdns-c-package/ipk"
+            tar -xzf "$GITHUB_WORKSPACE/slowdns-c-package/ipk/data.tar.gz" -C "$GITHUB_WORKSPACE/slowdns-c-package"
+          else
+            APK_TOOL="$GITHUB_WORKSPACE/sdk/staging_dir/host/bin/apk"
+            "$APK_TOOL" extract --allow-untrusted --destination "$GITHUB_WORKSPACE/slowdns-c-package" "$SLOWDNS_C_PKG"
+          fi
+          SLOWDNS_C_BIN="$GITHUB_WORKSPACE/slowdns-c-package/usr/bin/slowdns-c"
+          test -x "$SLOWDNS_C_BIN"
+          file "$SLOWDNS_C_BIN"
+          readelf -h "$SLOWDNS_C_BIN" | grep -E 'Class:|Machine:'
+          readelf -d "$SLOWDNS_C_BIN" | grep -F 'libcrypto.so.3'
+          sha256sum "$SLOWDNS_C_BIN"
+
+      - name: Extract core, SlowDNS C, Go fallback, BadVPN, UDP-Custom and patched libssh2 runtime
         shell: bash
         run: |
           set -euo pipefail
@@ -425,21 +466,24 @@ jobs:
           CORE_ROOT="$TMP/core"
           LIBSSH2_ROOT="$TMP/libssh2"
           BADVPN_ROOT="$TMP/badvpn"
+          SLOWDNS_C_ROOT="$TMP/slowdns-c"
           UDPC_ROOT="$GITHUB_WORKSPACE/core-output/$OPENWRT_VERSION/$OUTPUT_ARCH/usr"
           OUT="$GITHUB_WORKSPACE/CORE/openwrt/$OPENWRT_VERSION/$OUTPUT_ARCH"
-          mkdir -p "$CORE_ROOT" "$LIBSSH2_ROOT" "$BADVPN_ROOT" \
+          mkdir -p "$CORE_ROOT" "$LIBSSH2_ROOT" "$BADVPN_ROOT" "$SLOWDNS_C_ROOT" \
             "$OUT/usr/bin" "$OUT/usr/lib" "$OUT/usr/lib/passwall-ssh"
 
           if [[ "$OPENWRT_VERSION" == 24.* ]]; then
             CORE_PKG="$(find bin/packages -type f -name "passwall-ssh-core_1.0.1-r3_${PACKAGE_ARCH}*.ipk" -print -quit)"
             LIBSSH2_PKG="$(find bin/packages -type f -name "libssh2-1_1.11.1-r1_${PACKAGE_ARCH}*.ipk" -print -quit)"
             BADVPN_PKG="$(find bin/packages -type f -name "badvpn-tun2socks_1.999.130-r6_${PACKAGE_ARCH}*.ipk" -print -quit)"
+            SLOWDNS_C_PKG="$(find bin/packages -type f -name 'slowdns-c_*.ipk' -print -quit)"
             test -n "$CORE_PKG"
             test -n "$LIBSSH2_PKG"
             test -n "$BADVPN_PKG"
+            test -n "$SLOWDNS_C_PKG"
 
             SDK_PACKAGE_ARCH="$(basename "$(dirname "$(dirname "$CORE_PKG")")")"
-            for pkg in "$LIBSSH2_PKG" "$BADVPN_PKG"; do
+            for pkg in "$LIBSSH2_PKG" "$BADVPN_PKG" "$SLOWDNS_C_PKG";
               pkg_arch="$(basename "$(dirname "$(dirname "$pkg")")")"
               if [[ "$pkg_arch" != "$SDK_PACKAGE_ARCH" ]]; then
                 echo "Package architecture mismatch: core=$SDK_PACKAGE_ARCH other=$pkg_arch ($pkg)"
@@ -448,13 +492,14 @@ jobs:
             done
             echo "Selected OpenWrt 24.10 package architecture: $SDK_PACKAGE_ARCH"
 
-            for pair in "core:$CORE_PKG" "libssh2:$LIBSSH2_PKG" "badvpn:$BADVPN_PKG"; do
+            for pair in "core:$CORE_PKG" "libssh2:$LIBSSH2_PKG" "badvpn:$BADVPN_PKG" "slowdns-c:$SLOWDNS_C_PKG";
               name="${pair%%:*}"
               pkg="${pair#*:}"
               case "$name" in
                 core) dest="$CORE_ROOT" ;;
                 libssh2) dest="$LIBSSH2_ROOT" ;;
                 badvpn) dest="$BADVPN_ROOT" ;;
+                slowdns-c) dest="$SLOWDNS_C_ROOT" ;;
                 *) echo "Unexpected package component: $name"; exit 1 ;;
               esac
               mkdir -p "$TMP/$name-ipk"
@@ -474,12 +519,14 @@ jobs:
             CORE_PKG="$(find bin/packages -type f -name "passwall-ssh-core-1.0.1-r3.apk" -print -quit)"
             LIBSSH2_PKG="$(find bin/packages -type f -name "libssh2-1-1.11.1-r1.apk" -print -quit)"
             BADVPN_PKG="$(find bin/packages -type f -name "badvpn-tun2socks-1.999.130-r6.apk" -print -quit)"
+            SLOWDNS_C_PKG="$(find bin/packages -type f -name 'slowdns-c-*.apk' -print -quit)"
             test -n "$CORE_PKG"
             test -n "$LIBSSH2_PKG"
             test -n "$BADVPN_PKG"
+            test -n "$SLOWDNS_C_PKG"
 
             SDK_PACKAGE_ARCH="$(basename "$(dirname "$(dirname "$CORE_PKG")")")"
-            for pkg in "$LIBSSH2_PKG" "$BADVPN_PKG"; do
+            for pkg in "$LIBSSH2_PKG" "$BADVPN_PKG" "$SLOWDNS_C_PKG";
               pkg_arch="$(basename "$(dirname "$(dirname "$pkg")")")"
               if [[ "$pkg_arch" != "$SDK_PACKAGE_ARCH" ]]; then
                 echo "Package architecture mismatch: core=$SDK_PACKAGE_ARCH other=$pkg_arch ($pkg)"
@@ -493,6 +540,7 @@ jobs:
             "$APK_TOOL" extract --allow-untrusted --destination "$CORE_ROOT" "$CORE_PKG"
             "$APK_TOOL" extract --allow-untrusted --destination "$LIBSSH2_ROOT" "$LIBSSH2_PKG"
             "$APK_TOOL" extract --allow-untrusted --destination "$BADVPN_ROOT" "$BADVPN_PKG"
+            "$APK_TOOL" extract --allow-untrusted --destination "$SLOWDNS_C_ROOT" "$SLOWDNS_C_PKG"
           else
             echo "Unsupported OpenWrt release: $OPENWRT_VERSION"
             exit 1
@@ -500,6 +548,7 @@ jobs:
 
           test -x "$CORE_ROOT/usr/bin/passwall-ssh-core"
           test -x "$BADVPN_ROOT/usr/bin/badvpn-tun2socks"
+          test -x "$SLOWDNS_C_ROOT/usr/bin/slowdns-c"
           grep -aFq -- '--socks5-udp' "$BADVPN_ROOT/usr/bin/badvpn-tun2socks"
           test -s "$GITHUB_WORKSPACE/dnstt-output/dnstt-client"
           test -x "$UDPC_ROOT/bin/udp-custom"
@@ -508,6 +557,7 @@ jobs:
 
           install -m 0755 "$CORE_ROOT/usr/bin/passwall-ssh-core" "$OUT/usr/bin/passwall-ssh-core"
           install -m 0755 "$BADVPN_ROOT/usr/bin/badvpn-tun2socks" "$OUT/usr/bin/badvpn-tun2socks"
+          install -m 0755 "$SLOWDNS_C_ROOT/usr/bin/slowdns-c" "$OUT/usr/bin/slowdns-c"
           install -m 0755 "$GITHUB_WORKSPACE/dnstt-output/dnstt-client" "$OUT/usr/bin/dnstt-client"
           install -m 0755 "$UDPC_ROOT/bin/udp-custom" "$OUT/usr/bin/udp-custom"
           cp -a "$UDPC_ROOT/lib/." "$OUT/usr/lib/"
@@ -526,17 +576,19 @@ jobs:
           CORE_DYNAMIC="$(readelf -d "$OUT/usr/bin/passwall-ssh-core")"
           printf '%s\n' "$CORE_DYNAMIC" | grep -Fq 'libssh2.so.1'
           printf '%s\n' "$CORE_DYNAMIC" | grep -Fq '/usr/lib/passwall-ssh'
+          SLOWDNS_C_DYNAMIC="$(readelf -d "$OUT/usr/bin/slowdns-c")"
+          printf '%s\n' "$SLOWDNS_C_DYNAMIC" | grep -Fq 'libcrypto.so.3'
           UDPC_DYNAMIC="$(readelf -d "$OUT/usr/bin/udp-custom")"
           printf '%s\n' "$UDPC_DYNAMIC" | grep -Fq 'libngtcp2.so.16'
           printf '%s\n' "$UDPC_DYNAMIC" | grep -Fq 'libngtcp2_crypto_gnutls.so.8'
           test -f "$OUT/usr/lib/libngtcp2.so.16.2.3"
           test -f "$OUT/usr/lib/libngtcp2_crypto_gnutls.so.8.1.1"
-          for bin in passwall-ssh-core dnstt-client badvpn-tun2socks udp-custom; do
+          for bin in passwall-ssh-core dnstt-client slowdns-c badvpn-tun2socks udp-custom;
             test -x "$OUT/usr/bin/$bin"
             file "$OUT/usr/bin/$bin"
             readelf -h "$OUT/usr/bin/$bin" | grep -E 'Class:|Machine:'
           done
-          echo "PASS: SSH core, DNSTT, BadVPN SOCKS5 UDP, UDP-Custom and all runtime libraries are ready."
+          echo "PASS: SSH core, Go DNSTT fallback, SlowDNS C, BadVPN SOCKS5 UDP, UDP-Custom and all runtime libraries are ready."
 
       - name: Upload runtime artifact per architecture
         uses: actions/upload-artifact@v4
