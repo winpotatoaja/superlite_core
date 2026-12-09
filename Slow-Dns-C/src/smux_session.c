@@ -883,12 +883,12 @@ int sd_smux_session_is_closed(sd_smux_session *s) {
 uint32_t sd_smux_session_conv(const sd_smux_session *s) {
     return s ? s->conv : 0;
 }
-void sd_smux_session_close(sd_smux_session *s) {
-    struct sd_smux_stream *st, *next;
+void sd_smux_session_shutdown(sd_smux_session *s) {
     if (!s) return;
     atomic_store(&s->stop, 1);
     if (s->lock_ready) {
         pthread_mutex_lock(&s->lock);
+        s->failed = 1;
         pthread_cond_broadcast(&s->changed);
         pthread_mutex_unlock(&s->lock);
     }
@@ -898,6 +898,12 @@ void sd_smux_session_close(sd_smux_session *s) {
         pthread_mutex_unlock(&s->tx_lock);
     }
     if (s->transport) sd_noise_kcp_shutdown(s->transport);
+}
+
+void sd_smux_session_close(sd_smux_session *s) {
+    struct sd_smux_stream *st, *next;
+    if (!s) return;
+    sd_smux_session_shutdown(s);
     if (s->rx_started) pthread_join(s->rx_thread, NULL);
     if (s->keepalive_started) pthread_join(s->keepalive_thread, NULL);
     if (s->transport) sd_noise_kcp_close(s->transport);
