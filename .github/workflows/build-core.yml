@@ -192,6 +192,8 @@ jobs:
             Slow-Dns/slowdns/main.go \
             Slow-Dns-C/openwrt/Makefile \
             Slow-Dns-C/src/main.c \
+            Slow-Dns-C/src/blake2s.c \
+            Slow-Dns-C/include/blake2s.h \
             Slow-Dns-C/src/noise_kcp.c \
             BadVpn/Makefile \
             SSH-Core/tools/prepare-libssh2.sh \
@@ -298,7 +300,6 @@ jobs:
             echo "CONFIG_PACKAGE_libopenssl=y"
             echo "CONFIG_OPENSSL_WITH_CHACHA_POLY1305=y"
             echo "CONFIG_OPENSSL_WITH_TLS13=y"
-            echo "CONFIG_OPENSSL_WITH_BLAKE2=y"
             echo "CONFIG_PACKAGE_zlib=y"
             echo "CONFIG_PACKAGE_libssh2=y"
             echo "CONFIG_LIBSSH2_OPENSSL=y"
@@ -473,6 +474,11 @@ jobs:
           file "$SLOWDNS_C_BIN"
           readelf -h "$SLOWDNS_C_BIN" | grep -E 'Class:|Machine:'
           readelf -d "$SLOWDNS_C_BIN" | grep -F 'libcrypto.so.3'
+          if nm -D --undefined-only "$SLOWDNS_C_BIN" | grep -Fq 'EVP_blake2s256'; then
+            echo "::error::SlowDNS C must not require the optional OpenSSL EVP_blake2s256 symbol."
+            exit 1
+          fi
+          echo "PASS: SlowDNS C does not depend on optional OpenSSL BLAKE2 symbols."
           sha256sum "$SLOWDNS_C_BIN"
 
       - name: Extract core, SlowDNS C, Go fallback, BadVPN, UDP-Custom and patched libssh2 runtime
