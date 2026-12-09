@@ -31,7 +31,10 @@ Slow-Dns-C/build/slowdns -udp 1.1.1.1:53 -pubkey-file server.pub -qtype ns \
 - The current C DNS transport supports `-qtype ns` only. AUTO/TXT/NULL/CNAME modes are not enabled in this C CLI.
 - KCP currently uses the verified native profile, 512/512 windows and domain-derived NS MTU.
 - Each accepted local TCP connection gets one smux v2 stream. TCP EOF is forwarded as smux FIN, and remote FIN becomes TCP write-side EOF.
-- The listener stops accepting new clients when the smux session fails or the process receives SIGINT/SIGTERM.
+- The TCP listener is created once and remains bound while the tunnel reconnects. During an outage, new TCP connections wait in the kernel listen backlog; already-active client streams are closed when their session fails.
+- Failed initial handshakes and disconnected sessions are retried automatically with exponential backoff from 1 to 30 seconds. The backoff resets after a session remains established for at least 30 seconds.
+- Noise NK handshake reads have a 60-second deadline. After connection, KCP dead-link detection marks a session failed when the peer stops acknowledging retransmissions, allowing the supervisor to reconnect.
+- SIGINT/SIGTERM stop retrying and close the listener; established client workers are shut down and joined before session memory is released.
 
 ## Current KCP profile
 
@@ -40,12 +43,12 @@ No-delay 1, interval 20 ms, fast-resend 2, no congestion window, stream mode, 51
 ## Verified TCP/CLI coverage
 
 - CLI help and argument validation, hex public-key parsing, QTYPE restriction and invalid DNS-zone checks.
+- Reconnect supervisor test using a deliberately malformed DNS responder: repeated handshake failures trigger retry/backoff while the local TCP listener remains bound, and SIGTERM stops the process.
 - C CLI against a Go HTTP Custom NS + KCP + Noise NK + smux v2 echo peer.
 - 400,123-byte TCP echo through the full C tunnel, with TCP half-close and response-to-EOF validation.
 - The C binary is built by the test workflow; the OpenWrt workflow also runs protocol, TCP echo, ASan and UBSan checks.
 ## Still to port before a production replacement
 
-- Session supervisor with automatic reconnect/restart and retry/backoff policy.
 - OpenWrt package/UCI/procd integration and target-native C binary packaging.
 - End-to-end validation against the real DNS tunnel server, including throughput and stability tests on x86_64 and MT7621 hardware.
 Do not replace \`/usr/bin/slowdns\` with this test-stage source. The Go binary remains the known-good implementation until the complete C client passes an end-to-end test against the real server.
