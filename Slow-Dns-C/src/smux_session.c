@@ -112,6 +112,7 @@ static int reserve_buffer(sd_smux_session *s, size_t need) {
 }
 static int append_buffer(sd_smux_session *s, const uint8_t *data, size_t len) {
     size_t tail, first;
+    if (len == 0) return 0;
     if (len > SMUX_BUFFER_MAX - s->buffer_length || reserve_buffer(s, s->buffer_length + len))
         return -1;
     tail = (s->buffer_head + s->buffer_length) % s->buffer_capacity;
