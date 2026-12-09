@@ -15,6 +15,7 @@ test: all
 	./tests/run_noise_interop.sh
 	./tests/run_smux_interop.sh
 	sh ./tests/run_smux_session_interop.sh
+	sh ./tests/run_slowdns_cli_interop.sh
 
 build/slowdns: src/main.c src/httpcustom.c src/httpcustom_udp.c src/kcp_tunnel.c src/noise.c src/noise_kcp.c src/smux_session.c src/smux_v2.c vendor/kcp/ikcp.c include/httpcustom.h include/httpcustom_udp.h include/kcp_tunnel.h include/noise.h include/noise_kcp.h include/smux_session.h include/smux_v2.h vendor/kcp/ikcp.h | build
 	$(CC) -Iinclude -Ivendor/kcp $(CFLAGS) -Wno-unused-parameter -Werror src/main.c src/httpcustom.c src/httpcustom_udp.c src/kcp_tunnel.c src/noise.c src/noise_kcp.c src/smux_session.c src/smux_v2.c vendor/kcp/ikcp.c -lcrypto -lpthread -o $@
