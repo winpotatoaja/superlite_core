@@ -28,6 +28,7 @@ typedef struct {
     sd_smux_stream *stream;
     size_t length;
     size_t stream_index;
+    size_t already_received;
     int result;
 } reader_job;
 
@@ -55,7 +56,7 @@ static void *writer_main(void *arg) {
 static void *reader_main(void *arg) {
     reader_job *job = arg;
     uint8_t buffer[READ_CHUNK];
-    size_t received = 0;
+    size_t received = job->already_received;
     job->result = 0;
     while (received < job->length) {
         ssize_t n = sd_smux_stream_read(job->stream, buffer, sizeof(buffer), 60000);
@@ -197,15 +198,21 @@ int main(int argc, char **argv) {
     }
 
     /*
-     * The peer sends 7.5 MiB in total. Readers run concurrently so the shared
-     * 4 MiB receive budget is released fairly while the RX worker is backpressured.
+     * The peer sends 7.5 MiB in total. Prime every stream with one byte so the
+     * sender learns the 1 MiB window, then pause consumers while five streams
+     * compete for the shared 4 MiB receive budget.
      */
-    /* Let the peer queue responses before consumers release shared RX memory. */
-    sleep_millis(100);
+    for (i = 0; i < STREAM_COUNT; ++i) {
+        uint8_t first_byte = 0;
+        assert(sd_smux_stream_read(streams[i], &first_byte, 1, 30000) == 1);
+        assert(first_byte == pattern_byte(0, i));
+    }
+    sleep_millis(1500);
     for (i = 0; i < STREAM_COUNT; ++i) {
         read_jobs[i].stream = streams[i];
         read_jobs[i].length = RESPONSE_SIZE;
         read_jobs[i].stream_index = i;
+        read_jobs[i].already_received = 1;
         read_jobs[i].result = -1;
         assert(pthread_create(&readers[i], NULL, reader_main, &read_jobs[i]) == 0);
     }
