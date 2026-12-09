@@ -13,7 +13,7 @@ test: all
 	./tests/run_noise_kcp_interop.sh
 	./tests/run_noise_interop.sh
 	./tests/run_smux_interop.sh
-	./tests/run_smux_session_interop.sh
+	sh ./tests/run_smux_session_interop.sh
 
 build/test_httpcustom: src/httpcustom.c tests/test_httpcustom.c include/httpcustom.h | build
 	$(CC) -Iinclude $(CFLAGS) -Werror src/httpcustom.c tests/test_httpcustom.c -o $@
