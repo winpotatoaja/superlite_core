@@ -79,6 +79,12 @@ static int send_frame(sd_smux_session *s, uint8_t command,
     put_le16(wire + 2, (uint16_t)len);
     put_le32(wire + 4, 1);
     if (len) memcpy(wire + SD_SMUX_HEADER_SIZE, payload, len);
+    if (command == SD_SMUX_CMD_UPD && len == SD_SMUX_UPD_SIZE) {
+        fprintf(stderr,
+                "smux TX UPD wire bytes=%02x%02x%02x%02x%02x%02x%02x%02x\\n",
+                wire[8], wire[9], wire[10], wire[11],
+                wire[12], wire[13], wire[14], wire[15]);
+    }
     pthread_mutex_lock(&s->tx_lock);
     rc = atomic_load(&s->stop) ? -1 :
          sd_noise_kcp_write(s->transport, wire, SD_SMUX_HEADER_SIZE + len);
