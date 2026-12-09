@@ -1453,7 +1453,10 @@ else
                                 SSH_TIMEOUT_COUNT=$((SSH_TIMEOUT_COUNT + 1))
                                 log_error "SSH connection/login timed out ($SSH_TIMEOUT_COUNT/$SSH_TIMEOUT_LIMIT)."
 
-                                if [ "$SSH_TIMEOUT_COUNT" -ge "$SSH_TIMEOUT_LIMIT" ]; then
+                                if [ "$DNS_ENGINE" = "c" ]; then
+                                    log_warning "SSH connection timed out while the C tunnel is reconnecting; keeping the C core alive."
+                                    SSH_TIMEOUT_COUNT=0
+                                elif [ "$SSH_TIMEOUT_COUNT" -ge "$SSH_TIMEOUT_LIMIT" ]; then
                                     log_warning "SSH login timed out $SSH_TIMEOUT_LIMIT consecutive times. Please check your network or SSH credentials. SlowDNS service stopped."
                                     AUTO_STOP=1
                                     STOPPING=1
