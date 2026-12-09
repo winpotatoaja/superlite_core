@@ -231,6 +231,7 @@ int sd_hc_dns_recv(sd_hc_dns *dns, uint8_t *packet, size_t packet_cap,
             }
             if (hc_decode_response(wire, (size_t)wire_len, dns->domain,
                                    HC_QTYPE_NS, &payload, &payload_len)) {
+                fprintf(stderr,"HTTP Custom DNS response decoder rejected %zd-byte response\\n",wire_len);
                 free(payload);
                 rc = -1;
                 break;
@@ -240,11 +241,13 @@ int sd_hc_dns_recv(sd_hc_dns *dns, uint8_t *packet, size_t packet_cap,
                                                        queue_packet_cb, dns);
                 free(payload);
                 if (dispatch_rc) {
+                    fprintf(stderr,"HTTP Custom DNS payload packet framing is invalid (payload=%zu bytes)\\n",payload_len);
                     rc = -1;
                     break;
                 }
                 /* Match the Go recvLoop: one extra RX-driven poll per answer. */
                 if (sd_hc_dns_send(dns, NULL, 0)) {
+                    fprintf(stderr,"HTTP Custom RX-driven E8 poll send failed\\n");
                     rc = -1;
                     break;
                 }
