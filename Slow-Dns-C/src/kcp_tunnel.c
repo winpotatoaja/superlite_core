@@ -4,6 +4,7 @@
 #include "httpcustom_udp.h"
 #include "ikcp.h"
 #include <errno.h>
+#include <stdio.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -86,8 +87,11 @@ static int kcp_output(const char *buf, int len, ikcpcb *kcp, void *user) {
     sd_kcp_tunnel *t = (sd_kcp_tunnel *)user;
     (void)kcp;
     if (!t || len <= 0) return -1;
-    return sd_hc_dns_send(t->dns, (const uint8_t *)buf, (size_t)len) == 0
-        ? len : -1;
+    if (sd_hc_dns_send(t->dns, (const uint8_t *)buf, (size_t)len) != 0) {
+        fprintf(stderr, "KCP DNS output failed: packet=%d errno=%d\\n", len, errno);
+        return -1;
+    }
+    return len;
 }
 
 static void *rx_worker(void *arg) {
@@ -110,7 +114,16 @@ static void *rx_worker(void *arg) {
             }
             input_rc = ikcp_input(t->kcp, (const char *)packet,
                                   (long)packet_len);
-            if (input_rc != 0) t->failed = 1;
+            if (input_rc != 0) {
+                fprintf(stderr,
+                        "KCP input rejected DNS payload: rc=%d bytes=%zu conv=%u cmd=%u\\n",
+                        input_rc, packet_len,
+                        packet_len >= 4 ? (unsigned)((uint32_t)packet[0] |
+                            ((uint32_t)packet[1] << 8) | ((uint32_t)packet[2] << 16) |
+                            ((uint32_t)packet[3] << 24)) : 0u,
+                        packet_len >= 5 ? (unsigned)packet[4] : 0u);
+                t->failed = 1;
+            }
             pthread_cond_broadcast(&t->changed);
             pthread_mutex_unlock(&t->lock);
             if (input_rc != 0) break;
@@ -118,6 +131,7 @@ static void *rx_worker(void *arg) {
         } else if (rc == 0) {
             /* No DNS response arrived: issue the next empty E8 poll. */
             if (sd_hc_dns_send(t->dns, NULL, 0) != 0) {
+                fprintf(stderr, "KCP empty DNS poll failed: errno=%d\\n", errno);
                 set_failure(t);
                 break;
             }
@@ -127,7 +141,10 @@ static void *rx_worker(void *arg) {
                     poll_delay = SD_KCP_POLL_MAX_MS;
             }
         } else {
-            if (!atomic_load(&t->stop)) set_failure(t);
+            if (!atomic_load(&t->stop)) {
+                fprintf(stderr, "KCP DNS receive failed: rc=%d errno=%d\\n", rc, errno);
+                set_failure(t);
+            }
             break;
         }
     }
