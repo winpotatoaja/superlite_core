@@ -577,7 +577,7 @@ static int run_session(sd_smux_session *session, int listener) {
         rc = 0;
     } else if (sd_smux_session_is_closed(session)) {
         fprintf(stderr, "smux session closed; reconnect supervisor taking over\n");
-        rc = 1;
+        if (rc >= 0) rc = 1;
     }
 
     stop_active_clients(&app);
@@ -655,7 +655,8 @@ int main(int argc, char **argv) {
         } else {
             fprintf(stderr, "connecting: new KCP conv=%08x\n", conv);
             fprintf(stderr, "starting Noise NK handshake\n");
-            session = sd_smux_session_open(resolver, domain, pubkey, conv);
+            session = sd_smux_session_open_cancellable(
+                resolver, domain, pubkey, conv, &stop_requested);
         }
 
         if (stop_requested) {
