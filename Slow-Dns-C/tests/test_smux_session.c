@@ -113,6 +113,9 @@ int main(int argc, char **argv) {
     assert(sd_smux_session_accept_stream(session, 0) == NULL);
     assert(errno == EAGAIN);
 
+    /* Exercise the client's 10-second NOP keepalive while no streams exist. */
+    sleep_millis(10500);
+
     for (i = 0; i < STREAM_COUNT; ++i) {
         size_t j;
         streams[i] = sd_smux_session_open_stream_ex(session);
