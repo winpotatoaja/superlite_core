@@ -14,7 +14,8 @@ import (
     "github.com/xtaci/smux"
 )
 const zone = "ns-ten.duduls.my.id"
-const dnsQueueCapacity = 1 << 14
+const dnsIncomingQueueCapacity = 1 << 14
+const dnsTokenQueueCapacity = 1 << 18
 type dnsToken struct { request *dnsttdns.Message; peer *net.UDPAddr }
 
 type smuxTraceConn struct {
@@ -187,7 +188,7 @@ func (c *dnsKCPPacketConn) readDNS() {
     }
 }
 func newDNSKCPPacketConn(conn *net.UDPConn) *dnsKCPPacketConn {
-    c := &dnsKCPPacketConn{conn: conn, incoming: make(chan kcpDatagram, dnsQueueCapacity), tokens: make(chan dnsToken, dnsQueueCapacity), firstPeer: make(chan *net.UDPAddr, 1), closed: make(chan struct{})}
+    c := &dnsKCPPacketConn{conn: conn, incoming: make(chan kcpDatagram, dnsIncomingQueueCapacity), tokens: make(chan dnsToken, dnsTokenQueueCapacity), firstPeer: make(chan *net.UDPAddr, 1), closed: make(chan struct{})}
     go c.readDNS()
     return c
 }
