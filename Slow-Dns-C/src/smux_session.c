@@ -11,24 +11,55 @@
 #include <string.h>
 #include <time.h>
 
-#define SMUX_FRAME_MAX 32768u
-#define SMUX_BUFFER_MAX SD_SMUX_DEFAULT_STREAM_WINDOW
+#define SMUX_FRAME_MAX SD_SMUX_DEFAULT_FRAME_SIZE
+#define SMUX_STREAM_BUFFER_MAX SD_SMUX_DEFAULT_STREAM_WINDOW
+#define SMUX_SESSION_BUFFER_MAX (4u * 1024u * 1024u)
+#define SMUX_MAX_STREAMS 128u
+
+struct sd_smux_stream {
+    struct sd_smux_stream *next;
+    struct sd_smux_session *session;
+    pthread_mutex_t write_lock;
+    int write_lock_ready;
+    uint32_t id;
+    int local_initiated;
+    int accepted;
+    int peer_fin;
+    int local_fin;
+    uint32_t num_written;
+    uint32_t peer_consumed;
+    uint32_t peer_window;
+    uint32_t num_received;
+    uint32_t num_read;
+    uint32_t consumed_since_update;
+    uint8_t *buffer;
+    size_t buffer_capacity;
+    size_t buffer_head;
+    size_t buffer_length;
+};
 
 struct sd_smux_session {
     sd_noise_kcp *transport;
     pthread_mutex_t lock;
     pthread_mutex_t tx_lock;
-    pthread_mutex_t stream_tx_lock;
+    pthread_cond_t tx_changed;
     pthread_cond_t changed;
     pthread_t rx_thread;
-    int lock_ready, tx_ready, stream_tx_ready, cond_ready, rx_started;
+    int lock_ready;
+    int tx_ready;
+    int tx_cond_ready;
+    int cond_ready;
+    int rx_started;
     atomic_int stop;
-    int failed, opened, peer_fin, local_fin;
+    int failed;
     uint32_t conv;
-    uint32_t num_written, peer_consumed, peer_window;
-    uint32_t num_read, consumed_since_update;
-    uint8_t *buffer;
-    size_t buffer_capacity, buffer_head, buffer_length;
+    uint32_t next_client_stream_id;
+    size_t stream_count;
+    size_t buffered_bytes;
+    struct sd_smux_stream *streams;
+    struct sd_smux_stream *default_stream;
+    int tx_active;
+    unsigned int tx_control_waiters;
 };
 
 static uint16_t le16(const uint8_t *p) {
@@ -39,7 +70,8 @@ static uint32_t le32(const uint8_t *p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 static void put_le16(uint8_t *p, uint16_t v) {
-    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
 }
 static void put_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v;
@@ -71,115 +103,206 @@ static void mark_failed(sd_smux_session *s) {
     s->failed = 1;
     pthread_cond_broadcast(&s->changed);
     pthread_mutex_unlock(&s->lock);
+    pthread_mutex_lock(&s->tx_lock);
+    pthread_cond_broadcast(&s->tx_changed);
+    pthread_mutex_unlock(&s->tx_lock);
 }
-static int send_frame(sd_smux_session *s, uint8_t command,
+
+/*
+ * The transport lock is held for one frame only. Control frames get priority
+ * over queued PSH frames, so a large write on one stream cannot hold up UPD,
+ * FIN, SYN, or NOP frames for every other stream.
+ */
+static int send_frame(sd_smux_session *s, uint8_t command, uint32_t sid,
                       const uint8_t *payload, size_t len) {
     uint8_t wire[SD_SMUX_HEADER_SIZE + SMUX_FRAME_MAX];
+    int is_data = command == SD_SMUX_CMD_PSH;
     int rc;
     if (len > SMUX_FRAME_MAX || (!payload && len)) return -1;
     wire[0] = SD_SMUX_VERSION;
     wire[1] = command;
     put_le16(wire + 2, (uint16_t)len);
-    put_le32(wire + 4, 1);
+    put_le32(wire + 4, sid);
     if (len) memcpy(wire + SD_SMUX_HEADER_SIZE, payload, len);
+
     pthread_mutex_lock(&s->tx_lock);
-    rc = atomic_load(&s->stop) ? -1 :
-         sd_noise_kcp_write(s->transport, wire, SD_SMUX_HEADER_SIZE + len);
+    if (!is_data) s->tx_control_waiters++;
+    while ((s->tx_active || (is_data && s->tx_control_waiters != 0)) &&
+           !atomic_load(&s->stop))
+        pthread_cond_wait(&s->tx_changed, &s->tx_lock);
+    if (!is_data) s->tx_control_waiters--;
+    if (atomic_load(&s->stop)) {
+        pthread_cond_broadcast(&s->tx_changed);
+        pthread_mutex_unlock(&s->tx_lock);
+        return -1;
+    }
+    s->tx_active = 1;
+    pthread_mutex_unlock(&s->tx_lock);
+
+    rc = sd_noise_kcp_write(s->transport, wire, SD_SMUX_HEADER_SIZE + len);
+
+    pthread_mutex_lock(&s->tx_lock);
+    s->tx_active = 0;
+    pthread_cond_broadcast(&s->tx_changed);
     pthread_mutex_unlock(&s->tx_lock);
     if (rc) {
-        fprintf(stderr, "smux tx: frame cmd=%u len=%zu failed\\n",
-                (unsigned)command, len);
+        fprintf(stderr, "smux tx: frame cmd=%u sid=%u len=%zu failed\n",
+                (unsigned)command, (unsigned)sid, len);
         mark_failed(s);
     }
     return rc;
 }
-static int reserve_buffer(sd_smux_session *s, size_t need) {
-    size_t cap = s->buffer_capacity ? s->buffer_capacity : 65536u;
+
+static struct sd_smux_stream *find_stream_locked(sd_smux_session *s,
+                                                  uint32_t sid) {
+    struct sd_smux_stream *st;
+    for (st = s->streams; st; st = st->next)
+        if (st->id == sid) return st;
+    return NULL;
+}
+static struct sd_smux_stream *new_stream_locked(sd_smux_session *s,
+                                                 uint32_t sid,
+                                                 int local_initiated) {
+    struct sd_smux_stream *st;
+    if (s->stream_count >= SMUX_MAX_STREAMS) return NULL;
+    st = calloc(1, sizeof(*st));
+    if (!st) return NULL;
+    if (pthread_mutex_init(&st->write_lock, NULL)) {
+        free(st);
+        return NULL;
+    }
+    st->write_lock_ready = 1;
+    st->session = s;
+    st->id = sid;
+    st->local_initiated = local_initiated;
+    st->accepted = local_initiated;
+    st->peer_window = SD_SMUX_INITIAL_PEER_WINDOW;
+    st->next = s->streams;
+    s->streams = st;
+    s->stream_count++;
+    return st;
+}
+
+static int reserve_buffer(sd_smux_stream *st, size_t need) {
+    size_t cap = st->buffer_capacity ? st->buffer_capacity : 65536u;
     uint8_t *next;
     size_t first;
-    if (need > SMUX_BUFFER_MAX) return -1;
+    if (need > SMUX_STREAM_BUFFER_MAX) return -1;
     while (cap < need) {
-        if (cap >= SMUX_BUFFER_MAX / 2u) { cap = SMUX_BUFFER_MAX; break; }
+        if (cap >= SMUX_STREAM_BUFFER_MAX / 2u) {
+            cap = SMUX_STREAM_BUFFER_MAX;
+            break;
+        }
         cap *= 2u;
     }
     if (cap < need) return -1;
-    if (cap == s->buffer_capacity) return 0;
+    if (cap == st->buffer_capacity) return 0;
     next = malloc(cap);
     if (!next) return -1;
-    if (s->buffer_length) {
-        first = s->buffer_capacity - s->buffer_head;
-        if (first > s->buffer_length) first = s->buffer_length;
-        memcpy(next, s->buffer + s->buffer_head, first);
-        if (s->buffer_length > first)
-            memcpy(next + first, s->buffer, s->buffer_length - first);
+    if (st->buffer_length) {
+        first = st->buffer_capacity - st->buffer_head;
+        if (first > st->buffer_length) first = st->buffer_length;
+        memcpy(next, st->buffer + st->buffer_head, first);
+        if (st->buffer_length > first)
+            memcpy(next + first, st->buffer, st->buffer_length - first);
     }
-    free(s->buffer);
-    s->buffer = next;
-    s->buffer_capacity = cap;
-    s->buffer_head = 0;
+    free(st->buffer);
+    st->buffer = next;
+    st->buffer_capacity = cap;
+    st->buffer_head = 0;
     return 0;
 }
-static int append_buffer(sd_smux_session *s, const uint8_t *data, size_t len) {
+static int append_buffer(sd_smux_stream *st, const uint8_t *data, size_t len) {
     size_t tail, first;
     if (len == 0) return 0;
-    if (len > SMUX_BUFFER_MAX - s->buffer_length || reserve_buffer(s, s->buffer_length + len))
+    if (len > SMUX_STREAM_BUFFER_MAX - st->buffer_length ||
+        reserve_buffer(st, st->buffer_length + len))
         return -1;
-    tail = (s->buffer_head + s->buffer_length) % s->buffer_capacity;
-    first = s->buffer_capacity - tail;
+    tail = (st->buffer_head + st->buffer_length) % st->buffer_capacity;
+    first = st->buffer_capacity - tail;
     if (first > len) first = len;
-    memcpy(s->buffer + tail, data, first);
-    if (len > first) memcpy(s->buffer, data + first, len - first);
-    s->buffer_length += len;
+    memcpy(st->buffer + tail, data, first);
+    if (len > first) memcpy(st->buffer, data + first, len - first);
+    st->buffer_length += len;
     return 0;
 }
-static size_t take_buffer(sd_smux_session *s, uint8_t *out, size_t cap) {
+static size_t take_buffer(sd_smux_stream *st, uint8_t *out, size_t cap) {
     size_t n, first;
-    if (!s->buffer_length) return 0;
-    n = s->buffer_length < cap ? s->buffer_length : cap;
-    first = s->buffer_capacity - s->buffer_head;
+    if (!st->buffer_length) return 0;
+    n = st->buffer_length < cap ? st->buffer_length : cap;
+    first = st->buffer_capacity - st->buffer_head;
     if (first > n) first = n;
-    memcpy(out, s->buffer + s->buffer_head, first);
-    if (n > first) memcpy(out + first, s->buffer, n - first);
-    s->buffer_head = (s->buffer_head + n) % s->buffer_capacity;
-    s->buffer_length -= n;
-    if (!s->buffer_length) s->buffer_head = 0;
+    memcpy(out, st->buffer + st->buffer_head, first);
+    if (n > first) memcpy(out + first, st->buffer, n - first);
+    st->buffer_head = (st->buffer_head + n) % st->buffer_capacity;
+    st->buffer_length -= n;
+    if (!st->buffer_length) st->buffer_head = 0;
     return n;
 }
+
 static int handle_frame(sd_smux_session *s, uint8_t cmd,
                         uint32_t sid, const uint8_t *payload, size_t len) {
+    struct sd_smux_stream *st;
     int rc = 0;
     pthread_mutex_lock(&s->lock);
-    if (sid == 1 && cmd == SD_SMUX_CMD_PSH) {
-        rc = append_buffer(s, payload, len);
-    } else if (sid == 1 && cmd == SD_SMUX_CMD_FIN && len == 0) {
-        s->peer_fin = 1;
-    } else if (sid == 1 && cmd == SD_SMUX_CMD_UPD && len == SD_SMUX_UPD_SIZE) {
-        sd_smux_window w;
-        uint32_t update_consumed = le32(payload);
-        uint32_t update_window = le32(payload + 4);
-        w.num_written = s->num_written;
-        w.peer_consumed = s->peer_consumed;
-        w.peer_window = s->peer_window;
-        w.num_read = s->num_read;
-        w.local_window = SMUX_BUFFER_MAX;
-        rc = sd_smux_window_apply_update(&w, update_consumed, update_window);
-        if (!rc) {
-            s->peer_consumed = w.peer_consumed;
-            s->peer_window = w.peer_window;
-        }
-    } else if (sid == 0 && cmd == SD_SMUX_CMD_NOP && len == 0) {
+    if (cmd == SD_SMUX_CMD_NOP && sid == 0 && len == 0) {
         /* Keepalive frame. */
-    } else if (sid == 1 && cmd == SD_SMUX_CMD_SYN && len == 0) {
-        rc = -1; /* Peer may not open the client-owned stream ID. */
-    } else if (cmd == SD_SMUX_CMD_PSH && sid != 1) {
-        /* Ignore frames for unknown streams as smux does. */
+    } else if (cmd == SD_SMUX_CMD_SYN && sid != 0 && (sid & 1u) == 0 && len == 0) {
+        if (find_stream_locked(s, sid)) {
+            rc = -1;
+        } else if (!new_stream_locked(s, sid, 0)) {
+            rc = -1;
+        }
     } else {
-        rc = -1;
+        st = find_stream_locked(s, sid);
+        if (!st) {
+            /* Frames for an already-closed or unknown stream are discarded. */
+        } else if (cmd == SD_SMUX_CMD_PSH) {
+            int32_t outstanding =
+                (int32_t)(st->num_received - st->num_read);
+            if (outstanding < 0 ||
+                len > SMUX_STREAM_BUFFER_MAX - (uint32_t)outstanding) {
+                rc = -1;
+            } else {
+                while (len > SMUX_SESSION_BUFFER_MAX - s->buffered_bytes &&
+                       !s->failed && !atomic_load(&s->stop))
+                    pthread_cond_wait(&s->changed, &s->lock);
+                if (s->failed || atomic_load(&s->stop)) {
+                    rc = -1;
+                } else if (append_buffer(st, payload, len)) {
+                    rc = -1;
+                } else {
+                    st->num_received += (uint32_t)len;
+                    s->buffered_bytes += len;
+                }
+            }
+        } else if (cmd == SD_SMUX_CMD_FIN && len == 0) {
+            st->peer_fin = 1;
+        } else if (cmd == SD_SMUX_CMD_UPD && len == SD_SMUX_UPD_SIZE) {
+            uint32_t update_consumed = le32(payload);
+            uint32_t update_window = le32(payload + 4);
+            int32_t outstanding =
+                (int32_t)(st->num_written - st->peer_consumed);
+            int32_t after_update =
+                (int32_t)(st->num_written - update_consumed);
+            if (update_window == 0 ||
+                update_window > SMUX_STREAM_BUFFER_MAX ||
+                outstanding < 0 || after_update < 0 ||
+                after_update > outstanding) {
+                rc = -1;
+            } else {
+                st->peer_consumed = update_consumed;
+                st->peer_window = update_window;
+            }
+        } else {
+            rc = -1;
+        }
     }
     pthread_cond_broadcast(&s->changed);
     pthread_mutex_unlock(&s->lock);
     return rc;
 }
+
 static void *rx_worker(void *arg) {
     sd_smux_session *s = arg;
     while (!atomic_load(&s->stop)) {
@@ -191,22 +314,27 @@ static void *rx_worker(void *arg) {
         int rc;
         if (noise_read_exact(s, h, sizeof(h))) {
             if (!atomic_load(&s->stop)) {
-                fprintf(stderr, "smux rx: transport read failed\\n");
+                fprintf(stderr, "smux rx: transport read failed\n");
                 mark_failed(s);
             }
             break;
         }
         if (h[0] != SD_SMUX_VERSION) {
-            fprintf(stderr, "smux rx: invalid version=%u\\n", (unsigned)h[0]);
+            fprintf(stderr, "smux rx: invalid version=%u\n", (unsigned)h[0]);
             mark_failed(s);
             break;
         }
-        cmd = h[1]; len = le16(h + 2); sid = le32(h + 4);
+        cmd = h[1];
+        len = le16(h + 2);
+        sid = le32(h + 4);
         if (cmd > SD_SMUX_CMD_UPD || len > SMUX_FRAME_MAX ||
-            ((cmd == SD_SMUX_CMD_SYN || cmd == SD_SMUX_CMD_FIN || cmd == SD_SMUX_CMD_NOP) && len != 0) ||
-            (cmd == SD_SMUX_CMD_UPD && len != SD_SMUX_UPD_SIZE)) {
-            fprintf(stderr, "smux rx: invalid frame cmd=%u sid=%u len=%u\\n",
-                    (unsigned)cmd, sid, (unsigned)len);
+            ((cmd == SD_SMUX_CMD_SYN || cmd == SD_SMUX_CMD_FIN ||
+              cmd == SD_SMUX_CMD_NOP) && len != 0) ||
+            (cmd == SD_SMUX_CMD_UPD && len != SD_SMUX_UPD_SIZE) ||
+            (cmd == SD_SMUX_CMD_NOP && sid != 0) ||
+            (cmd == SD_SMUX_CMD_SYN && (sid == 0 || (sid & 1u) != 0))) {
+            fprintf(stderr, "smux rx: invalid frame cmd=%u sid=%u len=%u\n",
+                    (unsigned)cmd, (unsigned)sid, (unsigned)len);
             mark_failed(s);
             break;
         }
@@ -215,8 +343,8 @@ static void *rx_worker(void *arg) {
             if (!payload || noise_read_exact(s, payload, len)) {
                 free(payload);
                 if (!atomic_load(&s->stop)) {
-                    fprintf(stderr, "smux rx: payload read failed cmd=%u sid=%u len=%u\\n",
-                            (unsigned)cmd, sid, (unsigned)len);
+                    fprintf(stderr, "smux rx: payload read failed cmd=%u sid=%u len=%u\n",
+                            (unsigned)cmd, (unsigned)sid, (unsigned)len);
                     mark_failed(s);
                 }
                 break;
@@ -225,30 +353,31 @@ static void *rx_worker(void *arg) {
         rc = handle_frame(s, cmd, sid, payload, len);
         free(payload);
         if (rc) {
-            fprintf(stderr, "smux rx: rejected frame cmd=%u sid=%u len=%u\\n",
-                    (unsigned)cmd, sid, (unsigned)len);
+            fprintf(stderr, "smux rx: rejected frame cmd=%u sid=%u len=%u\n",
+                    (unsigned)cmd, (unsigned)sid, (unsigned)len);
             mark_failed(s);
             break;
         }
     }
     return NULL;
 }
+
 sd_smux_session *sd_smux_session_open(const char *resolver, const char *domain,
                                       const uint8_t pubkey[32], uint32_t conv) {
     sd_smux_session *s = calloc(1, sizeof(*s));
     int rc;
     if (!s) return NULL;
     atomic_init(&s->stop, 0);
+    s->next_client_stream_id = 1;
     s->transport = sd_noise_kcp_open(resolver, domain, pubkey, conv);
     if (!s->transport) goto fail;
     s->conv = sd_noise_kcp_conv(s->transport);
-    s->peer_window = SD_SMUX_INITIAL_PEER_WINDOW;
     if (pthread_mutex_init(&s->lock, NULL)) goto fail;
     s->lock_ready = 1;
     if (pthread_mutex_init(&s->tx_lock, NULL)) goto fail;
     s->tx_ready = 1;
-    if (pthread_mutex_init(&s->stream_tx_lock, NULL)) goto fail;
-    s->stream_tx_ready = 1;
+    if (pthread_cond_init(&s->tx_changed, NULL)) goto fail;
+    s->tx_cond_ready = 1;
     if (pthread_cond_init(&s->changed, NULL)) goto fail;
     s->cond_ready = 1;
     rc = pthread_create(&s->rx_thread, NULL, rx_worker, s);
@@ -261,52 +390,107 @@ fail:
     if (s->rx_started) pthread_join(s->rx_thread, NULL);
     if (s->transport) sd_noise_kcp_close(s->transport);
     if (s->cond_ready) pthread_cond_destroy(&s->changed);
-    if (s->stream_tx_ready) pthread_mutex_destroy(&s->stream_tx_lock);
+    if (s->tx_cond_ready) pthread_cond_destroy(&s->tx_changed);
     if (s->tx_ready) pthread_mutex_destroy(&s->tx_lock);
     if (s->lock_ready) pthread_mutex_destroy(&s->lock);
     free(s);
     return NULL;
 }
-int sd_smux_session_open_stream(sd_smux_session *s) {
-    int rc;
-    if (!s) { errno = EINVAL; return -1; }
-    pthread_mutex_lock(&s->stream_tx_lock);
-    pthread_mutex_lock(&s->lock);
-    if (s->opened || s->failed || atomic_load(&s->stop)) {
-        pthread_mutex_unlock(&s->lock);
-        pthread_mutex_unlock(&s->stream_tx_lock);
-        errno = EPIPE;
-        return -1;
-    }
-    s->opened = 1;
-    pthread_mutex_unlock(&s->lock);
 
-    /* Serialize SYN before any application PSH or FIN frame. */
-    rc = send_frame(s, SD_SMUX_CMD_SYN, NULL, 0);
-    pthread_mutex_unlock(&s->stream_tx_lock);
-    return rc;
+sd_smux_stream *sd_smux_session_open_stream_ex(sd_smux_session *s) {
+    struct sd_smux_stream *st;
+    uint32_t sid;
+    if (!s) { errno = EINVAL; return NULL; }
+    pthread_mutex_lock(&s->lock);
+    if (s->failed || atomic_load(&s->stop) ||
+        s->next_client_stream_id == 0 ||
+        s->next_client_stream_id > UINT32_MAX - 2u ||
+        s->stream_count >= SMUX_MAX_STREAMS) {
+        pthread_mutex_unlock(&s->lock);
+        errno = EPIPE;
+        return NULL;
+    }
+    sid = s->next_client_stream_id;
+    st = new_stream_locked(s, sid, 1);
+    if (!st) {
+        pthread_mutex_unlock(&s->lock);
+        errno = ENOMEM;
+        return NULL;
+    }
+    s->next_client_stream_id += 2u;
+    pthread_mutex_unlock(&s->lock);
+    if (send_frame(s, SD_SMUX_CMD_SYN, sid, NULL, 0)) {
+        errno = EPIPE;
+        return NULL;
+    }
+    return st;
 }
-ssize_t sd_smux_session_write(sd_smux_session *s, const void *buffer,
-                              size_t len, int timeout_ms) {
+
+sd_smux_stream *sd_smux_session_accept_stream(sd_smux_session *s,
+                                             int timeout_ms) {
+    struct timespec deadline;
+    struct sd_smux_stream *st;
+    int rc;
+    if (!s || timeout_ms < -1) { errno = EINVAL; return NULL; }
+    if (timeout_ms >= 0) deadline_from_now(&deadline, timeout_ms);
+    pthread_mutex_lock(&s->lock);
+    for (;;) {
+        for (st = s->streams; st; st = st->next) {
+            if (!st->local_initiated && !st->accepted) {
+                st->accepted = 1;
+                pthread_mutex_unlock(&s->lock);
+                return st;
+            }
+        }
+        if (s->failed || atomic_load(&s->stop)) {
+            pthread_mutex_unlock(&s->lock);
+            errno = EPIPE;
+            return NULL;
+        }
+        if (timeout_ms == 0) {
+            pthread_mutex_unlock(&s->lock);
+            errno = EAGAIN;
+            return NULL;
+        }
+        if (timeout_ms < 0) rc = pthread_cond_wait(&s->changed, &s->lock);
+        else rc = pthread_cond_timedwait(&s->changed, &s->lock, &deadline);
+        if (rc == ETIMEDOUT) {
+            pthread_mutex_unlock(&s->lock);
+            errno = ETIMEDOUT;
+            return NULL;
+        }
+        if (rc) {
+            pthread_mutex_unlock(&s->lock);
+            errno = rc;
+            return NULL;
+        }
+    }
+}
+
+uint32_t sd_smux_stream_id(const sd_smux_stream *st) {
+    return st ? st->id : 0;
+}
+
+ssize_t sd_smux_stream_write(sd_smux_stream *st, const void *buffer,
+                             size_t len, int timeout_ms) {
+    sd_smux_session *s;
     const uint8_t *p = buffer;
     struct timespec deadline;
     size_t sent = 0;
     ssize_t result;
     int rc, saved_errno = 0;
-    if (!s || (!buffer && len) || timeout_ms < -1) { errno = EINVAL; return -1; }
+    if (!st || (!buffer && len) || timeout_ms < -1) {
+        errno = EINVAL;
+        return -1;
+    }
     if (!len) return 0;
+    s = st->session;
     if (timeout_ms >= 0) deadline_from_now(&deadline, timeout_ms);
-
-    /*
-     * Hold this lock for the entire write call, not just each frame. This
-     * preserves byte-stream order across concurrent writers and prevents a
-     * concurrent CloseWrite from placing FIN ahead of reserved PSH data.
-     */
-    pthread_mutex_lock(&s->stream_tx_lock);
+    pthread_mutex_lock(&st->write_lock);
     pthread_mutex_lock(&s->lock);
-    if (!s->opened) {
+    if (!st->local_initiated && !st->accepted) {
         pthread_mutex_unlock(&s->lock);
-        pthread_mutex_unlock(&s->stream_tx_lock);
+        pthread_mutex_unlock(&st->write_lock);
         errno = ENOTCONN;
         return -1;
     }
@@ -317,25 +501,25 @@ ssize_t sd_smux_session_write(sd_smux_session *s, const void *buffer,
         pthread_mutex_lock(&s->lock);
         for (;;) {
             int32_t inflight, available;
-            if (s->failed || atomic_load(&s->stop) || s->local_fin) {
+            if (s->failed || atomic_load(&s->stop) || st->local_fin) {
                 pthread_mutex_unlock(&s->lock);
                 saved_errno = EPIPE;
                 result = sent ? (ssize_t)sent : -1;
                 goto done;
             }
-            inflight = (int32_t)(s->num_written - s->peer_consumed);
+            inflight = (int32_t)(st->num_written - st->peer_consumed);
             if (inflight < 0) {
                 pthread_mutex_unlock(&s->lock);
                 saved_errno = EPROTO;
                 result = sent ? (ssize_t)sent : -1;
                 goto done;
             }
-            available = (int32_t)(s->peer_window - (uint32_t)inflight);
+            available = (int32_t)(st->peer_window - (uint32_t)inflight);
             if (available > 0) {
                 chunk = len - sent;
                 if (chunk > (size_t)available) chunk = (size_t)available;
                 if (chunk > SMUX_FRAME_MAX) chunk = SMUX_FRAME_MAX;
-                s->num_written += (uint32_t)chunk;
+                st->num_written += (uint32_t)chunk;
                 break;
             }
             if (timeout_ms < 0) rc = pthread_cond_wait(&s->changed, &s->lock);
@@ -354,7 +538,7 @@ ssize_t sd_smux_session_write(sd_smux_session *s, const void *buffer,
             }
         }
         pthread_mutex_unlock(&s->lock);
-        if (send_frame(s, SD_SMUX_CMD_PSH, p + sent, chunk)) {
+        if (send_frame(s, SD_SMUX_CMD_PSH, st->id, p + sent, chunk)) {
             saved_errno = EPIPE;
             result = sent ? (ssize_t)sent : -1;
             goto done;
@@ -362,25 +546,37 @@ ssize_t sd_smux_session_write(sd_smux_session *s, const void *buffer,
         sent += chunk;
     }
     result = (ssize_t)sent;
-
 done:
-    pthread_mutex_unlock(&s->stream_tx_lock);
+    pthread_mutex_unlock(&st->write_lock);
     if (saved_errno) errno = saved_errno;
     return result;
 }
-ssize_t sd_smux_session_read(sd_smux_session *s, void *buffer,
-                             size_t capacity, int timeout_ms) {
+
+ssize_t sd_smux_stream_read(sd_smux_stream *st, void *buffer,
+                            size_t capacity, int timeout_ms) {
+    sd_smux_session *s;
     struct timespec deadline;
     size_t n;
     uint32_t consumed, update_threshold;
     int send_update, rc;
-    if (!s || !buffer || capacity == 0 || timeout_ms < -1) { errno = EINVAL; return -1; }
+    if (!st || !buffer || capacity == 0 || timeout_ms < -1) {
+        errno = EINVAL;
+        return -1;
+    }
+    s = st->session;
     if (timeout_ms >= 0) deadline_from_now(&deadline, timeout_ms);
     pthread_mutex_lock(&s->lock);
     for (;;) {
-        if (s->buffer_length) break;
-        if (s->peer_fin) { pthread_mutex_unlock(&s->lock); return 0; }
-        if (s->failed || atomic_load(&s->stop)) { pthread_mutex_unlock(&s->lock); errno = EPIPE; return -1; }
+        if (st->buffer_length) break;
+        if (st->peer_fin) {
+            pthread_mutex_unlock(&s->lock);
+            return 0;
+        }
+        if (s->failed || atomic_load(&s->stop)) {
+            pthread_mutex_unlock(&s->lock);
+            errno = EPIPE;
+            return -1;
+        }
         if (timeout_ms < 0) rc = pthread_cond_wait(&s->changed, &s->lock);
         else rc = pthread_cond_timedwait(&s->changed, &s->lock, &deadline);
         if (rc == ETIMEDOUT) {
@@ -388,64 +584,108 @@ ssize_t sd_smux_session_read(sd_smux_session *s, void *buffer,
             errno = ETIMEDOUT;
             return -1;
         }
-        if (rc) { pthread_mutex_unlock(&s->lock); errno = rc; return -1; }
+        if (rc) {
+            pthread_mutex_unlock(&s->lock);
+            errno = rc;
+            return -1;
+        }
     }
     {
-        uint32_t before = s->num_read;
-        n = take_buffer(s, buffer, capacity);
-        s->num_read += (uint32_t)n;
-        s->consumed_since_update += (uint32_t)n;
-        update_threshold = SMUX_BUFFER_MAX / 2u;
-        send_update = before == 0 || s->consumed_since_update >= update_threshold;
-        if (send_update) s->consumed_since_update = 0;
-        consumed = s->num_read;
+        uint32_t before = st->num_read;
+        n = take_buffer(st, buffer, capacity);
+        st->num_read += (uint32_t)n;
+        st->consumed_since_update += (uint32_t)n;
+        s->buffered_bytes -= n;
+        update_threshold = SMUX_STREAM_BUFFER_MAX / 2u;
+        send_update = before == 0 ||
+                      st->consumed_since_update >= update_threshold;
+        if (send_update) st->consumed_since_update = 0;
+        consumed = st->num_read;
     }
     pthread_cond_broadcast(&s->changed);
     pthread_mutex_unlock(&s->lock);
     if (send_update) {
         uint8_t payload[SD_SMUX_UPD_SIZE];
         put_le32(payload, consumed);
-        put_le32(payload + 4, SMUX_BUFFER_MAX);
-        if (send_frame(s, SD_SMUX_CMD_UPD, payload, sizeof(payload))) {
-            errno = EPIPE; return -1;
+        put_le32(payload + 4, SMUX_STREAM_BUFFER_MAX);
+        if (send_frame(s, SD_SMUX_CMD_UPD, st->id, payload, sizeof(payload))) {
+            errno = EPIPE;
+            return -1;
         }
     }
     return (ssize_t)n;
 }
-int sd_smux_session_close_write(sd_smux_session *s) {
-    int should_send = 0, rc = 0;
-    if (!s) { errno = EINVAL; return -1; }
-    pthread_mutex_lock(&s->stream_tx_lock);
+
+int sd_smux_stream_close_write(sd_smux_stream *st) {
+    sd_smux_session *s;
+    int rc = 0;
+    if (!st) { errno = EINVAL; return -1; }
+    s = st->session;
+    pthread_mutex_lock(&st->write_lock);
     pthread_mutex_lock(&s->lock);
-    if (s->local_fin) {
+    if (st->local_fin) {
         pthread_mutex_unlock(&s->lock);
-        pthread_mutex_unlock(&s->stream_tx_lock);
+        pthread_mutex_unlock(&st->write_lock);
         return 0;
     }
-    if (!s->opened) {
+    if ((!st->local_initiated && !st->accepted) ||
+        s->failed || atomic_load(&s->stop)) {
         pthread_mutex_unlock(&s->lock);
-        pthread_mutex_unlock(&s->stream_tx_lock);
-        errno = ENOTCONN;
-        return -1;
-    }
-    if (s->failed || atomic_load(&s->stop)) {
-        pthread_mutex_unlock(&s->lock);
-        pthread_mutex_unlock(&s->stream_tx_lock);
+        pthread_mutex_unlock(&st->write_lock);
         errno = EPIPE;
         return -1;
     }
-    s->local_fin = 1;
-    should_send = 1;
+    st->local_fin = 1;
     pthread_mutex_unlock(&s->lock);
-
-    /* The stream TX lock guarantees every earlier PSH is on the wire first. */
-    if (should_send) rc = send_frame(s, SD_SMUX_CMD_FIN, NULL, 0);
-    pthread_mutex_unlock(&s->stream_tx_lock);
+    rc = send_frame(s, SD_SMUX_CMD_FIN, st->id, NULL, 0);
+    pthread_mutex_unlock(&st->write_lock);
     if (rc) { errno = EPIPE; return -1; }
     return 0;
 }
-uint32_t sd_smux_session_conv(const sd_smux_session *s) { return s ? s->conv : 0; }
+
+/* Compatibility wrappers keep the previous one-stream call sites working. */
+int sd_smux_session_open_stream(sd_smux_session *s) {
+    sd_smux_stream *st = sd_smux_session_open_stream_ex(s);
+    if (!st) return -1;
+    pthread_mutex_lock(&s->lock);
+    if (!s->default_stream) s->default_stream = st;
+    pthread_mutex_unlock(&s->lock);
+    return 0;
+}
+ssize_t sd_smux_session_read(sd_smux_session *s, void *buffer,
+                             size_t capacity, int timeout_ms) {
+    sd_smux_stream *st;
+    if (!s) { errno = EINVAL; return -1; }
+    pthread_mutex_lock(&s->lock);
+    st = s->default_stream;
+    pthread_mutex_unlock(&s->lock);
+    if (!st) { errno = ENOTCONN; return -1; }
+    return sd_smux_stream_read(st, buffer, capacity, timeout_ms);
+}
+ssize_t sd_smux_session_write(sd_smux_session *s, const void *buffer,
+                              size_t len, int timeout_ms) {
+    sd_smux_stream *st;
+    if (!s) { errno = EINVAL; return -1; }
+    pthread_mutex_lock(&s->lock);
+    st = s->default_stream;
+    pthread_mutex_unlock(&s->lock);
+    if (!st) { errno = ENOTCONN; return -1; }
+    return sd_smux_stream_write(st, buffer, len, timeout_ms);
+}
+int sd_smux_session_close_write(sd_smux_session *s) {
+    sd_smux_stream *st;
+    if (!s) { errno = EINVAL; return -1; }
+    pthread_mutex_lock(&s->lock);
+    st = s->default_stream;
+    pthread_mutex_unlock(&s->lock);
+    if (!st) { errno = ENOTCONN; return -1; }
+    return sd_smux_stream_close_write(st);
+}
+uint32_t sd_smux_session_conv(const sd_smux_session *s) {
+    return s ? s->conv : 0;
+}
 void sd_smux_session_close(sd_smux_session *s) {
+    struct sd_smux_stream *st, *next;
     if (!s) return;
     atomic_store(&s->stop, 1);
     if (s->lock_ready) {
@@ -453,12 +693,22 @@ void sd_smux_session_close(sd_smux_session *s) {
         pthread_cond_broadcast(&s->changed);
         pthread_mutex_unlock(&s->lock);
     }
+    if (s->tx_ready && s->tx_cond_ready) {
+        pthread_mutex_lock(&s->tx_lock);
+        pthread_cond_broadcast(&s->tx_changed);
+        pthread_mutex_unlock(&s->tx_lock);
+    }
     if (s->transport) sd_noise_kcp_shutdown(s->transport);
     if (s->rx_started) pthread_join(s->rx_thread, NULL);
     if (s->transport) sd_noise_kcp_close(s->transport);
-    free(s->buffer);
+    for (st = s->streams; st; st = next) {
+        next = st->next;
+        free(st->buffer);
+        if (st->write_lock_ready) pthread_mutex_destroy(&st->write_lock);
+        free(st);
+    }
     if (s->cond_ready) pthread_cond_destroy(&s->changed);
-    if (s->stream_tx_ready) pthread_mutex_destroy(&s->stream_tx_lock);
+    if (s->tx_cond_ready) pthread_cond_destroy(&s->tx_changed);
     if (s->tx_ready) pthread_mutex_destroy(&s->tx_lock);
     if (s->lock_ready) pthread_mutex_destroy(&s->lock);
     free(s);
