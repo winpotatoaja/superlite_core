@@ -2,6 +2,7 @@
 #define SLOWDNS_NOISE_KCP_H
 #include <stddef.h>
 #include <stdint.h>
+#include <signal.h>
 
 typedef struct sd_noise_kcp sd_noise_kcp;
 
@@ -13,6 +14,9 @@ typedef struct sd_noise_kcp sd_noise_kcp;
 sd_noise_kcp *sd_noise_kcp_open(const char *resolver, const char *domain,
                                 const uint8_t server_pubkey[32],
                                 uint32_t kcp_conv);
+sd_noise_kcp *sd_noise_kcp_open_cancellable(
+    const char *resolver, const char *domain, const uint8_t server_pubkey[32],
+    uint32_t kcp_conv, const volatile sig_atomic_t *stop_flag);
 int sd_noise_kcp_read(sd_noise_kcp *conn, void *buf, size_t capacity,
                       size_t *read_len);
 int sd_noise_kcp_write(sd_noise_kcp *conn, const void *buf, size_t len);
