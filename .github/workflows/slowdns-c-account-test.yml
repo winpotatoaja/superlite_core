@@ -23,8 +23,8 @@ jobs:
       SLOWDNS_DOMAIN: ns-ten.duduls.my.id
       SLOWDNS_RESOLVER: 8.8.8.8
       SLOWDNS_USERNAME: yah
-      SLOWDNS_PUBKEY: \${{ secrets.SLOWDNS_PUBKEY }}
-      SLOWDNS_PASSWORD: \${{ secrets.SLOWDNS_PASSWORD }}
+      SLOWDNS_PUBKEY: ${{ secrets.SLOWDNS_PUBKEY }}
+      SLOWDNS_PASSWORD: ${{ secrets.SLOWDNS_PASSWORD }}
 
     steps:
       - name: Checkout C client
