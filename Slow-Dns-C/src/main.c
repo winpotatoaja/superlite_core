@@ -58,6 +58,46 @@ static uint64_t monotonic_ms(void) {
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
 }
 
+static int write_connected_status(const char *path, uint32_t conv) {
+    char line[96];
+    size_t length, offset = 0;
+    int fd;
+    int n;
+
+    if (!path || !*path) return 0;
+    n = snprintf(line, sizeof(line), "%ld %08x\\n", (long)getpid(), conv);
+    if (n <= 0 || (size_t)n >= sizeof(line)) {
+        errno = EOVERFLOW;
+        return -1;
+    }
+    length = (size_t)n;
+    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd < 0) return -1;
+    while (offset < length) {
+        ssize_t written = write(fd, line + offset, length - offset);
+        if (written < 0 && errno == EINTR) continue;
+        if (written <= 0) {
+            int saved = written < 0 ? errno : EIO;
+            close(fd);
+            unlink(path);
+            errno = saved;
+            return -1;
+        }
+        offset += (size_t)written;
+    }
+    if (close(fd) != 0) {
+        int saved = errno;
+        unlink(path);
+        errno = saved;
+        return -1;
+    }
+    return 0;
+}
+
+static void clear_connected_status(const char *path) {
+    if (path && *path) (void)unlink(path);
+}
+
 static unsigned next_reconnect_delay(unsigned current) {
     if (current >= RECONNECT_MAX_DELAY_SEC / 2u)
         return RECONNECT_MAX_DELAY_SEC;
@@ -81,9 +121,10 @@ static void usage(FILE *out, const char *program) {
     fprintf(out,
         "Usage:\n"
         "  %s -udp IPv4[:PORT] (-pubkey HEX|-pubkey-file FILE) "
-        "[-qtype ns] DOMAIN LOCALADDR\n\n"
+        "[-qtype ns] [-status-file FILE] DOMAIN LOCALADDR\n\n"
         "Example:\n"
         "  %s -udp 1.1.1.1:53 -qtype ns -pubkey-file server.pub "
+        "-status-file /var/run/slowdns-c.connected "
         "t.example.com 127.0.0.1:7000\n\n"
         "C port currently supports HTTP Custom DNS QTYPE NS only.\n"
         "DOMAIN is the tunnel DNS zone. LOCALADDR is the local TCP listener.\n",
@@ -174,7 +215,7 @@ static int random_conv(uint32_t *conv) {
 static int parse_options(int argc, char **argv, const char **resolver,
                          const char **pubkey_hex, const char **pubkey_file,
                          const char **qtype, const char **domain,
-                         const char **local_addr) {
+                         const char **local_addr, const char **status_file) {
     int i;
     *resolver = NULL;
     *pubkey_hex = NULL;
@@ -182,6 +223,7 @@ static int parse_options(int argc, char **argv, const char **resolver,
     *qtype = "ns";
     *domain = NULL;
     *local_addr = NULL;
+    *status_file = NULL;
 
     for (i = 1; i < argc; ++i) {
         const char *arg = argv[i];
@@ -203,6 +245,10 @@ static int parse_options(int argc, char **argv, const char **resolver,
         } else if (!strcmp(arg, "-qtype") || !strcmp(arg, "--qtype")) {
             if (++i >= argc) return -1;
             *qtype = argv[i];
+        } else if (!strcmp(arg, "-status-file") ||
+                   !strcmp(arg, "--status-file")) {
+            if (++i >= argc || !argv[i][0]) return -1;
+            *status_file = argv[i];
         } else if (arg[0] == '-') {
             fprintf(stderr, "unknown option: %s\n", arg);
             return -1;
@@ -590,6 +636,7 @@ static int run_session(sd_smux_session *session, int listener) {
 
 int main(int argc, char **argv) {
     const char *resolver, *pubkey_hex, *pubkey_file, *qtype, *domain, *local_addr;
+    const char *status_file;
     uint8_t pubkey[32];
     uint32_t conv;
     unsigned reconnect_delay = RECONNECT_INITIAL_DELAY_SEC;
@@ -597,7 +644,7 @@ int main(int argc, char **argv) {
     struct sigaction action;
 
     parse_rc = parse_options(argc, argv, &resolver, &pubkey_hex, &pubkey_file,
-                             &qtype, &domain, &local_addr);
+                             &qtype, &domain, &local_addr, &status_file);
     if (parse_rc == 1) {
         usage(stdout, argv[0]);
         return 0;
@@ -633,6 +680,7 @@ int main(int argc, char **argv) {
     (void)sigaction(SIGTERM, &action, NULL);
     (void)signal(SIGPIPE, SIG_IGN);
 
+    clear_connected_status(status_file);
     listener = open_tcp_listener(local_addr);
     if (listener < 0) {
         memset(pubkey, 0, sizeof(pubkey));
@@ -671,8 +719,17 @@ int main(int argc, char **argv) {
             session_started = monotonic_ms();
             fprintf(stderr, "Noise NK and smux v2 session ready (conv=%08x)\n",
                     sd_smux_session_conv(session));
+            if (write_connected_status(status_file,
+                                       sd_smux_session_conv(session)) != 0) {
+                fprintf(stderr, "cannot write tunnel status file %s: %s\n",
+                        status_file ? status_file : "(unset)", strerror(errno));
+                sd_smux_session_close(session);
+                exit_status = 1;
+                break;
+            }
 
             session_rc = run_session(session, listener);
+            clear_connected_status(status_file);
             sd_smux_session_close(session);
 
             if (session_rc == 0 || stop_requested) break;
@@ -699,6 +756,7 @@ int main(int argc, char **argv) {
 
     if (stop_requested) fprintf(stderr, "SlowDNS C stopped\n");
     close(listener);
+    clear_connected_status(status_file);
     memset(pubkey, 0, sizeof(pubkey));
     return exit_status;
 }
