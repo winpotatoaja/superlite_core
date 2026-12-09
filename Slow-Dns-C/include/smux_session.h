@@ -2,6 +2,7 @@
 #define SLOWDNS_SMUX_SESSION_H
 #include <stddef.h>
 #include <stdint.h>
+#include <signal.h>
 #include <sys/types.h>
 
 typedef struct sd_smux_session sd_smux_session;
@@ -11,6 +12,9 @@ typedef struct sd_smux_stream sd_smux_stream;
 sd_smux_session *sd_smux_session_open(const char *resolver, const char *domain,
                                       const uint8_t server_pubkey[32],
                                       uint32_t kcp_conv);
+sd_smux_session *sd_smux_session_open_cancellable(
+    const char *resolver, const char *domain, const uint8_t server_pubkey[32],
+    uint32_t kcp_conv, const volatile sig_atomic_t *stop_flag);
 
 /* Client-created streams use odd IDs: 1, 3, 5, ... */
 sd_smux_stream *sd_smux_session_open_stream_ex(sd_smux_session *session);
