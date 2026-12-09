@@ -43,7 +43,7 @@ No-delay 1, interval 20 ms, fast-resend 2, no congestion window, stream mode, 51
 ## Verified TCP/CLI coverage
 
 - CLI help and argument validation, hex public-key parsing, QTYPE restriction and invalid DNS-zone checks.
-- Reconnect supervisor test using a deliberately malformed DNS responder: repeated handshake failures trigger retry/backoff while the local TCP listener remains bound, and SIGTERM stops the process.
+- Reconnect supervisor test using a deliberately malformed DNS responder: repeated handshake failures trigger retry/backoff while the local TCP listener remains bound, SIGTERM cancels an in-progress handshake promptly, and the process exits cleanly.
 - C CLI against a Go HTTP Custom NS + KCP + Noise NK + smux v2 echo peer.
 - 400,123-byte TCP echo through the full C tunnel, with TCP half-close and response-to-EOF validation.
 - The C binary is built by the test workflow; the OpenWrt workflow also runs protocol, TCP echo, ASan and UBSan checks.
