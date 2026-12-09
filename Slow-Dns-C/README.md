@@ -1,11 +1,27 @@
 # SlowDNS C port
 
-C port in progress. The Go implementation at \`../Slow-Dns\` remains the behavioral reference.
+The Go client under \`../Slow-Dns\` remains the production reference and fallback. This directory is a separate C implementation track; it is not installed or selected by the OpenWrt package yet.
 
-Current milestone:
-- Vendored KCP C source pinned to skywind3000/kcp commit \`7346e366f1928dd727ecbb53253454fdaecaebb7\`.
-- Native profile setup is intended to match the Go client: no-delay 1, interval 20 ms, fast resend 2, no congestion window, stream mode, windows 512, MTU derived from HTTP Custom DNS name capacity.
-- Added ACK-only immediate flush matching kcp-go's \`SetACKNoDelay(true)\`. It does not force a full KCP flush, retransmit PUSH data, or flush probes.
-- Unit test verifies immediate ACK on input when enabled and deferred ACK when disabled.
+## Implemented and verified
 
-This is not a working replacement binary yet. HTTP Custom DNS framing/NS decoding, Noise_NK, smux v2, local TCP listener, and the UDP event loop remain to be ported and tested.
+- HTTP Custom QNAME framing: 8-byte ClientID, E3 data / E8 poll markers, random padding, one-byte KCP datagram size, lower-case unpadded Base32 and 63-octet labels.
+- DNS query construction with independent random transaction IDs and an EDNS0 OPT record (UDP payload 4096).
+- DNS response parser and NS name-carrier decoder, including compressed names and the observed \`dnstt.invalid\` RDATA suffix.
+- NS transport MTU derived from the configured domain. For \`ns-ten.duduls.my.id\`, the calculated MTU is 130 bytes.
+- KCP C source pinned to skywind3000/kcp commit \`7346e366f1928dd727ecbb53253454fdaecaebb7\`, with stream mode and immediate ACK flush matching the current native Go profile.
+- Noise_NK_25519_ChaChaPoly_BLAKE2s C client and encrypted stream, verified against the Go Noise server.
+- smux v2 frame codec and stream window update primitives, verified against \`github.com/xtaci/smux v1.5.58\`.
+- Unit, cross-language interoperability, AddressSanitizer, and UndefinedBehaviorSanitizer tests.
+
+## Current KCP profile
+
+No-delay 1, interval 20 ms, fast-resend 2, no congestion window, stream mode, 512 send/receive windows, ACK no-delay enabled, and MTU derived from the domain's DNS wire-name capacity.
+
+## Still to port before a usable C client
+
+- UDP DNS packet transport and response-driven polling/replay.
+- KCP connection lifecycle, timers, receive/write synchronization and Noise-over-KCP adapter.
+- smux v2 session loop with multiple streams and proper half-close/window backpressure.
+- TCP listener, command-line compatibility, reconnect/cleanup and OpenWrt integration.
+
+Do not replace \`/usr/bin/slowdns\` with this test-stage source. The Go binary remains the known-good implementation until the complete C client passes an end-to-end test against the real server.

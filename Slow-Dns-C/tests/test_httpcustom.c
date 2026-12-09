@@ -11,7 +11,10 @@ static size_t nsresp(uint8_t*w,size_t cap,const char*suffix){const char*owner[]=
 static int capcb(const uint8_t*p,size_t n,void*x){(void)p;*(size_t*)x+=n;return 0;}
 int main(void){const uint8_t id[8]={0,1,2,3,4,5,6,7},pkt[]={0xaa,0xbb,0xcc},pad[]={9,8,7};uint8_t f[256],q[1500],dns[512],*out=NULL;size_t fn,qn,dn,on=0,bytes=0;uint8_t joined[]={0,3,0xaa,0xbb,0xcc,0,2,0xdd,0xee};uint8_t kcp[26]={0};hc_packet_queue r,o;uint8_t*sel=NULL;size_t sn=0;int ir=0;
 assert(hc_encode_frame(id,pkt,3,pad,3,f,sizeof(f),&fn)==0&&fn==16&&f[8]==0xe3&&f[12]==3);assert(hc_encode_frame(id,NULL,0,pad,3,f,sizeof(f),&fn)!=0);
-assert(hc_build_query(id,pkt,3,"example.com",2,q,sizeof(q),&qn)==0&&qn>40&&q[5]==1&&q[11]==1);
+assert(hc_transport_mtu("ns-ten.duduls.my.id",2)==130);
+assert(hc_transport_mtu("example.com",2)>130);
+assert(hc_build_query(id,pkt,3,"ns-ten.duduls.my.id",2,q,sizeof(q),&qn)==0&&qn>40&&q[5]==1&&q[11]==1);
+assert(hc_build_query(id,pkt,131,"ns-ten.duduls.my.id",2,q,sizeof(q),&qn)!=0);
 dn=nsresp(dns,sizeof(dns),"dnstt.invalid");assert(hc_decode_response(dns,dn,"example.com",2,&out,&on)==0&&on==10&&!memcmp(out,"ns-payload",10));free(out);out=NULL;
 dn=nsresp(dns,sizeof(dns),"example.com");assert(hc_decode_response(dns,dn,"example.com",2,&out,&on)==0&&on==10&&!memcmp(out,"ns-payload",10));free(out);out=NULL;
 dn=nsresp(dns,sizeof(dns),"bad.invalid");assert(hc_decode_response(dns,dn,"example.com",2,&out,&on)==0&&on==0&&out==NULL);

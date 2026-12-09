@@ -10,6 +10,7 @@
 typedef struct hc_packet { uint8_t *data; size_t len; struct hc_packet *next; } hc_packet;
 typedef struct hc_packet_queue { hc_packet *head,*tail; size_t count,limit; } hc_packet_queue;
 int hc_encode_frame(const uint8_t client_id[8],const uint8_t *packet,size_t packet_len,const uint8_t *pad,size_t pad_len,uint8_t *out,size_t cap,size_t *out_len);
+int hc_transport_mtu(const char *domain,uint16_t qtype);
 int hc_build_query(const uint8_t client_id[8],const uint8_t *packet,size_t packet_len,const char *domain,uint16_t qtype,uint8_t *out,size_t cap,size_t *out_len);
 int hc_decode_response(const uint8_t *wire,size_t wire_len,const char *domain,uint16_t qtype,uint8_t **payload,size_t *payload_len);
 typedef int (*hc_packet_cb)(const uint8_t *packet,size_t packet_len,void *ctx);
