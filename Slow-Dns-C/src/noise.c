@@ -1,4 +1,5 @@
 #include "noise.h"
+#include "blake2s.h"
 #include <limits.h>
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
@@ -17,26 +18,59 @@ static void put_le64(uint8_t*p,uint64_t v){unsigned i;for(i=0;i<8;i++)p[i]=(uint
 static void make_nonce(uint64_t n,uint8_t iv[12]){memset(iv,0,4);put_le64(iv+4,n);}
 
 static int hash_parts(const uint8_t*a,size_t an,const uint8_t*b,size_t bn,uint8_t out[32]){
-    EVP_MD_CTX*c=EVP_MD_CTX_new();unsigned int n=0;int ok=-1;
-    if(!c)return -1;
-    if(EVP_DigestInit_ex(c,EVP_blake2s256(),NULL)!=1)goto done;
-    if(an&&EVP_DigestUpdate(c,a,an)!=1)goto done;
-    if(bn&&EVP_DigestUpdate(c,b,bn)!=1)goto done;
-    if(EVP_DigestFinal_ex(c,out,&n)!=1||n!=32)goto done;
-    ok=0;
-done:EVP_MD_CTX_free(c);return ok;
+    sd_blake2s_ctx ctx;
+    int ok = -1;
+
+    memset(&ctx, 0, sizeof(ctx));
+    if (sd_blake2s_init(&ctx)) goto done;
+    if (an && sd_blake2s_update(&ctx, a, an)) goto done;
+    if (bn && sd_blake2s_update(&ctx, b, bn)) goto done;
+    if (sd_blake2s_final(&ctx, out)) goto done;
+    ok = 0;
+
+done:
+    OPENSSL_cleanse(&ctx, sizeof(ctx));
+    return ok;
 }
 
-/* HMAC-BLAKE2s with the 64-byte BLAKE2s block size. */
+/* Noise HKDF uses HMAC-BLAKE2s with the 64-byte BLAKE2s block size. */
 static int hmac_blake2s(const uint8_t key[32],const uint8_t*msg,size_t msg_len,uint8_t out[32]){
-    uint8_t ipad[64],opad[64],inner[32];EVP_MD_CTX*c=NULL;unsigned int n=0;size_t i;int ok=-1;
-    memset(ipad,0x36,sizeof(ipad));memset(opad,0x5c,sizeof(opad));
-    for(i=0;i<32;i++){ipad[i]^=key[i];opad[i]^=key[i];}
-    c=EVP_MD_CTX_new();if(!c)goto done;
-    if(EVP_DigestInit_ex(c,EVP_blake2s256(),NULL)!=1||EVP_DigestUpdate(c,ipad,sizeof(ipad))!=1||(msg_len&&EVP_DigestUpdate(c,msg,msg_len)!=1)||EVP_DigestFinal_ex(c,inner,&n)!=1||n!=32)goto done;
-    if(EVP_DigestInit_ex(c,EVP_blake2s256(),NULL)!=1||EVP_DigestUpdate(c,opad,sizeof(opad))!=1||EVP_DigestUpdate(c,inner,sizeof(inner))!=1||EVP_DigestFinal_ex(c,out,&n)!=1||n!=32)goto done;
-    ok=0;
-done:EVP_MD_CTX_free(c);OPENSSL_cleanse(ipad,sizeof(ipad));OPENSSL_cleanse(opad,sizeof(opad));OPENSSL_cleanse(inner,sizeof(inner));return ok;
+    uint8_t ipad[64], opad[64], inner[32];
+    sd_blake2s_ctx ctx;
+    size_t i;
+    int ok = -1;
+
+    memset(&ctx, 0, sizeof(ctx));
+    memset(ipad, 0x36, sizeof(ipad));
+    memset(opad, 0x5c, sizeof(opad));
+    memset(inner, 0, sizeof(inner));
+    for (i = 0; i < 32; ++i) {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+
+    if (sd_blake2s_init(&ctx) ||
+        sd_blake2s_update(&ctx, ipad, sizeof(ipad)) ||
+        (msg_len && sd_blake2s_update(&ctx, msg, msg_len)) ||
+        sd_blake2s_final(&ctx, inner)) {
+        goto done;
+    }
+    OPENSSL_cleanse(&ctx, sizeof(ctx));
+
+    if (sd_blake2s_init(&ctx) ||
+        sd_blake2s_update(&ctx, opad, sizeof(opad)) ||
+        sd_blake2s_update(&ctx, inner, sizeof(inner)) ||
+        sd_blake2s_final(&ctx, out)) {
+        goto done;
+    }
+    ok = 0;
+
+done:
+    OPENSSL_cleanse(&ctx, sizeof(ctx));
+    OPENSSL_cleanse(ipad, sizeof(ipad));
+    OPENSSL_cleanse(opad, sizeof(opad));
+    OPENSSL_cleanse(inner, sizeof(inner));
+    return ok;
 }
 
 static int noise_init(noise_symmetric*s){
