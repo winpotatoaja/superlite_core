@@ -14,6 +14,7 @@ import (
     "github.com/xtaci/smux"
 )
 const zone = "ns-ten.duduls.my.id"
+const dnsQueueCapacity = 1 << 14
 type dnsToken struct { request *dnsttdns.Message; peer *net.UDPAddr }
 type kcpDatagram struct { data []byte; peer *net.UDPAddr }
 type dnsKCPPacketConn struct {
@@ -23,6 +24,8 @@ type dnsKCPPacketConn struct {
     firstPeer chan *net.UDPAddr
     closed chan struct{}
     once sync.Once
+    tokenDrops uint64
+    incomingDrops uint64
 }
 func split63(s string) []string {
     var out []string
@@ -92,18 +95,39 @@ func (c *dnsKCPPacketConn) readDNS() {
         if err != nil || len(frame) < 9 { continue }
         token := dnsToken{request: &request, peer: peer}
         marker := frame[8]
-        select { case c.tokens <- token: case <-c.closed: return; default: continue }
+        select {
+        case c.tokens <- token:
+        case <-c.closed:
+            return
+        default:
+            c.tokenDrops++
+            if c.tokenDrops <= 8 {
+                fmt.Printf("DNS token queue full: dropped=%d queued=%d capacity=%d marker=0x%02x\\n",
+                    c.tokenDrops, len(c.tokens), cap(c.tokens), marker)
+            }
+            continue
+        }
         if marker != 0xE3 { continue }
         if len(frame) < 13 { continue }
         packetLen := int(frame[12])
         if packetLen <= 0 || packetLen > len(frame)-13 { continue }
         item := kcpDatagram{data: append([]byte(nil), frame[13:13+packetLen]...), peer: peer}
         if first { first = false; select { case c.firstPeer <- peer: case <-c.closed: return } }
-        select { case c.incoming <- item: case <-c.closed: return }
+        select {
+        case c.incoming <- item:
+        case <-c.closed:
+            return
+        default:
+            c.incomingDrops++
+            if c.incomingDrops <= 8 {
+                fmt.Printf("DNS KCP input queue full: dropped=%d queued=%d capacity=%d\\n",
+                    c.incomingDrops, len(c.incoming), cap(c.incoming))
+            }
+        }
     }
 }
 func newDNSKCPPacketConn(conn *net.UDPConn) *dnsKCPPacketConn {
-    c := &dnsKCPPacketConn{conn: conn, incoming: make(chan kcpDatagram, 512), tokens: make(chan dnsToken, 512), firstPeer: make(chan *net.UDPAddr, 1), closed: make(chan struct{})}
+    c := &dnsKCPPacketConn{conn: conn, incoming: make(chan kcpDatagram, dnsQueueCapacity), tokens: make(chan dnsToken, dnsQueueCapacity), firstPeer: make(chan *net.UDPAddr, 1), closed: make(chan struct{})}
     go c.readDNS()
     return c
 }
