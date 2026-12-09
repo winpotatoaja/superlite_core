@@ -12,7 +12,7 @@ The Go client under \`../Slow-Dns\` remains the production reference and fallbac
 - KCP tunnel with a 10 ms update worker, DNS RX/poll worker, 512/512 windows, stream mode, immediate ACK flush and configured nodelay profile.
 - KCP short-read buffering and synchronized tunnel shutdown; verified by the C transport loopback test.
 - KCP C source pinned to skywind3000/kcp commit `7346e366f1928dd727ecbb53253454fdaecaebb7`.
-- Noise_NK_25519_ChaChaPoly_BLAKE2s C client and encrypted stream, verified against the Go Noise server and over KCP/HTTP Custom NS.
+- Noise_NK_25519_ChaChaPoly_BLAKE2s C client and encrypted stream, verified against the Go Noise server and over KCP/HTTP Custom NS. BLAKE2s-256 is provided by the bundled RFC 7693 implementation so the client does not require the optional `EVP_blake2s256` symbol from OpenWrt libcrypto; OpenSSL remains required for X25519 and ChaCha20-Poly1305.
 - smux v2 C session verified against `github.com/xtaci/smux v1.5.58`: odd client IDs, even server IDs, wire-arrival-ordered accept, per-stream flow control, FIN half-close lifecycle, and 10-second NOP keepalive.
 - Shared receive memory is capped at 4 MiB; PSH frames are FIFO-scheduled while SYN/FIN/UPD/NOP control frames retain priority and FIFO ordering.
 - C/Go interop covers five concurrent client streams, two server-created streams, and 7.5 MiB of aggregate response data, including shared-buffer backpressure, flow-control and stream cleanup.
