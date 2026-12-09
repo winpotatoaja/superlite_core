@@ -35,6 +35,10 @@ struct sd_kcp_tunnel {
     int timer_started;
     atomic_int stop;
     int failed;
+    uint8_t *read_pending;
+    size_t read_pending_capacity;
+    size_t read_pending_length;
+    size_t read_pending_offset;
 };
 
 static uint64_t monotonic_ms64(void) {
@@ -284,24 +288,72 @@ ssize_t sd_kcp_tunnel_read(sd_kcp_tunnel *t, void *data,
     for (;;) {
         int available;
         int n;
+        size_t take;
 
         if (t->failed || atomic_load(&t->stop)) {
             pthread_mutex_unlock(&t->lock);
             return -1;
         }
+
+        /*
+         * ikcp_recv consumes a complete peekable KCP message; it cannot
+         * consume only a prefix when the caller's buffer is smaller. Keep
+         * the unread tail so upper layers may request arbitrary byte counts.
+         */
+        if (t->read_pending_offset < t->read_pending_length) {
+            take = t->read_pending_length - t->read_pending_offset;
+            if (take > capacity) take = capacity;
+            memcpy(data, t->read_pending + t->read_pending_offset, take);
+            t->read_pending_offset += take;
+            if (t->read_pending_offset == t->read_pending_length) {
+                t->read_pending_offset = 0;
+                t->read_pending_length = 0;
+            }
+            pthread_mutex_unlock(&t->lock);
+            return (ssize_t)take;
+        }
+
         available = ikcp_peeksize(t->kcp);
         if (available >= 0) {
-            size_t take = (size_t)available;
-            if (take > capacity) take = capacity;
-            n = ikcp_recv(t->kcp, (char *)data, (int)take);
-            if (n >= 0) {
-                pthread_cond_broadcast(&t->changed);
-                pthread_mutex_unlock(&t->lock);
-                return (ssize_t)n;
+            if ((size_t)available > capacity) {
+                uint8_t *next;
+                if ((size_t)available > t->read_pending_capacity) {
+                    next = realloc(t->read_pending, (size_t)available);
+                    if (!next) {
+                        pthread_mutex_unlock(&t->lock);
+                        return -1;
+                    }
+                    t->read_pending = next;
+                    t->read_pending_capacity = (size_t)available;
+                }
+                n = ikcp_recv(t->kcp, (char *)t->read_pending, available);
+                if (n >= 0) {
+                    take = (size_t)n;
+                    if (take > capacity) take = capacity;
+                    if (take) memcpy(data, t->read_pending, take);
+                    if (take < (size_t)n) {
+                        t->read_pending_length = (size_t)n;
+                        t->read_pending_offset = take;
+                    }
+                    pthread_cond_broadcast(&t->changed);
+                    pthread_mutex_unlock(&t->lock);
+                    return (ssize_t)take;
+                }
+            } else {
+                n = ikcp_recv(t->kcp, (char *)data, available);
+                if (n >= 0) {
+                    pthread_cond_broadcast(&t->changed);
+                    pthread_mutex_unlock(&t->lock);
+                    return (ssize_t)n;
+                }
             }
+            fprintf(stderr,
+                    "KCP tunnel ikcp_recv failed: peek=%d capacity=%zu rc=%d\\n",
+                    available, capacity, n);
             pthread_mutex_unlock(&t->lock);
             return -1;
         }
+
         rc = wait_changed(t, timeout_ms, &deadline);
         if (rc == 0) {
             pthread_mutex_unlock(&t->lock);
@@ -339,6 +391,7 @@ void sd_kcp_tunnel_close(sd_kcp_tunnel *t) {
     if (t->rx_started) pthread_join(t->rx_thread, NULL);
     if (t->timer_started) pthread_join(t->timer_thread, NULL);
     if (t->kcp) ikcp_release(t->kcp);
+    free(t->read_pending);
     if (t->dns) sd_hc_dns_close(t->dns);
     if (t->cond_ready) pthread_cond_destroy(&t->changed);
     if (t->lock_ready) pthread_mutex_destroy(&t->lock);
