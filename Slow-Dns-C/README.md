@@ -8,7 +8,7 @@ The Go client under \`../Slow-Dns\` remains the production reference and fallbac
 - DNS query construction with independent random transaction IDs and an EDNS0 OPT record (UDP payload 4096).
 - DNS response parser and NS name-carrier decoder, including compressed names and the observed `dnstt.invalid` RDATA suffix.
 - HTTP Custom NS UDP transport with a random ClientID, response queue, timeout-driven E8 polls and one RX-driven E8 poll per answer; verified with the C/Go DNS echo test.
-- NS transport MTU derived from the configured domain. For `ns-ten.duduls.my.id`, the calculated MTU is 130 bytes.
+- NS transport MTU derived from the configured domain. The MTU is calculated at runtime from the supplied DNS zone; the test zone `ns.test.example.com` calculates to 130 bytes.
 - KCP tunnel with a 10 ms update worker, DNS RX/poll worker, 512/512 windows, stream mode, immediate ACK flush and configured nodelay profile.
 - KCP short-read buffering and synchronized tunnel shutdown; verified by the C transport loopback test.
 - KCP C source pinned to skywind3000/kcp commit `7346e366f1928dd727ecbb53253454fdaecaebb7`.
@@ -24,7 +24,7 @@ Build and run the C client:
 ```sh
 make -C Slow-Dns-C
 Slow-Dns-C/build/slowdns -udp 1.1.1.1:53 -pubkey-file server.pub -qtype ns \
-  ns-ten.duduls.my.id 127.0.0.1:7000
+  YOUR_DNS_ZONE 127.0.0.1:7000
 ```
 
 - `-pubkey` accepts a 64-digit hexadecimal server public key; `-pubkey-file` accepts the same key on one line.
