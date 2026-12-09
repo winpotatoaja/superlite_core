@@ -10,17 +10,26 @@
 #include <string.h>
 #include <time.h>
 
-#define TRANSFER_SIZE ((size_t)(1u << 20) + 123u)
+#define STREAM_COUNT 3u
+#define REQUEST_SIZE ((size_t)(1u << 20) + 123u)
+#define RESPONSE_SIZE ((size_t)(3u << 19) + 77u)
 #define READ_CHUNK 4093u
 
 typedef struct {
-    sd_smux_session *session;
+    sd_smux_stream *stream;
     const uint8_t *data;
     size_t length;
-    atomic_int entered;
+    size_t stream_index;
     ssize_t result;
     int error;
 } writer_job;
+
+typedef struct {
+    sd_smux_stream *stream;
+    size_t length;
+    size_t stream_index;
+    int result;
+} reader_job;
 
 static int unhex(const char *s, uint8_t out[32]) {
     size_t i;
@@ -32,21 +41,47 @@ static int unhex(const char *s, uint8_t out[32]) {
     }
     return 0;
 }
-
-static uint8_t pattern_byte(size_t i) {
-    return (uint8_t)((i * 31u + i / 7u + 0x5au) & 0xffu);
+static uint8_t pattern_byte(size_t i, size_t stream_index) {
+    return (uint8_t)((i * 31u + i / 7u + 0x5au + stream_index * 17u) & 0xffu);
 }
-
 static void *writer_main(void *arg) {
     writer_job *job = arg;
-    atomic_store(&job->entered, 1);
     errno = 0;
-    job->result = sd_smux_session_write(job->session, job->data,
-                                        job->length, 120000);
+    job->result = sd_smux_stream_write(job->stream, job->data,
+                                       job->length, 120000);
     job->error = errno;
     return NULL;
 }
-
+static void *reader_main(void *arg) {
+    reader_job *job = arg;
+    uint8_t buffer[READ_CHUNK];
+    size_t received = 0;
+    job->result = 0;
+    while (received < job->length) {
+        ssize_t n = sd_smux_stream_read(job->stream, buffer, sizeof(buffer), 60000);
+        size_t j;
+        if (n <= 0) {
+            fprintf(stderr, "stream %zu response stopped at %zu/%zu: rc=%ld errno=%d\n",
+                    job->stream_index, received, job->length, (long)n, errno);
+            job->result = -1;
+            return NULL;
+        }
+        for (j = 0; j < (size_t)n; ++j) {
+            if (buffer[j] != pattern_byte(received + j, job->stream_index)) {
+                fprintf(stderr, "stream %zu response mismatch at byte %zu\n",
+                        job->stream_index, received + j);
+                job->result = -1;
+                return NULL;
+            }
+        }
+        received += (size_t)n;
+    }
+    if (sd_smux_stream_read(job->stream, buffer, sizeof(buffer), 30000) != 0) {
+        fprintf(stderr, "stream %zu did not deliver EOF\n", job->stream_index);
+        job->result = -1;
+    }
+    return NULL;
+}
 static void sleep_millis(long ms) {
     struct timespec ts;
     ts.tv_sec = ms / 1000;
@@ -55,83 +90,103 @@ static void sleep_millis(long ms) {
 }
 
 int main(int argc, char **argv) {
-    uint8_t pubkey[32], buffer[READ_CHUNK];
-    uint8_t *request;
+    static const uint8_t server_message[] = "server-even-stream";
+    static const uint8_t client_ack[] = "client-even-ack";
+    uint8_t pubkey[32], buffer[128];
+    uint8_t *requests[STREAM_COUNT];
+    sd_smux_stream *streams[STREAM_COUNT];
+    sd_smux_stream *server_stream;
     sd_smux_session *session;
-    pthread_t writer;
-    writer_job job;
+    pthread_t writers[STREAM_COUNT], readers[STREAM_COUNT];
+    writer_job write_jobs[STREAM_COUNT];
+    reader_job read_jobs[STREAM_COUNT];
     size_t i, received = 0;
     ssize_t n;
 
     assert(argc == 3);
     assert(unhex(argv[2], pubkey) == 0);
-    request = malloc(TRANSFER_SIZE);
-    assert(request != NULL);
-    for (i = 0; i < TRANSFER_SIZE; ++i) request[i] = pattern_byte(i);
-
     session = sd_smux_session_open(argv[1], "ns-ten.duduls.my.id",
                                    pubkey, 0x12345678u);
     assert(session != NULL);
     assert(sd_smux_session_conv(session) == 0x12345678u);
-    assert(sd_smux_session_open_stream(session) == 0);
 
-    /*
-     * The Go peer deliberately pauses its first read. The writer fills the
-     * initial 256 KiB peer window and blocks; CloseWrite is called concurrently
-     * and must wait until all queued PSH frames have been sent.
-     */
-    memset(&job, 0, sizeof(job));
-    job.session = session;
-    job.data = request;
-    job.length = TRANSFER_SIZE;
-    atomic_init(&job.entered, 0);
-    assert(pthread_create(&writer, NULL, writer_main, &job) == 0);
-    while (!atomic_load(&job.entered)) sleep_millis(1);
-    sleep_millis(50);
-    errno = 0;
-    {
-        int close_rc = sd_smux_session_close_write(session);
-        int close_error = errno;
-        assert(pthread_join(writer, NULL) == 0);
-        if (close_rc != 0 || job.result != (ssize_t)TRANSFER_SIZE) {
-            fprintf(stderr,
-                    "smux stream TX failed: close_rc=%d close_errno=%d write_result=%ld write_errno=%d\n",
-                    close_rc, close_error, (long)job.result, job.error);
-            sd_smux_session_close(session);
-            free(request);
-            return 1;
-        }
+    for (i = 0; i < STREAM_COUNT; ++i) {
+        size_t j;
+        streams[i] = sd_smux_session_open_stream_ex(session);
+        assert(streams[i] != NULL);
+        assert(sd_smux_stream_id(streams[i]) == (uint32_t)(1u + 2u * i));
+        requests[i] = malloc(REQUEST_SIZE);
+        assert(requests[i] != NULL);
+        for (j = 0; j < REQUEST_SIZE; ++j)
+            requests[i][j] = pattern_byte(j, i);
     }
 
-    /*
-     * Let the peer fill its initial 256 KiB response window before the client
-     * starts consuming. The first read then releases the blocked writer through
-     * a version-2 window update.
-     */
-    sleep_millis(100);
-
-    /* Read in small pieces to exercise repeated v2 window updates. */
-    while (received < TRANSFER_SIZE) {
-        size_t j;
-        errno = 0;
-        n = sd_smux_session_read(session, buffer, sizeof(buffer), 30000);
-        if (n <= 0) {
-            fprintf(stderr,
-                    "smux response read stopped: received=%zu expected=%zu rc=%ld errno=%d\\n",
-                    received, TRANSFER_SIZE, (long)n, errno);
-            sd_smux_session_close(session);
-            free(request);
-            return 1;
-        }
-        for (j = 0; j < (size_t)n; ++j)
-            assert(buffer[j] == pattern_byte(received + j));
+    /* The server opens SID 2; the client must accept remote even stream IDs. */
+    server_stream = sd_smux_session_accept_stream(session, 30000);
+    assert(server_stream != NULL);
+    assert(sd_smux_stream_id(server_stream) == 2u);
+    received = 0;
+    while (received < sizeof(server_message) - 1u) {
+        n = sd_smux_stream_read(server_stream, buffer, sizeof(buffer), 30000);
+        assert(n > 0);
+        assert(received + (size_t)n <= sizeof(server_message) - 1u);
+        assert(memcmp(buffer, server_message + received, (size_t)n) == 0);
         received += (size_t)n;
     }
-    n = sd_smux_session_read(session, buffer, sizeof(buffer), 30000);
-    assert(n == 0);
+    assert(sd_smux_stream_read(server_stream, buffer, sizeof(buffer), 30000) == 0);
+    assert(sd_smux_stream_write(server_stream, client_ack,
+                                sizeof(client_ack) - 1u, 30000) ==
+           (ssize_t)(sizeof(client_ack) - 1u));
+    assert(sd_smux_stream_close_write(server_stream) == 0);
+
+    /* Three independent writers fill their own windows concurrently. */
+    for (i = 0; i < STREAM_COUNT; ++i) {
+        write_jobs[i].stream = streams[i];
+        write_jobs[i].data = requests[i];
+        write_jobs[i].length = REQUEST_SIZE;
+        write_jobs[i].stream_index = i;
+        write_jobs[i].result = -1;
+        write_jobs[i].error = 0;
+        assert(pthread_create(&writers[i], NULL, writer_main, &write_jobs[i]) == 0);
+    }
+
+    /*
+     * CloseWrite races with all three large writes. Each FIN must remain behind
+     * every PSH on its own stream, while other streams continue making progress.
+     */
+    sleep_millis(50);
+    for (i = 0; i < STREAM_COUNT; ++i) {
+        int rc = sd_smux_stream_close_write(streams[i]);
+        int saved = errno;
+        assert(pthread_join(writers[i], NULL) == 0);
+        if (rc != 0 || write_jobs[i].result != (ssize_t)REQUEST_SIZE) {
+            fprintf(stderr,
+                    "stream %zu TX failed: close=%d errno=%d write=%ld write_errno=%d\n",
+                    i, rc, saved, (long)write_jobs[i].result, write_jobs[i].error);
+            sd_smux_session_close(session);
+            for (i = 0; i < STREAM_COUNT; ++i) free(requests[i]);
+            return 1;
+        }
+    }
+
+    /*
+     * The peer sends 4.5 MiB in total. Readers run concurrently so the shared
+     * 4 MiB receive budget is released fairly while the RX worker is backpressured.
+     */
+    for (i = 0; i < STREAM_COUNT; ++i) {
+        read_jobs[i].stream = streams[i];
+        read_jobs[i].length = RESPONSE_SIZE;
+        read_jobs[i].stream_index = i;
+        read_jobs[i].result = -1;
+        assert(pthread_create(&readers[i], NULL, reader_main, &read_jobs[i]) == 0);
+    }
+    for (i = 0; i < STREAM_COUNT; ++i) {
+        assert(pthread_join(readers[i], NULL) == 0);
+        assert(read_jobs[i].result == 0);
+    }
 
     sd_smux_session_close(session);
-    free(request);
-    puts("smux v2 >1 MiB flow-control and concurrent PSH/FIN C/Go interop: PASS");
+    for (i = 0; i < STREAM_COUNT; ++i) free(requests[i]);
+    puts("smux v2 multi-stream IDs, shared receive budget, flow-control and C/Go interop: PASS");
     return 0;
 }
