@@ -782,6 +782,58 @@ int sd_smux_stream_close(sd_smux_stream *st) {
     return 0;
 }
 
+int sd_smux_stream_abort(sd_smux_stream *st) {
+    sd_smux_session *s;
+    struct sd_smux_stream **link;
+    int send_fin;
+    int rc = 0;
+    if (!st) { errno = EINVAL; return -1; }
+    s = st->session;
+
+    /* The caller must stop all stream readers/writers before aborting it. */
+    pthread_mutex_lock(&st->write_lock);
+    pthread_mutex_lock(&s->lock);
+    for (link = &s->streams; *link && *link != st; link = &(*link)->next) { }
+    if (*link != st) {
+        pthread_mutex_unlock(&s->lock);
+        pthread_mutex_unlock(&st->write_lock);
+        errno = ENOENT;
+        return -1;
+    }
+    send_fin = !st->local_fin && !s->failed && !atomic_load(&s->stop);
+    st->local_fin = 1;
+    pthread_mutex_unlock(&s->lock);
+
+    /* Match smux Stream.Close(): send FIN, then discard local stream state. */
+    if (send_fin && send_frame(s, SD_SMUX_CMD_FIN, st->id, NULL, 0))
+        rc = -1;
+
+    pthread_mutex_lock(&s->lock);
+    for (link = &s->streams; *link && *link != st; link = &(*link)->next) { }
+    if (*link == st) {
+        *link = st->next;
+        if (s->stream_count) s->stream_count--;
+        if (s->default_stream == st) s->default_stream = NULL;
+        if (st->buffer_length <= s->buffered_bytes)
+            s->buffered_bytes -= st->buffer_length;
+        else
+            s->buffered_bytes = 0;
+        if (st->buffer_capacity <= s->buffer_capacity_total)
+            s->buffer_capacity_total -= st->buffer_capacity;
+        else
+            s->buffer_capacity_total = 0;
+    }
+    pthread_cond_broadcast(&s->changed);
+    pthread_mutex_unlock(&s->lock);
+    pthread_mutex_unlock(&st->write_lock);
+
+    free(st->buffer);
+    if (st->write_lock_ready) pthread_mutex_destroy(&st->write_lock);
+    free(st);
+    if (rc) errno = EPIPE;
+    return rc;
+}
+
 /* Compatibility wrappers keep the previous one-stream call sites working. */
 int sd_smux_session_open_stream(sd_smux_session *s) {
     sd_smux_stream *st = sd_smux_session_open_stream_ex(s);
@@ -819,6 +871,14 @@ int sd_smux_session_close_write(sd_smux_session *s) {
     pthread_mutex_unlock(&s->lock);
     if (!st) { errno = ENOTCONN; return -1; }
     return sd_smux_stream_close_write(st);
+}
+int sd_smux_session_is_closed(sd_smux_session *s) {
+    int closed;
+    if (!s) return 1;
+    pthread_mutex_lock(&s->lock);
+    closed = s->failed || atomic_load(&s->stop);
+    pthread_mutex_unlock(&s->lock);
+    return closed;
 }
 uint32_t sd_smux_session_conv(const sd_smux_session *s) {
     return s ? s->conv : 0;
