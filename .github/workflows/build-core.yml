@@ -7,6 +7,7 @@ on:
   push:
     branches:
       - main
+      - fix/slow-dns-audit
     paths:
       - ".github/workflows/build-core.yml"
       - "VERSION"
@@ -30,10 +31,10 @@ jobs:
     outputs:
       core_version: ${{ steps.read_version.outputs.version }}
     steps:
-      - name: Checkout runtime source
+      - name: Checkout runtime source for the selected branch
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.ref_name }}
 
       - name: Read and validate core version
         id: read_version
@@ -164,10 +165,10 @@ jobs:
       GO386: ${{ matrix.arch_item.go386 }}
 
     steps:
-      - name: Checkout runtime source
+      - name: Checkout runtime source for the selected branch
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.ref_name }}
 
       - name: Validate core, SlowDNS, and BadVPN source
         shell: bash
@@ -599,6 +600,7 @@ jobs:
           retention-days: 30
 
   assemble:
+    if: github.ref == 'refs/heads/main'
     needs: [setup, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
