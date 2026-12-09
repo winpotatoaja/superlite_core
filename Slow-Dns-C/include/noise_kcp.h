@@ -13,5 +13,6 @@ int sd_noise_kcp_read(sd_noise_kcp *conn, void *buf, size_t capacity,
                       size_t *read_len);
 int sd_noise_kcp_write(sd_noise_kcp *conn, const void *buf, size_t len);
 uint32_t sd_noise_kcp_conv(const sd_noise_kcp *conn);
+void sd_noise_kcp_shutdown(sd_noise_kcp *conn);
 void sd_noise_kcp_close(sd_noise_kcp *conn);
 #endif
