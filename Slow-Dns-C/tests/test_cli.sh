@@ -5,6 +5,7 @@ cd "$(dirname "$0")/.."
 help="$(./build/slowdns -help 2>&1)"
 printf '%s\n' "$help" | grep -q -- '-udp'
 printf '%s\n' "$help" | grep -q -- '-pubkey-file'
+printf '%s\n' "$help" | grep -q -- '-status-file'
 printf '%s\n' "$help" | grep -q 'QTYPE NS only'
 
 key="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
