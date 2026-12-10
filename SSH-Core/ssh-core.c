@@ -3090,8 +3090,7 @@ static ssize_t ssh_send_cb(libssh2_socket_t sock, const void *buffer, size_t len
      * as a broken transport and can release local channel state without
      * waiting for peer CHANNEL_CLOSE acknowledgements that cannot arrive.
      */
-    if (u->tx_terminal ||
-        (u->hup_seen && u->upstream_epoll_detached))
+    if (u->tx_terminal)
         return -EPIPE;
     if (u->skip_ssh_banner_bytes > 0) {
         size_t take = length < u->skip_ssh_banner_bytes ? length : u->skip_ssh_banner_bytes;
@@ -7005,8 +7004,7 @@ static int core_worker_run(int argc, char **argv) {
     if (listen_fd >= 0) close(listen_fd);
     long long shutdown_deadline_ms = now_ms() + SHUTDOWN_IO_TIMEOUT_MS;
     if (session && !g_skip_libssh2_cleanup) {
-        int upstream_transport_dead = uctx.tx_terminal ||
-            (uctx.hup_seen && uctx.upstream_epoll_detached);
+        int upstream_transport_dead = uctx.tx_terminal;
         int disconnect_rc = 0;
         if (exit_code == 0 && !upstream_transport_dead) {
             disconnect_rc = session_disconnect_with_deadline(
