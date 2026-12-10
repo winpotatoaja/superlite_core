@@ -30,6 +30,7 @@ endef
 
 define Build/Prepare
 	test -s ./src/ssh-core.c
+	test -s ./src/client_capacity.h
 	test -s ./src/chacha_runtime_config.h
 	test -s ./src/client_event_token.h
 	test -s ./src/client_lifetime.c
