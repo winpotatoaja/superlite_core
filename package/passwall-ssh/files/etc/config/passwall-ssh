@@ -6,7 +6,7 @@ config sshtls 'main'
 	option hostkey_pin '1'
 	option allow_insecure '0'
 	option udp_allow_insecure '0'
-	option dns_ip '1.1.1.1'
+	option dns_ip '8.8.8.8'
 	option debug_log '0'
 
 config profile 'p_991a251a'
