@@ -143,8 +143,9 @@ static void remember_handshake_packet_locked(sd_hc_dns *dns,
         !hc_has_matching_kcp_push(packet, packet_len, dns->kcp_conv))
         return;
     for (i = 0; i < dns->handshake_count; ++i) {
-        if (dns->handshake_lengths[i] == packet_len &&
-            !memcmp(dns->handshake_packets[i], packet, packet_len))
+        if (hc_same_kcp_push_identity(
+                dns->handshake_packets[i], dns->handshake_lengths[i],
+                packet, packet_len, dns->kcp_conv))
             return;
     }
     if (dns->handshake_count >= HC_DNS_HANDSHAKE_REPLAY_LIMIT) return;
