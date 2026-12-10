@@ -459,6 +459,17 @@ libssh2_channel_direct_tcpip_open_poll(
                           "Unexpected direct-tcpip OPEN response");
 }
 
+/* Return 1 only after the complete OPEN packet has been accepted by
+ * the transport sender. A queued/partially sent request is not yet waiting on
+ * the remote destination and must not consume the remote-target timeout. */
+LIBSSH2_API int
+libssh2_channel_direct_tcpip_open_is_sent(
+    LIBSSH2_DIRECT_TCPIP_OPEN *request)
+{
+    return request &&
+           request->state == LIBSSH2_DIRECT_TCPIP_OPEN_SENT;
+}
+
 LIBSSH2_API unsigned int
 libssh2_session_pending_direct_tcpip_opens(LIBSSH2_SESSION *session)
 {
@@ -545,6 +556,9 @@ def patch_public_header(root: Path) -> None:
         "libssh2_channel_direct_tcpip_open_poll(\n"
         "    LIBSSH2_DIRECT_TCPIP_OPEN **request_io,\n"
         "    LIBSSH2_CHANNEL **channel_out);\n"
+        "LIBSSH2_API int\n"
+        "libssh2_channel_direct_tcpip_open_is_sent(\n"
+        "    LIBSSH2_DIRECT_TCPIP_OPEN *request);\n"
         "LIBSSH2_API unsigned int\n"
         "libssh2_session_pending_direct_tcpip_opens(LIBSSH2_SESSION *session);\n"
     )
