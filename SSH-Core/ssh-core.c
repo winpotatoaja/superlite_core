@@ -28,6 +28,8 @@
 #include <sys/epoll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/resource.h>
+#include <sys/sysinfo.h>
 #include <sys/stat.h>
 #include <linux/sockios.h>
 #include <sys/time.h>
@@ -41,6 +43,7 @@
 #include "io_worker_pool.h"
 #include "io_worker_completion_tracker.h"
 #include "chacha_runtime_config.h"
+#include "client_capacity.h"
 
 #define DEFAULT_LOG_PATH       "/tmp/etc/passwall-ssh.log"
 #define AUTH_FAILED_FILE       "/tmp/etc/passwall-ssh.auth_failed"
@@ -57,8 +60,8 @@
 #define S2C_SSH_READ_WINDOW_SIZE (512U * 1024U)
 #define MAX_EVENTS             128
 #define SSH_CORE_IO_QUEUE_CAPACITY 64U
-#define DEFAULT_MAX_CLIENTS    256
-#define MAX_CLIENTS_LIMIT      256
+#define DEFAULT_MAX_CLIENTS_FALLBACK 128
+#define MAX_CLIENTS_LIMIT      SSH_CORE_MAX_CLIENTS_HARD_LIMIT
 #define DEFAULT_IDLE_TIMEOUT   600
 #define HANDSHAKE_TIMEOUT_MS   15000
 #define TCP_CONNECT_FAMILY_TIMEOUT_MS 4000
@@ -1231,6 +1234,43 @@ static int parse_int_range(const char *s, int min_val, int max_val, int *out) {
         value < min_val || value > max_val) return -1;
     *out = (int)value;
     return 0;
+}
+
+/* Use the inherited soft NOFILE limit and leave room for process-owned FDs. */
+static uint64_t current_nofile_soft_limit(void) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) < 0) {
+        return (uint64_t)DEFAULT_MAX_CLIENTS_FALLBACK +
+               (uint64_t)SSH_CORE_CLIENT_FD_RESERVE;
+    }
+    if (limit.rlim_cur == RLIM_INFINITY) return UINT64_MAX;
+    return (uint64_t)limit.rlim_cur;
+}
+
+static int detect_fd_client_limit(void) {
+    return (int)ssh_core_client_capacity_by_nofile(
+        current_nofile_soft_limit());
+}
+
+/* The RAM-derived limit budgets 30% of MemTotal for the two relay rings. */
+static int detect_default_max_clients(void) {
+    struct sysinfo memory;
+    uint64_t total_ram_bytes;
+    uint64_t nofile_soft_limit = current_nofile_soft_limit();
+
+    if (sysinfo(&memory) < 0 || memory.totalram == 0UL ||
+        memory.mem_unit == 0U ||
+        (uint64_t)memory.totalram >
+            UINT64_MAX / (uint64_t)memory.mem_unit) {
+        int fallback = DEFAULT_MAX_CLIENTS_FALLBACK;
+        int fd_limit = (int)ssh_core_client_capacity_by_nofile(
+            nofile_soft_limit);
+        return fallback < fd_limit ? fallback : fd_limit;
+    }
+
+    total_ram_bytes = (uint64_t)memory.totalram * (uint64_t)memory.mem_unit;
+    return (int)ssh_core_client_capacity_from_resources(
+        total_ram_bytes, nofile_soft_limit);
 }
 
 static int parse_strict_dec_size(const char *s, size_t *out, size_t max_val) {
@@ -5736,7 +5776,7 @@ static int core_worker_run(int argc, char **argv) {
         .allow_http_200_tunnel = 0,
         .idle_timeout_sec = DEFAULT_IDLE_TIMEOUT,
         .hostkey_fp = "",
-        .max_clients = DEFAULT_MAX_CLIENTS,
+        .max_clients = detect_default_max_clients(),
         .log_backpressure = 0,
         .log_perf = 0,
         .chacha_workers = PASSWALL_CHACHA_WORKERS_AUTO,
@@ -5748,7 +5788,7 @@ static int core_worker_run(int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: %s [-env FILE] [-payload-file FILE] [-socks 127.0.0.1:1080] [-chacha-workers auto|0|1|2|3] [-chacha-threshold-kib 4|8|16|24|32] [-verify-tls 0|1] [-tls-diag 0|1] [-allow-remote-socks 0|1] [-http-200-tunnel 0|1] [-idle-timeout SEC] [-hostkey SHA256:...] [-max-clients 1..256] [-log-backpressure 0|1] [-log-perf 0|1] [-log FILE|-]\n", argv[0]);
+            printf("Usage: %s [-env FILE] [-payload-file FILE] [-socks 127.0.0.1:1080] [-chacha-workers auto|0|1|2|3] [-chacha-threshold-kib 4|8|16|24|32] [-verify-tls 0|1] [-tls-diag 0|1] [-allow-remote-socks 0|1] [-http-200-tunnel 0|1] [-idle-timeout SEC] [-hostkey SHA256:...] [-max-clients 1..1024] [-log-backpressure 0|1] [-log-perf 0|1] [-log FILE|-]\n", argv[0]);
             return 0;
         } else if (strcmp(argv[i], "-env") == 0 && i + 1 < argc) {
             env_file = argv[++i];
@@ -5812,6 +5852,16 @@ static int core_worker_run(int argc, char **argv) {
         else if (strcmp(argv[i], "-log-backpressure") == 0 && i + 1 < argc) { if(parse_int_range(argv[++i],0,1,&cfg.log_backpressure)<0){log_red("LOG_BACKPRESSURE must be 0 or 1");return 1;} }
         else if (strcmp(argv[i], "-log-perf") == 0 && i + 1 < argc) { if(parse_int_range(argv[++i],0,1,&cfg.log_perf)<0){log_red("LOG_PERF must be 0 or 1");return 1;} }
     }
+
+    {
+        int fd_client_limit = detect_fd_client_limit();
+        if (cfg.max_clients > fd_client_limit) {
+            log_yellow("SOCKS client limit reduced to %d by the process file descriptor limit",
+                       fd_client_limit);
+            cfg.max_clients = fd_client_limit;
+        }
+    }
+    log_blue("SOCKS client capacity: %d", cfg.max_clients);
 
     g_log_backpressure = cfg.log_backpressure;
     g_log_perf = cfg.log_perf;
@@ -7010,7 +7060,7 @@ static void *worker_thread_main(void *opaque) {
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: %s [-workers 1..%d] [-env FILE] [-payload-file FILE] [-socks 127.0.0.1:1080] [-verify-tls 0|1] [-tls-diag 0|1] [-allow-remote-socks 0|1] [-http-200-tunnel 0|1] [-idle-timeout SEC] [-hostkey SHA256:...] [-max-clients 1..256] [-log-backpressure 0|1] [-log-perf 0|1] [-log FILE|-]\n", argv[0], MAX_WORKERS);
+            printf("Usage: %s [-workers 1..%d] [-env FILE] [-payload-file FILE] [-socks 127.0.0.1:1080] [-verify-tls 0|1] [-tls-diag 0|1] [-allow-remote-socks 0|1] [-http-200-tunnel 0|1] [-idle-timeout SEC] [-hostkey SHA256:...] [-max-clients 1..1024] [-log-backpressure 0|1] [-log-perf 0|1] [-log FILE|-]\n", argv[0], MAX_WORKERS);
             return 0;
         }
     }
