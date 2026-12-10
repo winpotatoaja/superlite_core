@@ -1,6 +1,11 @@
 name: SSH-Core SOCKS Capacity Stress Test
 
 on:
+  push:
+    branches:
+      - fix/slow-dns-audit
+    paths:
+      - ".github/workflows/test-ssh-core-socks-capacity.yml"
   workflow_dispatch:
     inputs:
       max_clients:
