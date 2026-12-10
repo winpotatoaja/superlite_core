@@ -54,6 +54,37 @@ static size_t find_slot(const io_worker_completion_tracker_t *tracker,
     return first_tombstone;
 }
 
+/* Reclaim probe-chain tombstones periodically. The table is owner-thread
+ * only, and has at least 2x max_outstanding slots, so rehashing occupied
+ * entries cannot fill the rebuilt table. Allocation failure is non-fatal:
+ * the existing tombstone-aware lookup remains correct. */
+static void compact_tombstones(io_worker_completion_tracker_t *tracker)
+{
+    if (!tracker || tracker->tombstones < tracker->slot_count / 4U)
+        return;
+
+    tracker_slot_t *rebuilt = calloc(tracker->slot_count, sizeof(*rebuilt));
+    if (!rebuilt)
+        return;
+
+    size_t mask = tracker->slot_count - 1U;
+    for (size_t i = 0; i < tracker->slot_count; i++) {
+        const tracker_slot_t *slot = &tracker->slots[i];
+        if (slot->state != 1U)
+            continue;
+
+        size_t index = (size_t)mix_task_id(slot->ref.task_id) & mask;
+        while (rebuilt[index].state == 1U)
+            index = (index + 1U) & mask;
+        rebuilt[index] = *slot;
+    }
+
+    tracker_slot_t *old_slots = tracker->slots;
+    tracker->slots = rebuilt;
+    tracker->tombstones = 0U;
+    free(old_slots);
+}
+
 io_worker_completion_tracker_t *io_worker_completion_tracker_create(
     uint32_t worker_count, uint32_t per_worker_capacity)
 {
@@ -117,6 +148,8 @@ int io_worker_completion_tracker_register(
         errno = EAGAIN;
         return -1;
     }
+
+    compact_tombstones(tracker);
 
     int found = 0;
     size_t index = find_slot(tracker, task_ref->task_id, &found);
