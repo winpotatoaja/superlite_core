@@ -5013,13 +5013,17 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
             /* Waiting only for the peer's CLOSE is per-channel state. Let
              * other relay channels continue pumping; ST_CLOSING retries this
              * same libssh2 free operation on later passes. */
+            /* A peer CLOSE wait is still a live SSH channel and must remain
+             * bounded. Clear the serialized retry when only inbound data is
+             * needed so other channels can continue, but keep the cleanup
+             * deadline active; otherwise a silent peer can pin this client
+             * slot and channel forever. */
+            set_client_cleanup_deadline(c);
             if (!(dirs & LIBSSH2_SESSION_BLOCK_OUTBOUND) &&
                 !tls_want_requires_serial_retry(u)) {
                 clear_pending_operation();
-                c->cleanup_deadline_ms = 0;
                 return 2;
             }
-            set_client_cleanup_deadline(c);
             return 0;
         }
         if (is_libssh2_protocol_fatal(rc)) return -1;
@@ -5464,11 +5468,9 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
             tls_finish_libssh2_call(u, rc == LIBSSH2_ERROR_EAGAIN);
             if (rc == LIBSSH2_ERROR_EAGAIN) {
                 int dirs = libssh2_session_block_directions(session);
-                if (!(dirs & LIBSSH2_SESSION_BLOCK_OUTBOUND) &&
-                    !tls_want_requires_serial_retry(u))
-                    c->cleanup_deadline_ms = 0;
-                else
-                    set_client_cleanup_deadline(c);
+                /* Inbound-only CLOSE waits are non-serial, not unbounded.
+                 * Keep the same deadline used for outbound cleanup retries. */
+                set_client_cleanup_deadline(c);
                 record_eagain(session, u, c, PENDING_FREE, &agg_dirs, &stop_loop);
                 if (stop_loop) break;
             } else {
