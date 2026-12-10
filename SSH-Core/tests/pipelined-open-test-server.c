@@ -137,17 +137,12 @@ static int run_echo_server(ssh_session session, int hold_non_dns)
                 }
                 ssh_set_blocking(session, 0);
                 if(failed) {
-                    ssh_channel_free(channel);
-                    channels[i] = NULL;
+                    fprintf(stderr, "SERVER: echo write failed for channel %u\\n", i);
                     break;
                 }
             }
-            if(channels[i] &&
-               (ssh_channel_is_closed(channels[i]) ||
-                ssh_channel_is_eof(channels[i]))) {
-                ssh_channel_free(channels[i]);
-                channels[i] = NULL;
-            }
+            /* A nonblocking read with no payload is not EOF. Keep idle
+             * accepted channels alive until the SSH session is torn down. */
         }
         sleep_ms(1U);
     }
