@@ -1,26 +1,6 @@
 name: Slow-DNS Go Tests
 
 on:
-  push:
-    branches:
-      - fix/slow-dns-audit
-    paths:
-      - ".github/workflows/slowdns-tests.yml"
-      - "Slow-Dns/**"
-      - "package/passwall-ssh/files/etc/init.d/passwall-ssh"
-      - "package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh"
-      - "package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-apply.sh"
-      - "package/passwall-ssh/files/usr/share/passwall-ssh/migrate-config.sh"
-      - "package/passwall-ssh/files/usr/lib/lua/luci/model/cbi/passwall-ssh/main.lua"
-  pull_request:
-    branches:
-      - main
-    paths:
-      - "Slow-Dns/**"
-      - "package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh"
-      - "package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-apply.sh"
-      - "package/passwall-ssh/files/usr/share/passwall-ssh/migrate-config.sh"
-      - "package/passwall-ssh/files/usr/lib/lua/luci/model/cbi/passwall-ssh/main.lua"
   workflow_dispatch:
 
 permissions:

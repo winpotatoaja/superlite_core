@@ -4,18 +4,6 @@ name: Build Passwall-SSH CORE (main -> CORE/)
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - ".github/workflows/build-core.yml"
-      - "VERSION"
-      - "Makefile"
-      - "SSH-Core/**"
-      - "Slow-Dns/**"
-      - "Slow-Dns-C/**"
-      - "BadVpn/**"
-      - "UDP-Custom/**"
 
 permissions:
   contents: write

@@ -2,13 +2,6 @@ name: Build Passwall-SSH Core - OpenWrt 24.10.8 mipsel_24kc
 
 on:
   workflow_dispatch:
-  # Run once when this workflow is added to the test branch. Later builds are
-  # manual only; changes to SSH-Core sources do not trigger an automatic build.
-  push:
-    branches:
-      - fix/slow-dns-audit
-    paths:
-      - ".github/workflows/build-passwall-ssh-core-openwrt24-mipsel_24kc.yml"
 
 permissions:
   contents: read

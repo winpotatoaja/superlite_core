@@ -1,11 +1,7 @@
 name: SlowDNS Account Test (C Binary, NS control)
 
 on:
-  push:
-    branches:
-      - fix/slow-dns-audit
-    paths:
-      - ".github/workflows/slowdns-c-account-test.yml"
+  workflow_dispatch:
 
 concurrency:
   group: slowdns-real-account-test

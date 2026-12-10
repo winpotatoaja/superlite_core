@@ -1,12 +1,6 @@
 name: Build SlowDNS - OpenWrt 25 x86_64 only
 
 on:
-  push:
-    branches:
-      - fix/slow-dns-audit
-    paths:
-      - "Slow-Dns-C/**"
-      - ".github/workflows/slowdns-core-openwrt.yml"
   workflow_dispatch:
 
 concurrency:

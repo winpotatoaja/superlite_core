@@ -1,13 +1,7 @@
 name: SlowDNS Integration Benchmark
 
 on:
-  # Run only when this benchmark workflow is intentionally updated on the
-  # audit branch. Serial A/B/A tests isolate the KCP ACK no-delay setting.
-  push:
-    branches:
-      - fix/slow-dns-audit
-    paths:
-      - ".github/workflows/slowdns-integration-benchmark.yml"
+  workflow_dispatch:
 
 permissions:
   contents: read
