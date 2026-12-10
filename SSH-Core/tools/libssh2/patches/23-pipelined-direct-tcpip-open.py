@@ -166,33 +166,34 @@ static void direct_open_release_request(LIBSSH2_SESSION *session,
 static int direct_open_flush_send_queue(
     LIBSSH2_SESSION *session, LIBSSH2_DIRECT_TCPIP_OPEN *request)
 {
+    int rc;
     if(!request || session->direct_open_send_head != request)
         return LIBSSH2_ERROR_EAGAIN;
-        int rc = _libssh2_transport_send(session, request->packet,
-                                         request->packet_len,
-                                         request->message,
-                                         request->message_len);
-        if(rc == LIBSSH2_ERROR_EAGAIN) {
-            session->direct_open_send_pending = request;
-            return rc;
-        }
 
-        session->direct_open_send_pending = NULL;
-        direct_open_send_unlink(session, request);
-        if(rc) {
-            request->state = LIBSSH2_DIRECT_TCPIP_OPEN_FAILED;
-            request->error = rc;
-            return rc;
-        }
-
-        request->state = LIBSSH2_DIRECT_TCPIP_OPEN_SENT;
-        LIBSSH2_FREE(session, request->packet);
-        request->packet = NULL;
-        request->packet_len = 0;
-        LIBSSH2_FREE(session, request->message);
-        request->message = NULL;
-        request->message_len = 0;
+    rc = _libssh2_transport_send(session, request->packet,
+                                 request->packet_len,
+                                 request->message,
+                                 request->message_len);
+    if(rc == LIBSSH2_ERROR_EAGAIN) {
+        session->direct_open_send_pending = request;
+        return rc;
     }
+
+    session->direct_open_send_pending = NULL;
+    direct_open_send_unlink(session, request);
+    if(rc) {
+        request->state = LIBSSH2_DIRECT_TCPIP_OPEN_FAILED;
+        request->error = rc;
+        return rc;
+    }
+
+    request->state = LIBSSH2_DIRECT_TCPIP_OPEN_SENT;
+    LIBSSH2_FREE(session, request->packet);
+    request->packet = NULL;
+    request->packet_len = 0;
+    LIBSSH2_FREE(session, request->message);
+    request->message = NULL;
+    request->message_len = 0;
     return 0;
 }
 
