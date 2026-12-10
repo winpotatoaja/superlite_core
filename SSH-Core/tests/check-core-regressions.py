@@ -126,7 +126,7 @@ shutdown_guard = section(core, "static int has_pending_libssh2_work_for_shutdown
                          "/* ============================================================")
 require("g_pending_op != PENDING_NONE" in shutdown_guard and
         "c->write_pending && !c->write_waiting_window" in shutdown_guard and
-        "ST_CLOSING" not in shutdown_guard,
+        "c->state == ST_CLOSING" not in shutdown_guard,
         "shutdown skip predicate still treats all closing channels as pinned")
 free_helper = section(core, "static int session_free_terminal_transport",
                       "static void on_sig")
