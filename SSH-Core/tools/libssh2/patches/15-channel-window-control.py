@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Passwall r61: reduce the advertised direct-tcpip receive window."""
+"""Passwall: use a bounded 16 KiB direct-tcpip receive window."""
 from pathlib import Path
 import sys
 
-WINDOW_BYTES = 1024
+WINDOW_BYTES = 16 * 1024
 MARKER = ".passwall-r61-window-backpressure-patched"
 VERSION_MARKER = '#define LIBSSH2_VERSION "1.11.1"'
 DIRECT_SIG = "static LIBSSH2_CHANNEL *\nchannel_direct_tcpip("
