@@ -351,6 +351,15 @@ libssh2_channel_direct_tcpip_open_poll(
     request = *request_io;
     session = request->channel->session;
 
+    /* A failed send is terminal for this request; handle it before the
+     * shared send queue so another request cannot block error delivery. */
+    if(request->state == LIBSSH2_DIRECT_TCPIP_OPEN_FAILED) {
+        rc = request->error ? request->error : LIBSSH2_ERROR_CHANNEL_FAILURE;
+        direct_open_release_request(session, request, 1);
+        *request_io = NULL;
+        return rc;
+    }
+
     if(request->state == LIBSSH2_DIRECT_TCPIP_OPEN_QUEUED) {
         if(session->direct_open_send_pending &&
            session->direct_open_send_pending != request)
@@ -360,32 +369,45 @@ libssh2_channel_direct_tcpip_open_poll(
         rc = direct_open_flush_send_queue(session, request);
         if(rc == LIBSSH2_ERROR_EAGAIN)
             return rc;
-    }
-
-    if(request->state == LIBSSH2_DIRECT_TCPIP_OPEN_QUEUED)
-        return LIBSSH2_ERROR_EAGAIN;
-
-    if(request->state == LIBSSH2_DIRECT_TCPIP_OPEN_FAILED) {
-        rc = request->error ? request->error : LIBSSH2_ERROR_CHANNEL_FAILURE;
-        direct_open_release_request(session, request, 1);
-        *request_io = NULL;
-        return rc;
+        if(rc) {
+            direct_open_release_request(session, request, 1);
+            *request_io = NULL;
+            return rc;
+        }
     }
 
     if(request->state != LIBSSH2_DIRECT_TCPIP_OPEN_SENT)
         return LIBSSH2_ERROR_EAGAIN;
 
-    rc = _libssh2_packet_requirev(session, reply_codes, &data, &data_len,
-                                  1, request->local_id, 4,
-                                  &request->reply_state);
-    if(rc == LIBSSH2_ERROR_EAGAIN)
-        return rc;
-    if(rc || data_len < 1) {
+    /*
+     * _libssh2_packet_requirev() treats an OPEN reply for another local
+     * channel ID as a mismatch. Pipelined replies may arrive out of order, so
+     * first scan the queue by both message type and recipient ID. If absent,
+     * read at most one new packet and scan again. Unmatched replies stay in
+     * the session packet queue for their owner request.
+     */
+    rc = _libssh2_packet_askv(session, reply_codes, &data, &data_len,
+                              1, request->local_id, 4);
+    if(rc != 0) {
+        rc = _libssh2_transport_read(session);
+        if(rc == LIBSSH2_ERROR_EAGAIN)
+            return rc;
+        if(rc < 0) {
+            direct_open_release_request(session, request, 1);
+            *request_io = NULL;
+            return rc;
+        }
+        rc = _libssh2_packet_askv(session, reply_codes, &data, &data_len,
+                                  1, request->local_id, 4);
+        if(rc != 0)
+            return LIBSSH2_ERROR_EAGAIN;
+    }
+    if(data_len < 1U) {
         if(data)
             LIBSSH2_FREE(session, data);
         direct_open_release_request(session, request, 1);
         *request_io = NULL;
-        return rc ? rc : LIBSSH2_ERROR_PROTO;
+        return LIBSSH2_ERROR_PROTO;
     }
 
     if(data[0] == SSH_MSG_CHANNEL_OPEN_CONFIRMATION) {
