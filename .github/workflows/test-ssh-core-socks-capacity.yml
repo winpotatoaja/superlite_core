@@ -63,16 +63,7 @@ jobs:
           sudo mkdir -p /run/sshd
           sudo ssh-keygen -A
           sudo /usr/sbin/sshd -D -e -p 2222 -o ListenAddress=127.0.0.1 -o PasswordAuthentication=yes -o KbdInteractiveAuthentication=no -o PermitEmptyPasswords=no -o UsePAM=no -o AllowUsers=coretest > "$RUNNER_TEMP/sshd.log" 2>&1 &
-          python3 -u -c 'import socket,threading; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",3333)); s.listen(512);
-def serve(c):
- try:
-  while True:
-   b=c.recv(65536)
-   if not b: break
-   c.sendall(b)
- finally: c.close()
-while True:
- c,_=s.accept(); threading.Thread(target=serve,args=(c,),daemon=True).start()' > "$RUNNER_TEMP/echo.log" 2>&1 &
+          python3 -u -c 'import socket,threading; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",3333)); s.listen(512); exec("def f(c):\\n while True:\\n  b=c.recv(65536)\\n  if not b: break\\n  c.sendall(b)\\n c.close()"); exec("while True:\\n c,_=s.accept()\\n threading.Thread(target=f,args=(c,),daemon=True).start()")' > "$RUNNER_TEMP/echo.log" 2>&1 &
           for i in $(seq 1 30); do
             if timeout 1 bash -c '</dev/tcp/127.0.0.1/2222' 2>/dev/null; then break; fi
             sleep 1
