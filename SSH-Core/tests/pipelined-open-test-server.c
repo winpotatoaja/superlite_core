@@ -68,6 +68,99 @@ static void authenticate(ssh_session session)
     fprintf(stderr, "SERVER: test client authenticated\n");
 }
 
+static int run_echo_server(ssh_session session, int hold_non_dns)
+{
+    ssh_message held[TEST_COUNT] = {0};
+    ssh_channel channels[TEST_COUNT + 1U] = {0};
+    unsigned int held_count = 0U;
+    unsigned int channel_count = 0U;
+
+    ssh_set_blocking(session, 0);
+    while(ssh_is_connected(session)) {
+        ssh_message msg = ssh_message_get(session);
+        while(msg) {
+            int type = ssh_message_type(msg);
+            int subtype = ssh_message_subtype(msg);
+            if(type == SSH_REQUEST_CHANNEL_OPEN &&
+               subtype == SSH_CHANNEL_DIRECT_TCPIP) {
+                int destination_port =
+                    ssh_message_channel_request_open_destination_port(msg);
+                if(hold_non_dns && destination_port != 53 &&
+                   held_count < TEST_COUNT) {
+                    held[held_count++] = msg;
+                    msg = NULL;
+                    fprintf(stderr, "SERVER: holding non-DNS OPEN #%u port=%d\\n",
+                            held_count, destination_port);
+                }
+                else if(channel_count < TEST_COUNT + 1U) {
+                    channels[channel_count] =
+                        ssh_message_channel_request_open_reply_accept(msg);
+                    if(!channels[channel_count])
+                        fail("accepting loopback direct-tcpip channel", session);
+                    fprintf(stderr, "SERVER: accepted direct-tcpip port=%d\\n",
+                            destination_port);
+                    channel_count++;
+                }
+                else {
+                    (void)ssh_message_reply_default(msg);
+                }
+            }
+            else {
+                (void)ssh_message_reply_default(msg);
+            }
+            if(msg)
+                ssh_message_free(msg);
+            msg = ssh_message_get(session);
+        }
+
+        for(unsigned int i = 0U; i < channel_count; i++) {
+            ssh_channel channel = channels[i];
+            if(!channel)
+                continue;
+            for(;;) {
+                char buffer[4096];
+                int n = ssh_channel_read_nonblocking(
+                    channel, buffer, sizeof(buffer), 0);
+                if(n <= 0)
+                    break;
+                ssh_set_blocking(session, 1);
+                int sent = 0;
+                int failed = 0;
+                while(sent < n) {
+                    int w = ssh_channel_write(
+                        channel, buffer + sent, (uint32_t)(n - sent));
+                    if(w <= 0) {
+                        failed = 1;
+                        break;
+                    }
+                    sent += w;
+                }
+                ssh_set_blocking(session, 0);
+                if(failed) {
+                    ssh_channel_free(channel);
+                    channels[i] = NULL;
+                    break;
+                }
+            }
+            if(channels[i] &&
+               (ssh_channel_is_closed(channels[i]) ||
+                ssh_channel_is_eof(channels[i]))) {
+                ssh_channel_free(channels[i]);
+                channels[i] = NULL;
+            }
+        }
+        sleep_ms(1U);
+    }
+
+    for(unsigned int i = 0U; i < held_count; i++)
+        if(held[i])
+            ssh_message_free(held[i]);
+    for(unsigned int i = 0U; i < channel_count; i++)
+        if(channels[i])
+            ssh_channel_free(channels[i]);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     ssh_bind bind = NULL;
@@ -83,7 +176,7 @@ int main(int argc, char **argv)
     int verbosity = SSH_LOG_NOLOG;
 
     if(argc != 4) {
-        fprintf(stderr, "usage: %s PORT reverse|late|hold HOSTKEY\n", argv[0]);
+        fprintf(stderr, "usage: %s PORT reverse|late|hold|echo|dns-reserve HOSTKEY\n", argv[0]);
         return 2;
     }
     port = (unsigned int)strtoul(argv[1], NULL, 10);
@@ -91,7 +184,8 @@ int main(int argc, char **argv)
     hostkey = argv[3];
     if(port == 0U || port > 65535U ||
        (strcmp(mode, "reverse") != 0 && strcmp(mode, "late") != 0 &&
-        strcmp(mode, "hold") != 0))
+        strcmp(mode, "hold") != 0 && strcmp(mode, "echo") != 0 &&
+        strcmp(mode, "dns-reserve") != 0))
         return 2;
 
     if(ssh_init() != SSH_OK)
@@ -113,6 +207,11 @@ int main(int argc, char **argv)
     if(ssh_handle_key_exchange(session) != SSH_OK)
         fail("key exchange", session);
     authenticate(session);
+
+    if(strcmp(mode, "echo") == 0 || strcmp(mode, "dns-reserve") == 0) {
+        rc = run_echo_server(session, strcmp(mode, "dns-reserve") == 0);
+        goto cleanup;
+    }
 
     expected = strcmp(mode, "reverse") == 0 ? TEST_COUNT : 1U;
     while(received < expected) {
