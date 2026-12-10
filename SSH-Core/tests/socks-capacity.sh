@@ -83,7 +83,8 @@ echo "===== PREPARE LOCAL SSH SERVER ====="
 if ! id coretest >/dev/null 2>&1; then
   sudo useradd --create-home --shell /bin/bash coretest
 fi
-echo 'coretest:CoreStress_2026!' | sudo chpasswd
+TEST_PASSWORD="$(openssl rand -hex 24)"
+printf "coretest:%s\\n" "$TEST_PASSWORD" | sudo chpasswd
 sudo mkdir -p /run/sshd
 sudo ssh-keygen -A
 sudo /usr/sbin/sshd -D -e -p 2222 -o ListenAddress=127.0.0.1 \
@@ -134,12 +135,12 @@ for i in $(seq 1 30); do
 done
 timeout 1 bash -c '</dev/tcp/127.0.0.1/2222'
 
-cat > "$RUN_DIR/core.env" <<'ENV'
+cat > "$RUN_DIR/core.env" <<ENV
 TRANSPORT=SSH
 HOST=127.0.0.1
 HOST_PORT=2222
 USERNAME=coretest
-PASSWORD=CoreStress_2026!
+PASSWORD=$TEST_PASSWORD
 SOCKS_ADDR=127.0.0.1:1080
 KEEPALIVE=15
 VERIFY_TLS=0
@@ -175,10 +176,10 @@ python3 - "$MAX_CLIENTS" <<'PY'
 import socket
 import sys
 import threading
-import time
 
 limit = int(sys.argv[1])
 results = []
+active = {}
 lock = threading.Lock()
 payload = b"Passwall-SSH-Core-capacity-test-" * 2048
 
@@ -191,52 +192,82 @@ def recv_exact(sock, count):
         data.extend(part)
     return bytes(data)
 
-def one(index):
+def connect_client(index):
     sock = None
+    keep = False
     try:
         sock = socket.create_connection(("127.0.0.1", 1080), timeout=10)
         sock.settimeout(60)
-        sock.sendall(b"\x05\x01\x00")
-        greeting = recv_exact(sock, 2)
-        if greeting != b"\x05\x00":
-            raise RuntimeError("SOCKS greeting rejected: " + repr(greeting))
-        sock.sendall(b"\x05\x01\x00\x01\x7f\x00\x00\x01" + (3333).to_bytes(2, "big"))
+        sock.sendall(bytes((5, 1, 0)))
+        if recv_exact(sock, 2) != bytes((5, 0)):
+            raise RuntimeError("SOCKS greeting rejected")
+        request = bytes((5, 1, 0, 1, 127, 0, 0, 1, 3333 >> 8, 3333 & 255))
+        sock.sendall(request)
         reply = recv_exact(sock, 10)
         if len(reply) != 10 or reply[1] != 0:
             raise RuntimeError("SOCKS CONNECT failed: " + repr(reply))
         sock.sendall(payload)
-        received = bytearray()
-        while len(received) < len(payload):
-            part = sock.recv(min(65536, len(payload) - len(received)))
-            if not part:
-                raise RuntimeError("early EOF during echo")
-            received.extend(part)
-        if received != payload:
-            raise RuntimeError("payload mismatch")
+        if recv_exact(sock, len(payload)) != payload:
+            raise RuntimeError("initial echo mismatch or early EOF")
         with lock:
+            active[index] = sock
             results.append((index, "PASS"))
-        time.sleep(3)
+        keep = True
     except Exception as exc:
         with lock:
             results.append((index, "FAIL " + str(exc)))
     finally:
-        if sock:
+        if sock and not keep:
             sock.close()
 
-threads = [threading.Thread(target=one, args=(i,)) for i in range(limit)]
+threads = [threading.Thread(target=connect_client, args=(i,)) for i in range(limit)]
 for thread in threads:
     thread.start()
 for thread in threads:
     thread.join()
 
-passed = sum(1 for _, result in results if result == "PASS")
+passed = sum(result == "PASS" for _, result in results)
 failed = [(index, result) for index, result in results if result != "PASS"]
-print(f"MAX_CLIENTS={limit} SUCCESS={passed} FAILED={len(failed)}")
+print(f"ACTIVE_CLIENTS={limit} SUCCESS={passed} FAILED={len(failed)}")
 for index, result in failed[:30]:
     print(f"client {index}: {result}")
 if passed != limit:
+    for sock in active.values():
+        sock.close()
     sys.exit(1)
-print("PASS: all simultaneous SOCKS clients connected and transferred data successfully")
+print(f"PASS: all {limit} SOCKS clients remain active")
+
+try:
+    print(f"===== PROBE CONNECTION {limit + 1} AT CAPACITY =====")
+    probe = socket.create_connection(("127.0.0.1", 1080), timeout=10)
+    try:
+        probe.settimeout(10)
+        try:
+            extra = probe.recv(1)
+        except (ConnectionResetError, ConnectionAbortedError):
+            extra = b""
+        if extra != b"":
+            raise RuntimeError("overflow socket was not closed: " + repr(extra))
+    finally:
+        probe.close()
+    print(f"PASS: connection {limit + 1} was closed by the capacity guard")
+
+    print(f"===== VERIFY EXISTING CLIENTS AFTER OVERFLOW =====")
+    checked = 0
+    for index in range(limit):
+        sock = active[index]
+        check = f"after-overflow-client-{index:03d}".encode()
+        sock.sendall(check)
+        if recv_exact(sock, len(check)) != check:
+            raise RuntimeError(f"existing client {index} failed after overflow rejection")
+        checked += 1
+    print(f"PASS: {checked}/{limit} existing clients still transferred data")
+finally:
+    for sock in active.values():
+        try:
+            sock.close()
+        except OSError:
+            pass
 PY
 
 echo "===== CORE LOG ====="
