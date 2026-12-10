@@ -7,10 +7,15 @@ permissions:
 
 jobs:
   stress:
+    name: stress-${{ matrix.max_clients }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        max_clients: [128, 256, 512, 1024]
     env:
-      MAX_CLIENTS: "256"
+      MAX_CLIENTS: ${{ matrix.max_clients }}
     steps:
       - name: Checkout SSH-Core sources only
         uses: actions/checkout@v4
@@ -31,7 +36,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ssh-core-socks-stress-256
+          name: ssh-core-socks-stress-${{ matrix.max_clients }}
           path: |
             ${{ runner.temp }}/libssh2-cmake-configure.log
             ${{ runner.temp }}/libssh2-build.log
