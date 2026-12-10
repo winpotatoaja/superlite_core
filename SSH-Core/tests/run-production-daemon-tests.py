@@ -88,6 +88,7 @@ def start_daemon(daemon_bin, ssh_port, socks_port, log_path, temp_dir):
             "-max-clients", "64",
             "-idle-timeout", "0",
             "-keepalive", "0",
+            "-log-backpressure", "1",
             "-log", log_path,
         ],
         stdout=open(os.path.join(temp_dir, "daemon-stdout.log"), "w"),
