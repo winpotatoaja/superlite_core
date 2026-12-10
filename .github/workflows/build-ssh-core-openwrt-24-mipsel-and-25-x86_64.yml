@@ -1,0 +1,365 @@
+name: Build SSH-Core - OpenWrt 24 mipsel_24kc + OpenWrt 25 x86_64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ssh-core-two-target-build-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: OpenWrt ${{ matrix.openwrt_version }} / ${{ matrix.package_arch }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - openwrt_version: "24.10.8"
+            target: ramips
+            subtarget: mt7621
+            package_arch: mipsel_24kc
+            package_format: ipk
+            expected_elf_class: ELF32
+            expected_elf_data: "2's complement, little endian"
+            expected_elf_machine: MIPS
+          - openwrt_version: "25.12.5"
+            target: x86
+            subtarget: "64"
+            package_arch: x86_64
+            package_format: apk
+            expected_elf_class: ELF64
+            expected_elf_data: "2's complement, little endian"
+            expected_elf_machine: "Advanced Micro Devices X86-64"
+
+    env:
+      OPENWRT_VERSION: ${{ matrix.openwrt_version }}
+      TARGET: ${{ matrix.target }}
+      SUBTARGET: ${{ matrix.subtarget }}
+      PACKAGE_ARCH: ${{ matrix.package_arch }}
+      PACKAGE_FORMAT: ${{ matrix.package_format }}
+      EXPECTED_ELF_CLASS: ${{ matrix.expected_elf_class }}
+      EXPECTED_ELF_DATA: ${{ matrix.expected_elf_data }}
+      EXPECTED_ELF_MACHINE: ${{ matrix.expected_elf_machine }}
+      CORE_PACKAGE_VERSION: "1.0.1-r5"
+
+    steps:
+      - name: Checkout selected branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 1
+
+      - name: Validate SSH-Core source and package release
+        shell: bash
+        run: |
+          set -euo pipefail
+          for source in \
+            SSH-Core/ssh-core.c SSH-Core/client_capacity.h \
+            SSH-Core/chacha_runtime_config.h SSH-Core/client_event_token.h \
+            SSH-Core/client_lifetime.c SSH-Core/client_lifetime.h \
+            SSH-Core/io_worker_completion_tracker.c \
+            SSH-Core/io_worker_completion_tracker.h \
+            SSH-Core/io_worker_pool.c SSH-Core/io_worker_pool.h \
+            SSH-Core/libssh2_diag.h SSH-Core/spsc_rb.h \
+            SSH-Core/tls_engine.c SSH-Core/tls_engine.h \
+            SSH-Core/openwrt/Makefile \
+            SSH-Core/tools/prepare-libssh2.sh; do
+            test -s "$source"
+          done
+          grep -Fxq 'PKG_VERSION:=1.0.1' SSH-Core/openwrt/Makefile
+          grep -Fxq 'PKG_RELEASE:=5' SSH-Core/openwrt/Makefile
+          sh -n SSH-Core/tools/prepare-libssh2.sh
+          python3 -m py_compile SSH-Core/tools/libssh2/patches/*.py
+          echo "PASS: SSH-Core source, package version 1.0.1-r5 and patch scripts."
+
+      - name: Install host build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison gawk gettext git \
+            libncurses-dev libssl-dev python3 rsync unzip wget zstd \
+            curl ca-certificates binutils file zlib1g-dev perl
+
+      - name: Download and verify matching OpenWrt SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/$TARGET/$SUBTARGET"
+          SDK_LINE="$(curl -fsSL --retry 3 "$BASE/sha256sums" | awk '!found && /openwrt-sdk-.*Linux-x86_64\.tar\.zst$/ { found=1; print }')"
+          test -n "$SDK_LINE"
+
+          SDK_SHA256="$(printf '%s\n' "$SDK_LINE" | awk '{print $1}')"
+          SDK_FILE="$(printf '%s\n' "$SDK_LINE" | awk '{sub(/^\*/, "", $2); print $2}')"
+          echo "Resolved SDK: $SDK_FILE"
+
+          curl -fL --retry 3 --connect-timeout 20 --max-time 1200 \
+            "$BASE/$SDK_FILE" -o /tmp/openwrt-sdk.tar.zst
+          echo "$SDK_SHA256  /tmp/openwrt-sdk.tar.zst" | sha256sum -c -
+
+          tar --zstd -xf /tmp/openwrt-sdk.tar.zst
+          SDK_DIR="$(find . -maxdepth 1 -type d -name "${SDK_FILE%.tar.zst}" -print -quit)"
+          test -n "$SDK_DIR"
+          mv "$SDK_DIR" sdk
+
+          OPENWRT_SOURCE="$RUNNER_TEMP/openwrt-$OPENWRT_VERSION-source"
+          git clone --depth 1 --filter=blob:none --sparse --branch "v$OPENWRT_VERSION" \
+            https://github.com/openwrt/openwrt.git "$OPENWRT_SOURCE"
+          git -C "$OPENWRT_SOURCE" sparse-checkout set \
+            package/libs/openssl package/libs/zlib
+          mkdir -p sdk/package/libs
+          cp -a "$OPENWRT_SOURCE/package/libs/openssl" sdk/package/libs/openssl
+          cp -a "$OPENWRT_SOURCE/package/libs/zlib" sdk/package/libs/zlib
+
+          {
+            echo "OpenWrt release: $OPENWRT_VERSION"
+            echo "Target: $TARGET/$SUBTARGET"
+            echo "Package architecture: $PACKAGE_ARCH"
+            echo "Package format: $PACKAGE_FORMAT"
+            echo "SDK archive: $SDK_FILE"
+            echo "SDK SHA256: $SDK_SHA256"
+          } > sdk-info.txt
+
+      - name: Configure SDK and prepare patched libssh2 1.11.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sdk
+
+          ./scripts/feeds update packages
+          ./scripts/feeds install libssh2
+
+          cat >> .config <<'PACKAGE_CONFIG'
+          CONFIG_PACKAGE_libopenssl=y
+          CONFIG_OPENSSL_WITH_CHACHA_POLY1305=y
+          CONFIG_OPENSSL_WITH_TLS13=y
+          CONFIG_PACKAGE_zlib=y
+          CONFIG_PACKAGE_libssh2=y
+          CONFIG_LIBSSH2_OPENSSL=y
+          # CONFIG_LIBSSH2_MBEDTLS is not set
+          CONFIG_PACKAGE_passwall-ssh-core=y
+          # CONFIG_ALL is not set
+          # CONFIG_ALL_KMODS is not set
+          # CONFIG_ALL_NONSHARED is not set
+          PACKAGE_CONFIG
+          make defconfig
+
+          make package/libs/openssl/compile -j"$(nproc)" V=s
+          make package/libs/zlib/compile -j"$(nproc)" V=s
+
+          LIBSSH2_RECIPE="feeds/packages/libs/libssh2/Makefile"
+          python3 - "$LIBSSH2_RECIPE" "$OPENWRT_VERSION" <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          openwrt_version = sys.argv[2]
+          source = path.read_text()
+
+          if openwrt_version.startswith("24.10."):
+              updates = (
+                  ("PKG_VERSION:=1.11.0", "PKG_VERSION:=1.11.1"),
+                  ("PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz",
+                   "PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.xz"),
+                  ("PKG_HASH:=3736161e41e2693324deb38c26cfdc3efe6209d634ba4258db1cecff6a5ad461",
+                   "PKG_HASH:=9954cb54c4f548198a7cbebad248bdc87dd64bd26185708a294b2b50771e3769"),
+              )
+              for old, new in updates:
+                  if source.count(old) != 1:
+                      raise RuntimeError(f"Unexpected OpenWrt 24.10 libssh2 recipe anchor: {old}")
+                  source = source.replace(old, new, 1)
+              path.write_text(source)
+              print("Pinned OpenWrt 24.10 libssh2 to 1.11.1 tar.xz.")
+          elif openwrt_version.startswith("25.12."):
+              expected = (
+                  "PKG_VERSION:=1.11.1",
+                  "PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz",
+                  "PKG_HASH:=d9ec76cbe34db98eec3539fe2c899d26b0c837cb3eb466a56b0f109cabf658f7",
+              )
+              for anchor in expected:
+                  if source.count(anchor) != 1:
+                      raise RuntimeError(f"Unexpected OpenWrt 25.12 libssh2 recipe anchor: {anchor}")
+              print("Validated OpenWrt 25.12 libssh2 1.11.1 tar.gz.")
+          else:
+              raise RuntimeError(f"Unsupported OpenWrt release: {openwrt_version}")
+          PY
+
+          make package/feeds/packages/libssh2/prepare V=s
+          LIBSSH2_SRC="$(find build_dir -maxdepth 3 -type d -name 'libssh2-1.11.1' -print -quit)"
+          test -n "$LIBSSH2_SRC"
+          "$GITHUB_WORKSPACE/SSH-Core/tools/prepare-libssh2.sh" "$LIBSSH2_SRC"
+          make package/feeds/packages/libssh2/configure V=s
+          make package/feeds/packages/libssh2/compile -j"$(nproc)" V=s
+
+          STAGING="$(find staging_dir -maxdepth 1 -type d -name 'target-*' -print -quit)"
+          test -n "$STAGING"
+          test -f "$STAGING/usr/include/libssh2.h"
+          test -f "$STAGING/usr/include/openssl/ssl.h"
+          test -e "$STAGING/usr/lib/libssh2.so"
+          test -e "$STAGING/usr/lib/libssh2.so.1"
+          test -e "$STAGING/usr/lib/libssl.so"
+          test -e "$STAGING/usr/lib/libcrypto.so"
+
+          for symbol in \
+            libssh2_session_diag_timing_enable \
+            libssh2_session_diag_timing_snapshot \
+            libssh2_session_set_chacha_workers \
+            libssh2_session_set_chacha_threshold \
+            libssh2_session_pump \
+            libssh2_keepalive_get_reply \
+            libssh2_keepalive_send_now; do
+            nm -D "$STAGING/usr/lib/libssh2.so" | grep -F "$symbol"
+          done
+          grep -aFq 'chacha20-poly1305@openssh.com' "$STAGING/usr/lib/libssh2.so"
+          echo "PASS: patched libssh2 1.11.1 built and staged for $PACKAGE_ARCH."
+
+      - name: Stage SSH-Core package sources
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sdk
+          rm -rf package/passwall-ssh-core
+          mkdir -p package/passwall-ssh-core/src
+          cp "$GITHUB_WORKSPACE/SSH-Core/openwrt/Makefile" package/passwall-ssh-core/Makefile
+          find "$GITHUB_WORKSPACE/SSH-Core" -maxdepth 1 -type f -name '*.c' -exec cp -t package/passwall-ssh-core/src/ {} +
+          find "$GITHUB_WORKSPACE/SSH-Core" -maxdepth 1 -type f -name '*.h' -exec cp -t package/passwall-ssh-core/src/ {} +
+
+          cat >> .config <<'CORE_PACKAGE_CONFIG'
+          CONFIG_PACKAGE_libssh2=y
+          CONFIG_LIBSSH2_OPENSSL=y
+          CONFIG_PACKAGE_passwall-ssh-core=y
+          CORE_PACKAGE_CONFIG
+          make defconfig
+
+          grep -Fxq 'CONFIG_PACKAGE_libssh2=y' .config
+          grep -Fxq 'CONFIG_LIBSSH2_OPENSSL=y' .config
+          grep -Fxq 'CONFIG_PACKAGE_passwall-ssh-core=y' .config
+
+      - name: Build SSH-Core package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sdk
+          make package/passwall-ssh-core/compile -j"$(nproc)" V=s
+
+          if [[ "$PACKAGE_FORMAT" == "ipk" ]]; then
+            mapfile -t PACKAGES < <(find bin/packages -type f \
+              -name "passwall-ssh-core_${CORE_PACKAGE_VERSION}_${PACKAGE_ARCH}.ipk" -print | sort)
+          else
+            mapfile -t PACKAGES < <(find bin/packages -type f \
+              -name "passwall-ssh-core-${CORE_PACKAGE_VERSION}.apk" -print | sort)
+          fi
+          if [[ "${#PACKAGES[@]}" -ne 1 ]]; then
+            echo "::error::Expected exactly one SSH-Core package for $PACKAGE_ARCH; found ${#PACKAGES[@]}."
+            printf '%s\n' "${PACKAGES[@]}"
+            false
+          fi
+
+          PACKAGE="${PACKAGES[0]}"
+          if [[ "$PACKAGE_FORMAT" == "apk" ]]; then
+            SDK_PACKAGE_ARCH="$(basename "$(dirname "$(dirname "$PACKAGE")")")"
+            test "$SDK_PACKAGE_ARCH" = "$PACKAGE_ARCH"
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$PACKAGE" "$GITHUB_WORKSPACE/dist/"
+          echo "Built package: $PACKAGE"
+
+      - name: Inspect package payload and verify target ABI
+        shell: bash
+        run: |
+          set -euo pipefail
+          PACKAGE="$(find "$GITHUB_WORKSPACE/dist" -maxdepth 1 -type f \
+            \( -name '*.ipk' -o -name '*.apk' \) -print -quit)"
+          test -n "$PACKAGE"
+
+          TMP="$RUNNER_TEMP/ssh-core-package"
+          ROOT="$RUNNER_TEMP/ssh-core-root"
+          mkdir -p "$TMP" "$ROOT"
+
+          if [[ "$PACKAGE_FORMAT" == "ipk" ]]; then
+            tar -xzf "$PACKAGE" -C "$TMP"
+            test -s "$TMP/control.tar.gz"
+            test -s "$TMP/data.tar.gz"
+            mkdir -p "$TMP/control"
+            tar -xzf "$TMP/control.tar.gz" -C "$TMP/control"
+            grep -E '^(Package|Version|Architecture|Depends):' "$TMP/control/control" \
+              | tee "$GITHUB_WORKSPACE/dist/PACKAGE-CONTROL.txt"
+            grep -Fxq 'Package: passwall-ssh-core' "$TMP/control/control"
+            grep -Fxq "Version: $CORE_PACKAGE_VERSION" "$TMP/control/control"
+            grep -Fxq "Architecture: $PACKAGE_ARCH" "$TMP/control/control"
+            tar -xzf "$TMP/data.tar.gz" -C "$ROOT"
+          else
+            APK_TOOL="$GITHUB_WORKSPACE/sdk/staging_dir/host/bin/apk"
+            test -x "$APK_TOOL"
+            "$APK_TOOL" extract --allow-untrusted --destination "$ROOT" "$PACKAGE"
+          fi
+
+          BIN="$ROOT/usr/bin/passwall-ssh-core"
+          LIB="$ROOT/usr/lib/passwall-ssh/libssh2.so.1"
+          LIB_REAL="$ROOT/usr/lib/passwall-ssh/libssh2.so.1.0.1"
+          test -x "$BIN"
+          test -e "$LIB"
+          test -s "$LIB_REAL"
+
+          file "$BIN" | tee "$GITHUB_WORKSPACE/dist/CORE-BINARY-FILE.txt"
+          readelf -h "$BIN" | tee "$GITHUB_WORKSPACE/dist/CORE-ELF-HEADER.txt"
+          readelf -h "$BIN" | grep -F "$EXPECTED_ELF_CLASS"
+          readelf -h "$BIN" | grep -F "$EXPECTED_ELF_DATA"
+          readelf -h "$BIN" | grep -F "$EXPECTED_ELF_MACHINE"
+
+          file "$LIB"
+          readelf -h "$LIB" | grep -F "$EXPECTED_ELF_CLASS"
+          readelf -h "$LIB" | grep -F "$EXPECTED_ELF_DATA"
+          readelf -h "$LIB" | grep -F "$EXPECTED_ELF_MACHINE"
+
+          readelf -d "$BIN" | tee "$GITHUB_WORKSPACE/dist/CORE-ELF-DYNAMIC.txt"
+          readelf -d "$BIN" | grep -F 'libssh2.so.1'
+          readelf -d "$BIN" | grep -F '/usr/lib/passwall-ssh'
+          for symbol in \
+            libssh2_session_diag_timing_enable \
+            libssh2_session_set_chacha_workers \
+            libssh2_session_pump \
+            libssh2_keepalive_get_reply; do
+            nm -D "$LIB" | grep -F "$symbol"
+          done
+
+          {
+            cat "$GITHUB_WORKSPACE/sdk-info.txt"
+            echo "Package: $(basename "$PACKAGE")"
+            echo "Build branch: $GITHUB_REF_NAME"
+            echo "Source commit: $GITHUB_SHA"
+            echo "Core package version: $CORE_PACKAGE_VERSION"
+            echo "Architecture: $PACKAGE_ARCH"
+            echo "Target: $TARGET/$SUBTARGET"
+            echo "ELF: $EXPECTED_ELF_CLASS, $EXPECTED_ELF_DATA, $EXPECTED_ELF_MACHINE"
+            echo "libssh2: 1.11.1 with Passwall-SSH patch set"
+            echo "Private libssh2 runtime: /usr/lib/passwall-ssh/"
+            echo "Core binary: /usr/bin/passwall-ssh-core"
+            if [[ "$PACKAGE_FORMAT" == "ipk" ]]; then
+              echo "Install command: opkg install $(basename "$PACKAGE")"
+            else
+              echo "Install command: apk add --allow-untrusted $(basename "$PACKAGE")"
+            fi
+            echo "Binary size: $(stat -c '%s bytes' "$BIN")"
+            echo "Private libssh2 size: $(stat -c '%s bytes' "$LIB_REAL")"
+          } > "$GITHUB_WORKSPACE/dist/BUILD-INFO.txt"
+
+          cd "$GITHUB_WORKSPACE/dist"
+          find . -maxdepth 1 -type f \( -name '*.ipk' -o -name '*.apk' \) -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          echo "PASS: SSH-Core $OPENWRT_VERSION/$PACKAGE_ARCH package verified."
+
+      - name: Upload SSH-Core package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-core-openwrt-${{ matrix.openwrt_version }}-${{ matrix.package_arch }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
