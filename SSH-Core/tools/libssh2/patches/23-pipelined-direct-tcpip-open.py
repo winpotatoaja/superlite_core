@@ -82,7 +82,8 @@ def patch_channel(root: Path) -> None:
  *
  * Tunnel TCP/IP connect through the SSH session to direct UNIX socket
  */
-'''
+static LIBSSH2_CHANNEL *
+channel_direct_streamlocal'''
     code = r'''#define LIBSSH2_DIRECT_TCPIP_OPEN_QUEUED 0
 #define LIBSSH2_DIRECT_TCPIP_OPEN_SENT   1
 #define LIBSSH2_DIRECT_TCPIP_OPEN_FAILED 2
