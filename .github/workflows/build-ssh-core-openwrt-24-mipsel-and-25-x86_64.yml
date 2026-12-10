@@ -1,10 +1,6 @@
 name: Build SSH-Core - OpenWrt 24 mipsel_24kc + OpenWrt 25 x86_64
 
-on:
-  workflow_dispatch:
-  push:
-    branches:
-      - fix/slow-dns-audit
+on: [workflow_dispatch]
 
 permissions:
   contents: read
