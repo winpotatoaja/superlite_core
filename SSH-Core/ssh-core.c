@@ -5842,7 +5842,7 @@ static upstream_drain_result_t upstream_drain_status(
     size_t count = 0;
 
     if (!u || !u->hup_seen) return UPSTREAM_DRAIN_WAIT;
-    if (g_pending_op != PENDING_NONE || g_opening_client != NULL)
+    if (g_pending_op != PENDING_NONE || has_pending_direct_tcpip_opens())
         return UPSTREAM_DRAIN_WAIT;
 
     for (client_conn_t *c = g_clients; c; c = c->next) {
@@ -7021,14 +7021,14 @@ static int core_worker_run(int argc, char **argv) {
 
         if (rounds == 16 ||
             (tls_buffered_input_pending(&uctx) &&
-             (g_opening_client != NULL || has_readable_relay_channel() ||
+             (has_pending_direct_tcpip_opens() || has_readable_relay_channel() ||
               has_window_waiter()))) {
             force_next_tick = 1;
         }
 
         uint32_t want_up = upstream_epoll_interest(
             &uctx, g_pending_op, agg_dirs, &idle_rx_paused,
-            g_opening_client != NULL,
+            has_pending_direct_tcpip_opens(),
             has_readable_relay_channel(), has_window_waiter());
         if (!uctx.upstream_epoll_detached)
             update_epoll(epfd, upstream_watch_fd, &g_upstream_tag, &upstream_ev, want_up);
@@ -7075,8 +7075,11 @@ static int core_worker_run(int argc, char **argv) {
     long long shutdown_deadline_ms = now_ms() + SHUTDOWN_IO_TIMEOUT_MS;
     if (session && !g_skip_libssh2_cleanup) {
         int upstream_transport_dead = uctx.tx_terminal;
+        int pending_open_count = session
+            ? (libssh2_session_pending_direct_tcpip_opens(session) > 0U) : 0;
         int disconnect_rc = 0;
-        if (exit_code == 0 && !upstream_transport_dead) {
+        if (exit_code == 0 && !upstream_transport_dead &&
+            !pending_open_count) {
             disconnect_rc = session_disconnect_with_deadline(
                 session, &uctx, shutdown_deadline_ms);
             if (disconnect_rc == LIBSSH2_ERROR_EAGAIN) {
