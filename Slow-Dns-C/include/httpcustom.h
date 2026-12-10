@@ -57,6 +57,9 @@ int hc_dispatch_packets(const uint8_t *payload, size_t payload_len,
                         hc_packet_cb callback, void *ctx);
 int hc_has_matching_kcp_push(const uint8_t *packet, size_t packet_len,
                              uint32_t expected_conv);
+int hc_same_kcp_push_identity(const uint8_t *a, size_t a_len,
+                              const uint8_t *b, size_t b_len,
+                              uint32_t expected_conv);
 void hc_packet_queue_init(hc_packet_queue *queue, size_t limit);
 void hc_packet_queue_destroy(hc_packet_queue *queue);
 int hc_packet_queue_push(hc_packet_queue *queue, const uint8_t *data,
