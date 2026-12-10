@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #define HC_DNS_WIRE_MAX 4096u
-#define HC_DNS_QUEUE_LIMIT 32u
+#define HC_DNS_QUEUE_LIMIT 512u
 #define HC_DNS_HANDSHAKE_REPLAY_LIMIT 4u
 #define HC_DNS_DEFAULT_PORT "53"
 #define HC_AUTO_PROBE_INTERVAL_MS 2000u
@@ -46,12 +46,23 @@ struct sd_hc_dns {
     pthread_t probe_thread;
     int probe_started;
     atomic_int stopping;
+    uint64_t transient_send_errors;
+    uint64_t transient_recv_errors;
+    uint64_t queue_drops;
 };
 
 static uint64_t monotonic_ms(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+static int is_transient_udp_error(int error) {
+    return error == EAGAIN || error == EWOULDBLOCK ||
+           error == ENOBUFS || error == ENOMEM ||
+           error == ECONNREFUSED || error == ECONNRESET ||
+           error == EHOSTUNREACH || error == ENETUNREACH ||
+           error == ETIMEDOUT;
 }
 
 static int random_bytes(uint8_t *out, size_t len) {
@@ -110,6 +121,15 @@ static int send_query_locked(sd_hc_dns *dns, const uint8_t *packet,
     do {
         sent = send(dns->fd, wire, wire_len, 0);
     } while (sent < 0 && errno == EINTR);
+    if (sent < 0 && is_transient_udp_error(errno)) {
+        uint64_t count = ++dns->transient_send_errors;
+        if (count <= 3 || count % 100u == 0)
+            fprintf(stderr,
+                    "HTTP Custom UDP transient send error: %s (dropped=%llu)\n",
+                    strerror(errno), (unsigned long long)count);
+        /* KCP will retransmit unacknowledged data; polling will be retried. */
+        return 0;
+    }
     return sent == (ssize_t)wire_len ? 0 : -1;
 }
 
@@ -307,6 +327,18 @@ static int queue_packet_cb(const uint8_t *packet, size_t packet_len,
     }
 
     pthread_mutex_lock(&dns->queue_lock);
+    if (dns->incoming.count >= dns->incoming.limit) {
+        uint64_t count = ++dns->queue_drops;
+        pthread_mutex_unlock(&dns->queue_lock);
+        if (count <= 3 || count % 100u == 0)
+            fprintf(stderr,
+                    "HTTP Custom UDP RX queue full: dropped KCP datagram "
+                    "(dropped=%llu capacity=%zu); KCP will retransmit\n",
+                    (unsigned long long)count, (size_t)HC_DNS_QUEUE_LIMIT);
+        /* Match the Go QueuePacketConn: queue pressure is packet loss, not
+         * a fatal transport error. KCP retransmission recovers the datagram. */
+        return 0;
+    }
     rc = hc_packet_queue_push(&dns->incoming, packet, packet_len);
     pthread_mutex_unlock(&dns->queue_lock);
     return rc;
@@ -388,7 +420,40 @@ int sd_hc_dns_recv(sd_hc_dns *dns, uint8_t *packet, size_t packet_cap,
                 rc = 0;
                 break;
             }
-            if (poll_rc < 0 || !(pfd.revents & POLLIN)) {
+            if (poll_rc < 0) {
+                fprintf(stderr, "HTTP Custom UDP poll failed: %s\n",
+                        strerror(errno));
+                rc = -1;
+                break;
+            }
+            if (!(pfd.revents & POLLIN)) {
+                if (pfd.revents & POLLERR) {
+                    int socket_error = 0;
+                    socklen_t error_len = sizeof(socket_error);
+                    if (getsockopt(dns->fd, SOL_SOCKET, SO_ERROR,
+                                   &socket_error, &error_len) != 0)
+                        socket_error = errno;
+                    if (socket_error == 0 ||
+                        is_transient_udp_error(socket_error)) {
+                        uint64_t count = ++dns->transient_recv_errors;
+                        if (count <= 3 || count % 100u == 0)
+                            fprintf(stderr,
+                                    "HTTP Custom UDP transient socket error: %s "
+                                    "(count=%llu)\n",
+                                    socket_error ? strerror(socket_error) :
+                                                   "POLLERR without SO_ERROR",
+                                    (unsigned long long)count);
+                        /* Return control to KCP so it can issue another E8 poll. */
+                        rc = 0;
+                        break;
+                    }
+                    fprintf(stderr, "HTTP Custom UDP socket error: %s\n",
+                            strerror(socket_error));
+                } else {
+                    fprintf(stderr,
+                            "HTTP Custom UDP poll returned unexpected events: 0x%x\n",
+                            (unsigned)pfd.revents);
+                }
                 rc = -1;
                 break;
             }
@@ -397,6 +462,18 @@ int sd_hc_dns_recv(sd_hc_dns *dns, uint8_t *packet, size_t packet_cap,
             } while (wire_len < 0 && errno == EINTR);
             if (wire_len < 0) {
                 if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                if (is_transient_udp_error(errno)) {
+                    uint64_t count = ++dns->transient_recv_errors;
+                    if (count <= 3 || count % 100u == 0)
+                        fprintf(stderr,
+                                "HTTP Custom UDP transient receive error: %s "
+                                "(count=%llu)\n",
+                                strerror(errno), (unsigned long long)count);
+                    rc = 0;
+                    break;
+                }
+                fprintf(stderr, "HTTP Custom UDP receive failed: %s\n",
+                        strerror(errno));
                 rc = -1;
                 break;
             }
@@ -424,7 +501,8 @@ int sd_hc_dns_recv(sd_hc_dns *dns, uint8_t *packet, size_t packet_cap,
                 if (hc_dispatch_packets(payload, payload_len,
                                         queue_packet_cb, &dispatch_ctx)) {
                     fprintf(stderr,
-                            "HTTP Custom DNS payload packet framing is invalid (%zu bytes)\n",
+                            "HTTP Custom DNS response contained invalid packet framing "
+                            "or could not allocate RX queue storage (%zu bytes)\n",
                             payload_len);
                     free(payload);
                     rc = -1;
