@@ -12,9 +12,14 @@ HOSTKEY_FILE="/tmp/passwall-ssh-core-capacity-hostkey"
 case "$MAX_CLIENTS" in
   ''|*[!0-9]*) echo "Invalid MAX_CLIENTS: $MAX_CLIENTS"; exit 2 ;;
 esac
-if [ "$MAX_CLIENTS" -lt 1 ] || [ "$MAX_CLIENTS" -gt 256 ]; then
-  echo "MAX_CLIENTS must be between 1 and 256"; exit 2
+if [ "$MAX_CLIENTS" -lt 1 ] || [ "$MAX_CLIENTS" -gt 1024 ]; then
+  echo "MAX_CLIENTS must be between 1 and 1024"; exit 2
 fi
+
+echo "===== TEST RAM AND FILE DESCRIPTOR CAPACITY POLICY ====="
+cc -std=c11 -Wall -Wextra -Werror \
+  -o "$RUN_DIR/client-capacity-test" SSH-Core/tests/client-capacity-test.c
+"$RUN_DIR/client-capacity-test"
 
 LIBSSH2_VERSION="1.11.1"
 LIBSSH2_SHA256="9954cb54c4f548198a7cbebad248bdc87dd64bd26185708a294b2b50771e3769"
@@ -149,12 +154,8 @@ HOSTKEY_FILE=/tmp/passwall-ssh-core-capacity-hostkey
 ENV
 
 echo "===== START SSH-CORE (MAX_CLIENTS=$MAX_CLIENTS) ====="
-if [ "$MAX_CLIENTS" = "256" ]; then
-  "$CORE_BIN" -env "$RUN_DIR/core.env" -log "$CORE_LOG" > "$CORE_STDOUT" 2>&1 &
-else
-  "$CORE_BIN" -env "$RUN_DIR/core.env" -max-clients "$MAX_CLIENTS" \
-    -log "$CORE_LOG" > "$CORE_STDOUT" 2>&1 &
-fi
+"$CORE_BIN" -env "$RUN_DIR/core.env" -max-clients "$MAX_CLIENTS" \
+  -log "$CORE_LOG" > "$CORE_STDOUT" 2>&1 &
 CORE_PID=$!
 
 for i in $(seq 1 60); do
