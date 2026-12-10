@@ -161,11 +161,18 @@ def phase_echo(server_bin, daemon_bin, hostkey, work_dir):
     sockets = []
     try:
         daemon = start_daemon(daemon_bin, 22451, 1081, daemon_log, work_dir)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=32) as executor:
-            sockets = list(executor.map(
-                lambda index: open_socks(1081, 41000),
-                range(32)
-            ))
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=32) as executor:
+                sockets = list(executor.map(
+                    lambda index: open_socks(1081, 41000),
+                    range(32)
+                ))
+        except Exception as exc:
+            raise RuntimeError(
+                "SOCKS echo connect failed: " + str(exc) +
+                "\\n--- echo SSH server log ---\\n" + file_text(server_log) +
+                "\\n--- SSH-Core daemon log ---\\n" + file_text(daemon_log)
+            ) from exc
 
         # Reset half of the live relay clients while the other half continues
         # carrying data. This exercises list unlink, round-robin cursor repair,
@@ -247,7 +254,14 @@ def phase_dns_reserve(server_bin, daemon_bin, hostkey, work_dir):
                 repr(held) + "\n" + file_text(server_log)
             )
 
-        dns_socket = open_socks(1082, 53, wait_open=True, timeout=8.0)
+        try:
+            dns_socket = open_socks(1082, 53, wait_open=True, timeout=8.0)
+        except Exception as exc:
+            raise RuntimeError(
+                "reserved DNS SOCKS connect failed: " + str(exc) +
+                "\\n--- DNS-reserve SSH server log ---\\n" + file_text(server_log) +
+                "\\n--- SSH-Core daemon log ---\\n" + file_text(daemon_log)
+            ) from exc
         probe = b"DNS-PORT-53-RESERVED-SLOT"
         dns_socket.sendall(probe)
         if read_exact(dns_socket, len(probe)) != probe:
