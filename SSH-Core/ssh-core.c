@@ -6343,7 +6343,6 @@ static int core_worker_run(int argc, char **argv) {
     int idle_rx_paused = 0;
     long long last_ka_try_ms = 0;
     long long last_emfile_log_ms = 0;
-    long long last_max_clients_log_ms = 0;
     exit_code = 0;
 
     while (!stop_requested()) {
@@ -6432,14 +6431,7 @@ static int core_worker_run(int argc, char **argv) {
                         break;
                     }
                     if (!reserve_client_slot(cfg.max_clients)) {
-                        long long now_reject_ms = now_ms();
-                        if (now_reject_ms - last_max_clients_log_ms >= 5000LL) {
-                            int active_clients =
-                                __atomic_load_n(&g_total_client_count, __ATOMIC_RELAXED);
-                            log_yellow("[SOCKS] max clients reached (%d/%d); rejecting new connections",
-                                       active_clients, cfg.max_clients);
-                            last_max_clients_log_ms = now_reject_ms;
-                        }
+                        /* Capacity rejection is intentionally silent and isolated. */
                         close(cfd);
                         continue;
                     }
