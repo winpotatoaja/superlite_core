@@ -68,7 +68,8 @@ jobs:
             SSH-Core/libssh2_diag.h SSH-Core/spsc_rb.h \
             SSH-Core/tls_engine.c SSH-Core/tls_engine.h \
             SSH-Core/openwrt/Makefile \
-            SSH-Core/tools/prepare-libssh2.sh; do
+            SSH-Core/tools/prepare-libssh2.sh \
+            SSH-Core/tools/libssh2/patches/23-pipelined-direct-tcpip-open.py; do
             test -s "$source"
           done
           grep -Fxq 'PKG_VERSION:=1.0.1' SSH-Core/openwrt/Makefile
@@ -213,7 +214,10 @@ jobs:
             libssh2_session_set_chacha_threshold \
             libssh2_session_pump \
             libssh2_keepalive_get_reply \
-            libssh2_keepalive_send_now; do
+            libssh2_keepalive_send_now \
+            libssh2_channel_direct_tcpip_open_start \
+            libssh2_channel_direct_tcpip_open_poll \
+            libssh2_session_pending_direct_tcpip_opens; do
             nm -D "$STAGING/usr/lib/libssh2.so" | grep -F "$symbol"
           done
           grep -aFq 'chacha20-poly1305@openssh.com' "$STAGING/usr/lib/libssh2.so"
@@ -326,7 +330,10 @@ jobs:
             libssh2_session_diag_timing_enable \
             libssh2_session_set_chacha_workers \
             libssh2_session_pump \
-            libssh2_keepalive_get_reply; do
+            libssh2_keepalive_get_reply \
+            libssh2_channel_direct_tcpip_open_start \
+            libssh2_channel_direct_tcpip_open_poll \
+            libssh2_session_pending_direct_tcpip_opens; do
             nm -D "$LIB" | grep -F "$symbol"
           done
 
