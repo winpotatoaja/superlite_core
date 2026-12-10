@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Source-level regression guards for six SSH-Core follow-up fixes."""
+"""Source-level regression guards for SSH-Core lifecycle and scheduling fixes."""
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -9,66 +9,142 @@ patch15 = (ROOT / "tools/libssh2/patches/15-channel-window-control.py").read_tex
 patch22 = (ROOT / "tools/libssh2/patches/22-session-idle-pump-keepalive-ack.py").read_text()
 patch23 = (ROOT / "tools/libssh2/patches/23-pipelined-direct-tcpip-open.py").read_text()
 
+
 def require(condition, message):
     if not condition:
         raise SystemExit("FAIL: " + message)
 
-# 1. A remote target timeout fails only its local SOCKS request.
+
+def section(source, start, end):
+    begin = source.find(start)
+    finish = source.find(end, begin + 1) if begin >= 0 else -1
+    require(begin >= 0 and finish > begin,
+            "source section missing: " + start)
+    return source[begin:finish]
+
+
+# 1. OPEN timeout states: transport-blocked requests restart the session;
+# sent requests fail only their SOCKS owner; abandoned SENT tokens are bounded.
 require("g_pending_op == PENDING_OPEN &&\n                        g_pending_client == c" in core,
-        "hard timeout is not scoped to the exact transport-blocked OPEN")
-require("remote target timed out" in core and
-        "send_socks_err_and_close(epfd, c, 0x04)" in core,
-        "remote target timeout does not fail its SOCKS owner")
+        "transport-blocked OPEN timeout is not scoped to the exact owner")
 require("libssh2_channel_direct_tcpip_open_is_sent(c->open_request)" in core,
-        "remote-target timeout can fire before the OPEN packet is sent")
-require("if (libssh2_channel_direct_tcpip_open_is_sent(c->open_request) &&" in core,
-        "target timeout isn't gated by the OPEN SENT state")
-require("libssh2_channel_direct_tcpip_open_is_sent" in patch23,
-        "libssh2 SENT-state query API is missing")
+        "remote-target timeout is not gated by SENT state")
+require("send_socks_err_and_close(epfd, c, 0x04)" in core,
+        "remote target timeout does not fail only its SOCKS request")
+require("#define SSH_OPEN_ORPHAN_MAX_MS 150000LL" in core and
+        "orphan token exceeded" in core and
+        "orphan direct-tcpip OPEN exceeded lifetime" in core,
+        "orphan OPENs do not have a bounded session-recovery policy")
+require("SSH_CORE_DIRECT_TCPIP_OPEN_DNS_RESERVED 4U" in core and
+        "c->target_port != 53U" in core,
+        "DNS OPEN capacity is not reserved against web-target blackholes")
+start_closing = section(core, "static void start_closing_client",
+                        "static int client_read_epoll_allowed")
+require("release_client_admission_slot(c);" in start_closing,
+        "OPEN orphan does not release local client admission capacity")
+require("client_slot_reserved" in core and
+        "release_client_admission_slot(c);" in core,
+        "global client admission slot can be released more than once")
 
-# 2. Preserve TLS Engine memory for callbacks: stop/join, terminal flags,
-# session_free, then destroy the engine.
-tail = core[core.index("int tls_engine_joined = (uctx.tls == NULL);"):]
-order = [
-    tail.index("tls_engine_stop(uctx.tls"),
-    tail.index("tls_engine_join(uctx.tls)"),
-    tail.index("uctx.tx_terminal = 1;"),
-    tail.index("session_free_with_deadline(\n            &session"),
-    tail.index("tls_engine_destroy(uctx.tls)"),
-]
-require(order == sorted(order), "TLS/libssh2 shutdown lifetime order is unsafe")
-require("Local close_notify is sent" in tls,
-        "TLS shutdown still waits for peer close_notify")
+# 2. Live round-robin cursor: unlink repairs it before storage can be freed.
+unlink = section(core, "static void unlink_client_from_active_list",
+                 "static int free_client_storage")
+require("g_relay_rr_cursor == c" in unlink and
+        "g_relay_rr_cursor = (rr_next == c) ? NULL : rr_next" in unlink,
+        "unlink does not repair a cursor pointing at the removed client")
+pump = section(core, "static int pump_ssh_channels",
+               "static int has_readable_relay_channel")
+require("client_conn_t *relay_rr_start = g_relay_rr_cursor" in pump and
+        "g_relay_rr_cursor = next;" in pump and
+        "relay_rr_visited < relay_rr_limit" in pump,
+        "relay scheduler does not walk using its live cursor")
+require("relay_rr_cursor->client_id == relay_rr_start_id" in pump and
+        "g_relay_rr_cursor = g_relay_rr_cursor->next" in pump,
+        "a completed round-robin pass does not rotate")
+require("relay_rr_clients[" not in pump and
+        "g_relay_rr_next_client_id" not in core,
+        "stale pointer/old ID snapshot scheduler remains")
 
-# 3. Capacity is sixteen global with at most eight outstanding for one target.
+# 3. No forced zero-timeout epoll spin while a serialized SSH operation waits.
+force_block = section(core, "/* No zero-timeout epoll spin",
+                      "uint32_t want_up = upstream_epoll_interest")
+require("if (g_pending_op == PENDING_NONE &&" in force_block and
+        "force_next_tick = 1;" in force_block,
+        "force-next-tick is not gated while a libssh2 operation is pending")
+
+# 4. S2C read quantum is computed once per scheduler pass and tracks S2C only.
+require("long long      last_s2c_rx_ms;" in core and
+        "#define S2C_ACTIVITY_WINDOW_MS 1000LL" in core,
+        "S2C activity timestamp/window is missing")
+require("c->last_s2c_rx_ms = c->last_activity_ms;" in pump and
+        "c->last_s2c_rx_ms" in core,
+        "S2C activity is not recorded when SSH payload arrives")
+require("size_t s2c_read_quantum = s2c_read_quantum_for_clients();" in pump and
+        pump.count("s2c_read_quantum_for_clients()") == 1 and
+        "s2c_read_quantum_for_clients()" not in pump[pump.find("while (c &&"):],
+        "S2C quantum is still recomputed inside the relay loop")
+require("(c->s2c.used > 0U || recent_s2c_activity)" in core,
+        "C2S-only traffic or generic activity still consumes S2C budget")
+
+# 5. Session pump preserves progress on both inbound EAGAIN and no-new-packet
+# returns after earlier packets were consumed in the same call.
+require(patch22.count("return packets > 0U ? 1 : 0;") == 2,
+        "session pump loses progress on one of its drained-input return paths")
+
+# 6. Pending direct-tcpip channel teardown removes queued DATA packets and
+# rejects malformed OPEN confirmations with a zero remote packet size.
+release_channel = section(patch23, "static void direct_open_release_channel",
+                          "static void direct_open_release_request")
+require("SSH_MSG_CHANNEL_DATA" in release_channel and
+        "SSH_MSG_CHANNEL_EXTENDED_DATA" in release_channel and
+        "_libssh2_packet_ask" in release_channel,
+        "abandoned OPEN channel does not remove queued payload packets")
+require("channel->local.close = 1;" in release_channel and
+        "channel->remote.close = 1;" in release_channel,
+        "abandoned OPEN channel is not marked closed before release")
+require("remote_packet_size == 0U" in patch23 and
+        "Invalid zero channel packet size" in patch23,
+        "OPEN confirmation does not reject zero remote packet size")
+
+# 7. Pipeline bounds and packet window values agree between daemon and patches.
 require("#define SSH_CORE_DIRECT_TCPIP_OPEN_MAX 16U" in core and
         "#define SSH_CORE_DIRECT_TCPIP_OPEN_PER_TARGET_MAX 8U" in core,
         "SSH-Core global/per-target OPEN limits are missing")
-require("pending_opens_for_target(c)" in core and
-        "next_eligible_open_client()" in core and
-        "start_queued_open_clients(" in core,
-        "OPEN scheduler does not isolate a saturated destination")
-
-# 4. O(N) snapshot and correct round-robin cursor.
-require("client_conn_t *relay_rr_clients[MAX_CLIENTS_LIMIT]" in core and
-        "relay_rr_clients[relay_rr_index++]" in core,
-        "scheduler still does repeated linked-list lookup")
-require("relay_rr_clients[next_index]->client_id" in core,
-        "round-robin cursor does not resume at the next unprocessed client")
-
-# 5. Session pump reports progress when 1..63 packets precede inbound EAGAIN.
-require("return packets > 0U ? 1 : 0;" in patch22,
-        "session packet pump loses progress before EAGAIN")
-
-# 6. 16 KiB initial window and 8 KiB min quantum based on active relay channels.
-require("#define S2C_SSH_WINDOW_INITIAL_SIZE 16384U" in core and
-        "#define S2C_SSH_READ_QUANTUM_MIN_BYTES 8192U" in core and
-        "uint64_t active_relays = 0U;" in core,
-        "SSH-Core active-relay window budget is not synchronized")
-require("WINDOW_BYTES = 16 * 1024" in patch15,
-        "libssh2 direct-tcpip initial window is not 16 KiB")
 require("MAX_INFLIGHT = 16" in patch23 and
         "#define LIBSSH2_DIRECT_TCPIP_OPEN_MAX    16U" in patch23,
-        "libssh2 direct-tcpip OPEN pipeline is not sixteen")
+        "libssh2 direct-tcpip OPEN limit is not sixteen")
+require("WINDOW_BYTES = 16 * 1024" in patch15 and
+        "initial receive window 16 KiB" in patch15,
+        "patch 15 values or diagnostic labels are not synchronized")
+require("#define S2C_SSH_WINDOW_INITIAL_SIZE 16384U" in core and
+        "#define S2C_SSH_READ_QUANTUM_MIN_BYTES 8192U" in core,
+        "SSH-Core receive-window policy is not synchronized")
 
-print("PASS: six SSH-Core regression guard groups")
+# 8. Shutdown does not treat an ordinary ST_CLOSING channel as pinned caller
+# memory, and session_free does not wait on a stopped TLS notify fd.
+shutdown_guard = section(core, "static int has_pending_libssh2_work_for_shutdown",
+                         "/* ============================================================")
+require("g_pending_op != PENDING_NONE" in shutdown_guard and
+        "c->write_pending && !c->write_waiting_window" in shutdown_guard and
+        "ST_CLOSING" not in shutdown_guard,
+        "shutdown skip predicate still treats all closing channels as pinned")
+free_helper = section(core, "static int session_free_terminal_transport",
+                      "static void on_sig")
+require("libssh2_session_free(*session)" in free_helper and
+        "wait_upstream_event" not in free_helper and
+        "while (" not in free_helper,
+        "terminal session_free still waits after TLS owner join")
+shutdown_tail = core[core.find("int tls_engine_joined = (uctx.tls == NULL);"):]
+order = [
+    shutdown_tail.find("tls_engine_stop(uctx.tls"),
+    shutdown_tail.find("tls_engine_join(uctx.tls)"),
+    shutdown_tail.find("uctx.tx_terminal = 1;"),
+    shutdown_tail.find("session_free_terminal_transport(&session)"),
+    shutdown_tail.find("tls_engine_destroy(uctx.tls)"),
+]
+require(all(pos >= 0 for pos in order) and order == sorted(order),
+        "TLS/libssh2 shutdown lifetime ordering is unsafe")
+require("Local close_notify is sent" in tls,
+        "TLS shutdown still waits for peer close_notify")
+
+print("PASS: eight SSH-Core regression guard groups")
