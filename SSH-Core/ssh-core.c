@@ -4663,8 +4663,16 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
         int rc = libssh2_session_pump(session);
         tls_finish_libssh2_call(u, rc == LIBSSH2_ERROR_EAGAIN);
         if (rc == LIBSSH2_ERROR_EAGAIN) {
-            *agg_dirs_out |= libssh2_session_block_directions(session);
+            int dirs = libssh2_session_block_directions(session);
+            *agg_dirs_out |= dirs;
             *did_ssh_read_out = 1;
+            if (!(dirs & LIBSSH2_SESSION_BLOCK_OUTBOUND) &&
+                !tls_want_requires_serial_retry(u)) {
+                /* No pinned outbound packet remains; wait for the next
+                 * readable event without blocking active channel pumps. */
+                clear_pending_operation();
+                return 2;
+            }
             return 0;
         }
         clear_pending_operation();
@@ -6647,7 +6655,9 @@ static int core_worker_run(int argc, char **argv) {
             if (pump_rc == LIBSSH2_ERROR_EAGAIN) {
                 int pump_dirs = libssh2_session_block_directions(session);
                 agg_dirs |= pump_dirs;
-                set_pending_operation(NULL, PENDING_SSH_PUMP);
+                if ((pump_dirs & LIBSSH2_SESSION_BLOCK_OUTBOUND) ||
+                    tls_want_requires_serial_retry(&uctx))
+                    set_pending_operation(NULL, PENDING_SSH_PUMP);
             } else if (pump_rc < 0) {
                 log_red("SSH session packet pump failed: %d", pump_rc);
                 write_marker(NEED_RESTART_FILE, "ssh session packet pump failed");
