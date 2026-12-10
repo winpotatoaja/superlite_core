@@ -703,6 +703,52 @@ int hc_has_matching_kcp_push(const uint8_t *packet, size_t packet_len,
     return found;
 }
 
+/* Return the next PUSH identity (conversation, sequence number and payload
+ * length), skipping other KCP segments. KCP changes the timestamp on retry,
+ * so timestamps and payload bytes are intentionally excluded. */
+static int next_kcp_push_identity(const uint8_t *packet, size_t packet_len,
+                                  size_t *offset, uint32_t expected_conv,
+                                  uint32_t *sequence, uint32_t *data_len_out) {
+    while (*offset < packet_len) {
+        size_t remaining = packet_len - *offset;
+        uint32_t conv, data_len;
+        uint8_t command;
+        if (remaining < KCP_HEADER_LEN) return -1;
+        conv = read_le32(packet + *offset);
+        command = packet[*offset + 4u];
+        data_len = read_le32(packet + *offset + 20u);
+        if (data_len > remaining - KCP_HEADER_LEN) return -1;
+        *offset += KCP_HEADER_LEN + (size_t)data_len;
+        if (conv == expected_conv && command == 81u && data_len > 0) {
+            *sequence = read_le32(packet + *offset -
+                                  KCP_HEADER_LEN - (size_t)data_len + 12u);
+            *data_len_out = data_len;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int hc_same_kcp_push_identity(const uint8_t *a, size_t a_len,
+                              const uint8_t *b, size_t b_len,
+                              uint32_t expected_conv) {
+    size_t a_offset = 0, b_offset = 0;
+    int matched = 0;
+    if (!a || !b || !a_len || !b_len || !expected_conv) return 0;
+    for (;;) {
+        uint32_t a_sequence = 0, b_sequence = 0;
+        uint32_t a_data_len = 0, b_data_len = 0;
+        int a_rc = next_kcp_push_identity(
+            a, a_len, &a_offset, expected_conv, &a_sequence, &a_data_len);
+        int b_rc = next_kcp_push_identity(
+            b, b_len, &b_offset, expected_conv, &b_sequence, &b_data_len);
+        if (a_rc < 0 || b_rc < 0 || a_rc != b_rc) return 0;
+        if (a_rc == 0) return matched;
+        if (a_sequence != b_sequence || a_data_len != b_data_len) return 0;
+        matched = 1;
+    }
+}
+
 void hc_packet_queue_init(hc_packet_queue *queue, size_t limit) {
     if (!queue) return;
     memset(queue, 0, sizeof(*queue));
