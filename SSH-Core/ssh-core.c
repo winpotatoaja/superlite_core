@@ -5192,13 +5192,32 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
         if (pr == 1) any_progress = 1;
     }
 
-    client_conn_t *c = g_relay_rr_next_client_id
+    /*
+     * Snapshot stable client IDs for this scheduling pass. A circular raw
+     * pointer cursor can become dangling when the sole client (or the current
+     * tail) is removed during this pump. IDs let us skip removed clients
+     * without revisiting a node or dereferencing freed storage.
+     */
+    uint64_t relay_rr_ids[MAX_CLIENTS_LIMIT];
+    size_t relay_rr_count = 0U;
+    client_conn_t *relay_rr_first = g_relay_rr_next_client_id
         ? find_client_by_id(g_relay_rr_next_client_id) : NULL;
-    if (!c) c = g_clients;
-    size_t visits_left = g_client_count > 0 ? (size_t)g_client_count : 0U;
-    while (c && !stop_loop && visits_left-- > 0U) {
-        client_conn_t *next = c->next ? c->next : g_clients;
-        g_relay_rr_next_client_id = next ? next->client_id : 0U;
+    if (!relay_rr_first) relay_rr_first = g_clients;
+    if (relay_rr_first) {
+        client_conn_t *snapshot = relay_rr_first;
+        do {
+            if (relay_rr_count >= MAX_CLIENTS_LIMIT) break;
+            relay_rr_ids[relay_rr_count++] = snapshot->client_id;
+            snapshot = snapshot->next ? snapshot->next : g_clients;
+        } while (snapshot && snapshot != relay_rr_first);
+    }
+
+    size_t relay_rr_index = 0U;
+    while (relay_rr_index < relay_rr_count && !stop_loop) {
+        uint64_t visit_id = relay_rr_ids[relay_rr_index++];
+        client_conn_t *c = find_client_by_id(visit_id);
+        if (!c) continue;
+        client_conn_t *next = c->next;
 
         if (c->state == ST_SSH_OPENING) {
             int opening_already_started = (g_opening_client == c);
@@ -5630,7 +5649,13 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
         c = next;
     }
 
-    if (!g_clients) g_relay_rr_next_client_id = 0U;
+    if (!g_clients) {
+        g_relay_rr_next_client_id = 0U;
+    } else if (relay_rr_count > 1U) {
+        g_relay_rr_next_client_id = relay_rr_ids[1];
+    } else if (relay_rr_count == 1U) {
+        g_relay_rr_next_client_id = relay_rr_ids[0];
+    }
     *agg_dirs_out = agg_dirs;
     note_upstream_rx_progress(u, rx_before, &did_ssh_read);
     *did_ssh_read_out = did_ssh_read;
