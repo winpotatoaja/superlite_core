@@ -131,8 +131,31 @@ static void direct_open_all_unlink(
 static void direct_open_release_channel(LIBSSH2_SESSION *session,
                                         LIBSSH2_CHANNEL *channel)
 {
+    unsigned char local_id[4];
+    unsigned char *data = NULL;
+    size_t data_len = 0U;
+
     if(!channel)
         return;
+
+    /* An unconfirmed channel can still have peer-sent DATA queued against its
+     * local ID. Drop those payload packets before removing the channel node. */
+    channel->local.close = 1;
+    channel->remote.close = 1;
+    _libssh2_htonu32(local_id, channel->local.id);
+    while(_libssh2_packet_ask(session, SSH_MSG_CHANNEL_DATA, &data,
+                              &data_len, 1, local_id, 4) >= 0) {
+        if(data)
+            LIBSSH2_FREE(session, data);
+        data = NULL;
+    }
+    while(_libssh2_packet_ask(session, SSH_MSG_CHANNEL_EXTENDED_DATA, &data,
+                              &data_len, 1, local_id, 4) >= 0) {
+        if(data)
+            LIBSSH2_FREE(session, data);
+        data = NULL;
+    }
+
     if(channel->channel_type)
         LIBSSH2_FREE(session, channel->channel_type);
     _libssh2_list_remove(&channel->node);
@@ -421,11 +444,19 @@ libssh2_channel_direct_tcpip_open_poll(
                                   "Invalid channel-open confirmation");
         }
 
+        unsigned int remote_packet_size = _libssh2_ntohu32(data + 13);
+        if(remote_packet_size == 0U) {
+            LIBSSH2_FREE(session, data);
+            direct_open_release_request(session, request, 1);
+            *request_io = NULL;
+            return _libssh2_error(session, LIBSSH2_ERROR_PROTO,
+                                  "Invalid zero channel packet size");
+        }
         request->channel->remote.id = _libssh2_ntohu32(data + 5);
         request->channel->local.window_size = _libssh2_ntohu32(data + 9);
         request->channel->local.window_size_initial =
             _libssh2_ntohu32(data + 9);
-        request->channel->local.packet_size = _libssh2_ntohu32(data + 13);
+        request->channel->local.packet_size = remote_packet_size;
         *channel_out = request->channel;
         request->channel = NULL;
         LIBSSH2_FREE(session, data);
