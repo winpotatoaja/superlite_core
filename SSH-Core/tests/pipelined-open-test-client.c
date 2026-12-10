@@ -13,7 +13,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 
-#define TEST_COUNT 8
+#define TEST_COUNT 16
 #define BASE_PORT 41000
 
 static int g_fragment_sends;
@@ -171,7 +171,7 @@ static int run_reverse(unsigned int port)
             return 1;
         }
     }
-    fprintf(stderr, "PASS: eight requests accepted; ninth rejected at in-flight cap\n");
+    fprintf(stderr, "PASS: sixteen requests accepted; seventeenth rejected at in-flight cap\n");
 
     deadline = monotonic_ms() + 15000LL;
     while(completed < TEST_COUNT) {
