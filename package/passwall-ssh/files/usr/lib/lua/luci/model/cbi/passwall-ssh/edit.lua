@@ -54,7 +54,7 @@ m = Map("passwall-ssh")
 m.redirect = dsp.build_url("admin", "services", "passwall-ssh") .. "#tab=config"
 
 -- ==========================================
--- TOP BANNER (FULL WIDTH)
+--           TOP BANNER (FULL WIDTH)
 -- ==========================================
 local top_sec = m:section(SimpleSection)
 local header = top_sec:option(DummyValue, "_edit_header")
