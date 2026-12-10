@@ -1,4 +1,5 @@
 #!/bin/sh
+#update
 set -eu
 
 APP_DIR="/usr/share/passwall-ssh"
