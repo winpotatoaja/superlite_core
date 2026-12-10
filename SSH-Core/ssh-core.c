@@ -413,6 +413,9 @@ typedef struct client_conn {
     struct client_conn *prev;
     struct client_conn *next;
     struct client_conn *retired_next;
+    struct client_conn *open_prev;
+    struct client_conn *open_next;
+    int open_queued;
 } client_conn_t;
 
 static __thread client_conn_t *g_clients = NULL;
@@ -449,8 +452,38 @@ static client_conn_t *find_client_any_by_id(uint64_t client_id) {
 }
 static __thread int            g_client_count = 0;
 static __thread client_conn_t *g_opening_client = NULL;
+static __thread client_conn_t *g_open_queue_head = NULL;
+static __thread client_conn_t *g_open_queue_tail = NULL;
 static __thread client_conn_t *g_pending_client = NULL;
 static __thread pending_op_t   g_pending_op = PENDING_NONE;
+
+/* Keep OPEN scheduling independent from the active-client relay list. */
+static void enqueue_open_client(client_conn_t *c) {
+    if (!c || c->open_queued) return;
+    c->open_prev = g_open_queue_tail;
+    c->open_next = NULL;
+    if (g_open_queue_tail)
+        g_open_queue_tail->open_next = c;
+    else
+        g_open_queue_head = c;
+    g_open_queue_tail = c;
+    c->open_queued = 1;
+}
+
+static void dequeue_open_client(client_conn_t *c) {
+    if (!c || !c->open_queued) return;
+    if (c->open_prev)
+        c->open_prev->open_next = c->open_next;
+    else
+        g_open_queue_head = c->open_next;
+    if (c->open_next)
+        c->open_next->open_prev = c->open_prev;
+    else
+        g_open_queue_tail = c->open_prev;
+    c->open_prev = NULL;
+    c->open_next = NULL;
+    c->open_queued = 0;
+}
 
 typedef struct {
     uint64_t epoll_calls, epoll_wait_ms, epoll_wait_max_ms;
@@ -3531,6 +3564,7 @@ static void reap_retired_clients(int epfd) {
 static void remove_client(int epfd, client_conn_t *c) {
     if (!c) return;
     if (g_opening_client == c) g_opening_client = NULL;
+    dequeue_open_client(c);
     if (g_pending_client == c) clear_pending_operation();
 
     if (!c->lifetime.close_requested)
@@ -3604,6 +3638,8 @@ static void start_closing_client(int epfd, client_conn_t *c) {
     /* A channel read EAGAIN and a zero-window write wait do not retain an
      * application buffer in libssh2. Active writes are pinned by the guard
      * above even when their TLS callback is waiting for inbound readiness. */
+    if (c != g_opening_client)
+        dequeue_open_client(c);
     detach_client_fd(epfd, c);
     if (c->channel) {
         c->write_pending = 0;
@@ -3736,11 +3772,16 @@ static void reject_nonrelay_clients_on_upstream_hup(int epfd) {
             continue;
         }
 
-        if (c->state == ST_SSH_OPENING &&
-            !(c == g_pending_client && g_pending_op == PENDING_OPEN)) {
-            c->abort_on_open = 1;
-            if (g_opening_client == c) g_opening_client = NULL;
-            send_socks_err_and_close(epfd, c, 0x05);
+        if (c->state == ST_SSH_OPENING) {
+            if (c == g_opening_client) {
+                /* Do not orphan a libssh2 OPEN that still owns session state. */
+                c->abort_on_open = 1;
+                detach_client_fd(epfd, c);
+            } else {
+                dequeue_open_client(c);
+                c->abort_on_open = 1;
+                send_socks_err_and_close(epfd, c, 0x05);
+            }
         }
     }
 }
@@ -4145,6 +4186,7 @@ static void handle_client_io(int epfd, client_conn_t *c, uint32_t events) {
         }
         c->req_len = 0;
         c->state = ST_SSH_OPENING;
+        enqueue_open_client(c);
         /* The request deadline includes time spent queued behind another
          * direct-tcpip OPEN on this single libssh2 session. */
         c->open_started_ms = now_ms();
@@ -4559,6 +4601,7 @@ static int finish_open_channel(int epfd, client_conn_t *c, LIBSSH2_CHANNEL *ch) 
                    c->target_host, (unsigned)c->target_port);
     }
     g_opening_client = NULL;
+    dequeue_open_client(c);
     /* Any deadline attached to an aborted in-flight OPEN ends with that OPEN.
      * If the resulting channel must close, start a fresh channel-free budget. */
     c->cleanup_deadline_ms = 0;
@@ -4774,6 +4817,7 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
             clear_pending_operation();
             if (u->hup_seen) {
                 g_opening_client = NULL;
+                dequeue_open_client(c);
                 c->channel = ch;
                 start_closing_client(epfd, c);
                 return 1;
@@ -4799,6 +4843,7 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
         }
         clear_pending_operation();
         g_opening_client = NULL;
+        dequeue_open_client(c);
         if (!c->abort_on_open && !c->abort_on_pending && !c->close_after_ctrl && c->fd >= 0) {
             send_socks_err_and_close(epfd, c, 0x05);
         } else if (!c->close_after_ctrl || c->fd < 0) {
@@ -5108,7 +5153,9 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
 
         if (c->state == ST_SSH_OPENING) {
             int opening_already_started = (g_opening_client == c);
-            if ((opening_already_started ||
+            int is_next_open = (g_open_queue_head == c);
+            if (is_next_open &&
+                (opening_already_started ||
                  (!u->hup_seen && g_opening_client == NULL &&
                   !c->close_after_ctrl &&
                   !c->abort_on_open &&
@@ -5124,6 +5171,7 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
                 if (ch) {
                     if (u->hup_seen) {
                         g_opening_client = NULL;
+                        dequeue_open_client(c);
                         c->channel = ch;
                         start_closing_client(epfd, c);
                         any_progress = 1;
@@ -5144,6 +5192,7 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
                             return -1;
                         }
                         g_opening_client = NULL;
+                        dequeue_open_client(c);
                         if (!c->abort_on_open && !c->abort_on_pending && !c->close_after_ctrl && c->fd >= 0) {
                             send_socks_err_and_close(epfd, c, 0x05);
                         } else if (!c->close_after_ctrl || c->fd < 0) {
@@ -6638,6 +6687,7 @@ static int core_worker_run(int argc, char **argv) {
                                        elapsed, (unsigned long long)c->client_id,
                                        c->target_host, (unsigned)c->target_port);
                         }
+                        dequeue_open_client(c);
                         c->abort_on_open = 1;
                         c->open_started_ms = 0;
                         send_socks_err_and_close(epfd, c, 0x04);
