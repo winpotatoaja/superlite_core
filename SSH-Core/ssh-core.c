@@ -70,7 +70,7 @@ static __thread int g_tcp_dial_debug = 1;
 #define SOCKS_HS_TIMEOUT_SEC   15
 #define SSH_OPEN_SOFT_TO_MS    15000
 #define SSH_OPEN_HARD_TO_MS    30000
-#define SSH_CHANNEL_CLEANUP_TIMEOUT_MS 10000
+#define SSH_CHANNEL_CLEANUP_TIMEOUT_MS 35000
 #define SHUTDOWN_IO_TIMEOUT_MS 2500
 #define UPSTREAM_DRAIN_TIMEOUT_MS 15000
 #define UPSTREAM_DRAIN_POLL_MS 25
@@ -3583,7 +3583,7 @@ static void start_closing_client(int epfd, client_conn_t *c) {
         rb_free(&c->c2s);
         rb_free(&c->s2c);
     }
-    set_client_cleanup_deadline(c);
+    c->cleanup_deadline_ms = 0;
     c->state = ST_CLOSING;
 }
 
@@ -4678,7 +4678,14 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
             return 0;
         }
         clear_pending_operation();
-        if (rc < 0) return -1;
+        if (rc < 0) {
+            if (is_libssh2_protocol_fatal(rc)) return -1;
+            if ((u->hup_seen || u->rx_terminal) && is_libssh2_socket_fatal(rc)) {
+                *did_ssh_read_out = 1;
+                return 2;
+            }
+            return -1;
+        }
         *did_ssh_read_out = 1;
         return rc > 0 ? 1 : 2;
     }
@@ -5009,6 +5016,7 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
                 c->cleanup_deadline_ms = 0;
                 return 2;
             }
+            set_client_cleanup_deadline(c);
             return 0;
         }
         if (is_libssh2_protocol_fatal(rc)) return -1;
@@ -5456,6 +5464,8 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
                 if (!(dirs & LIBSSH2_SESSION_BLOCK_OUTBOUND) &&
                     !tls_want_requires_serial_retry(u))
                     c->cleanup_deadline_ms = 0;
+                else
+                    set_client_cleanup_deadline(c);
                 record_eagain(session, u, c, PENDING_FREE, &agg_dirs, &stop_loop);
                 if (stop_loop) break;
             } else {
@@ -6326,7 +6336,6 @@ static int core_worker_run(int argc, char **argv) {
     int force_next_tick = 0;
     int idle_rx_paused = 0;
     long long last_ka_try_ms = 0;
-    long long next_ka_due_ms = 0;
     long long last_emfile_log_ms = 0;
     long long last_max_clients_log_ms = 0;
     exit_code = 0;
@@ -6550,33 +6559,6 @@ static int core_worker_run(int argc, char **argv) {
         }
 
         long long now_msec = now_ms();
-        int keepalive_reply_success = 0;
-        int keepalive_reply_rc =
-            libssh2_keepalive_get_reply(session, &keepalive_reply_success);
-        if (keepalive_reply_rc == 0) {
-            uctx.keepalive_waiting_reply = 0;
-            uctx.keepalive_reply_deadline_ms = 0;
-            uctx.last_activity_ms = now_msec;
-            next_ka_due_ms = 0;
-            (void)keepalive_reply_success;
-        } else if (keepalive_reply_rc != LIBSSH2_ERROR_EAGAIN) {
-            log_red("SSH keepalive reply parser failed: %d", keepalive_reply_rc);
-            write_marker(NEED_RESTART_FILE, "keepalive reply parser failed");
-            exit_code = 1;
-            request_stop();
-            break;
-        }
-
-        if (!uctx.hup_seen && uctx.keepalive_waiting_reply &&
-            uctx.keepalive_reply_deadline_ms > 0 &&
-            now_msec >= uctx.keepalive_reply_deadline_ms) {
-            log_red("SSH keepalive response timed out");
-            write_marker(NEED_RESTART_FILE, "keepalive reply timeout");
-            exit_code = 1;
-            request_stop();
-            break;
-        }
-
         for (client_conn_t *c = g_clients, *nxt = NULL; c; c = nxt) {
             nxt = c->next;
             if (!uctx.hup_seen && client_cleanup_timeout_due(c, now_msec)) {
@@ -6664,7 +6646,7 @@ static int core_worker_run(int argc, char **argv) {
         /* Drain session-level SSH packets independently from channel reads.
          * libssh2 queues CHANNEL_DATA internally, so this does not discard
          * payload when a relay's S2C ring has no free space. */
-        if (g_pending_op == PENDING_NONE &&
+        if (g_pending_op == PENDING_NONE && !uctx.rx_terminal &&
             (upstream_readable || tls_buffered_input_pending(&uctx))) {
             uint64_t pump_rx_before = uctx.rx_seq;
             tls_begin_libssh2_call(&uctx);
@@ -6678,16 +6660,48 @@ static int core_worker_run(int argc, char **argv) {
                     tls_want_requires_serial_retry(&uctx))
                     set_pending_operation(NULL, PENDING_SSH_PUMP);
             } else if (pump_rc < 0) {
-                log_red("SSH session packet pump failed: %d", pump_rc);
-                write_marker(NEED_RESTART_FILE, "ssh session packet pump failed");
-                exit_code = 1;
-                request_stop();
-                break;
+                if (is_libssh2_protocol_fatal(pump_rc) ||
+                    !((uctx.hup_seen || uctx.rx_terminal) &&
+                      is_libssh2_socket_fatal(pump_rc))) {
+                    log_red("SSH session packet pump failed: %d", pump_rc);
+                    write_marker(NEED_RESTART_FILE, "ssh session packet pump failed");
+                    exit_code = 1;
+                    request_stop();
+                    break;
+                }
             } else if (pump_rc > 0 || uctx.rx_seq != pump_rx_before) {
                 /* A packet may have completed an outstanding OPEN or queued
                  * a keepalive ACK even when the pump then drained to EAGAIN. */
                 force_next_tick = 1;
             }
+        }
+
+        /* Read ACK state after this tick's channel and session packet pumps. */
+        now_msec = now_ms();
+        int keepalive_reply_success = 0;
+        int keepalive_reply_rc =
+            libssh2_keepalive_get_reply(session, &keepalive_reply_success);
+        if (keepalive_reply_rc == 0) {
+            uctx.keepalive_waiting_reply = 0;
+            uctx.keepalive_reply_deadline_ms = 0;
+            uctx.last_activity_ms = now_msec;
+            (void)keepalive_reply_success;
+        } else if (keepalive_reply_rc != LIBSSH2_ERROR_EAGAIN) {
+            log_red("SSH keepalive reply parser failed: %d", keepalive_reply_rc);
+            write_marker(NEED_RESTART_FILE, "keepalive reply parser failed");
+            exit_code = 1;
+            request_stop();
+            break;
+        }
+
+        if (!uctx.hup_seen && uctx.keepalive_waiting_reply &&
+            uctx.keepalive_reply_deadline_ms > 0 &&
+            now_msec >= uctx.keepalive_reply_deadline_ms) {
+            log_red("SSH keepalive response timed out");
+            write_marker(NEED_RESTART_FILE, "keepalive reply timeout");
+            exit_code = 1;
+            request_stop();
+            break;
         }
 
         if (did_ssh_read || g_opening_client != NULL ||
@@ -6743,10 +6757,9 @@ static int core_worker_run(int argc, char **argv) {
             }
         }
 
-        int keepalive_due = next_ka_due_ms > 0
-            ? now_msec >= next_ka_due_ms
-            : (now_msec - uctx.last_activity_ms) >=
-                  (long long)cfg.keepalive_sec * 1000LL;
+        int keepalive_due =
+            (now_msec - uctx.last_activity_ms) >=
+            (long long)cfg.keepalive_sec * 1000LL;
         if (!uctx.hup_seen && !uctx.keepalive_waiting_reply &&
             keepalive_can_start(&uctx, g_pending_op) &&
             cfg.keepalive_sec > 0 && keepalive_due &&
@@ -6759,10 +6772,10 @@ static int core_worker_run(int argc, char **argv) {
                 /* The core scheduler uses monotonic time; do not let a wall
                  * clock adjustment inside libssh2 delay the next probe. */
                 note_keepalive_probe_sent(&uctx);
-                next_ka_due_ms = 0;
+                
                 if (g_log_backpressure) log_blue("SSH keepalive sent");
             } else if (ka_rc == LIBSSH2_ERROR_EAGAIN) {
-                next_ka_due_ms = 0;
+                
                 int ka_dirs = libssh2_session_block_directions(session);
                 agg_dirs |= ka_dirs;
                 set_pending_operation(NULL, PENDING_KEEPALIVE);
