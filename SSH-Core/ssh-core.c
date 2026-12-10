@@ -383,6 +383,7 @@ typedef struct client_conn {
     uint16_t target_port;
 
     LIBSSH2_CHANNEL *channel;
+    LIBSSH2_DIRECT_TCPIP_OPEN *open_request;
     int              abort_on_open;
     int              abort_on_pending;
     int              need_send_eof;
@@ -490,6 +491,14 @@ static void dequeue_open_client(client_conn_t *c) {
     c->open_prev = NULL;
     c->open_next = NULL;
     c->open_queued = 0;
+}
+
+static int has_pending_direct_tcpip_opens(void) {
+    if (g_open_queue_head || g_opening_client) return 1;
+    for (client_conn_t *c = g_clients; c; c = c->next) {
+        if (c->open_request) return 1;
+    }
+    return 0;
 }
 
 typedef struct {
@@ -3579,6 +3588,11 @@ static void reap_retired_clients(int epfd) {
 static void remove_client(int epfd, client_conn_t *c) {
     if (!c) return;
     if (g_opening_client == c) g_opening_client = NULL;
+    /*
+     * During final teardown libssh2 still owns pending OPEN contexts and will
+     * release them from session_free(). Do not free their tokens here.
+     */
+    c->open_request = NULL;
     dequeue_open_client(c);
     if (g_pending_client == c) clear_pending_operation();
 
@@ -3619,11 +3633,9 @@ static void start_closing_client(int epfd, client_conn_t *c) {
     if (!c) return;
     if (!c->lifetime.close_requested)
         (void)client_lifetime_request_close(&c->lifetime);
-    /* A pending channel OPEN follows SSH_OPEN_HARD_TO_MS, not the shorter
-     * channel cleanup budget. Keep retrying the same open until it resolves
-     * or the existing 30-second hard deadline restarts the session. */
-    if (c == g_opening_client && c == g_pending_client &&
-        g_pending_op == PENDING_OPEN) {
+    /* An accepted async OPEN remains owned by libssh2 until its matching
+     * reply arrives. Detach the local socket but retain this client object. */
+    if (c->open_request) {
         c->abort_on_open = 1;
         c->cleanup_deadline_ms = 0;
         detach_client_fd(epfd, c);
@@ -3641,12 +3653,6 @@ static void start_closing_client(int epfd, client_conn_t *c) {
     if (c->channel && c->write_pending && !c->write_waiting_window) {
         c->abort_on_pending = 1;
         set_client_cleanup_deadline(c);
-        detach_client_fd(epfd, c);
-        return;
-    }
-    if (c == g_opening_client && !c->channel) {
-        /* The channel-open hard timeout owns this lifetime (30 seconds). */
-        c->abort_on_open = 1;
         detach_client_fd(epfd, c);
         return;
     }
@@ -3788,8 +3794,8 @@ static void reject_nonrelay_clients_on_upstream_hup(int epfd) {
         }
 
         if (c->state == ST_SSH_OPENING) {
-            if (c == g_opening_client) {
-                /* Do not orphan a libssh2 OPEN that still owns session state. */
+            if (c->open_request) {
+                /* The library must consume its matching late reply. */
                 c->abort_on_open = 1;
                 detach_client_fd(epfd, c);
             } else {
@@ -4620,7 +4626,7 @@ static int finish_open_channel(int epfd, client_conn_t *c, LIBSSH2_CHANNEL *ch) 
                    open_elapsed_ms, (unsigned long long)c->client_id,
                    c->target_host, (unsigned)c->target_port);
     }
-    g_opening_client = NULL;
+    if (g_opening_client == c) g_opening_client = NULL;
     dequeue_open_client(c);
     /* Any deadline attached to an aborted in-flight OPEN ends with that OPEN.
      * If the resulting channel must close, start a fresh channel-free budget. */
