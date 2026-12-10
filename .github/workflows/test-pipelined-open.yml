@@ -100,6 +100,7 @@ jobs:
           set -euo pipefail
           PREFIX="$RUNNER_TEMP/libssh2-test-install"
           cc -std=gnu11 -O1 -g -Wall -Wextra -pthread \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
             -I"$PREFIX/include" \
             -I"$GITHUB_WORKSPACE/SSH-Core" \
             "$GITHUB_WORKSPACE/SSH-Core/ssh-core.c" \
