@@ -13,7 +13,6 @@ if [ ! -f /etc/config/passwall-ssh ]; then
     touch /etc/config/passwall-ssh
 fi
 
-# 1. Pastikan section main & option debug_log tersedia
 if ! uci -q get passwall-ssh.main >/dev/null 2>&1; then
     uci -q set passwall-ssh.main='sshtls'
     uci -q set passwall-ssh.main.enabled='0'
@@ -30,7 +29,6 @@ if [ -z "$(uci -q get passwall-ssh.main.udp_allow_insecure 2>/dev/null)" ]; then
     MIGRATED=1
 fi
 
-# 2. Tambahkan type='ssh' pada profil SSH lama yang belum memiliki option type
 for sec in $(uci -q show passwall-ssh 2>/dev/null | sed -n 's/^passwall-ssh\.\([^.=]*\)=profile$/\1/p'); do
     if [ -z "$(uci -q get "passwall-ssh.$sec.type" 2>/dev/null)" ]; then
         uci -q set "passwall-ssh.$sec.type=ssh"
@@ -38,7 +36,6 @@ for sec in $(uci -q show passwall-ssh 2>/dev/null | sed -n 's/^passwall-ssh\.\([
     fi
 done
 
-# 3. Konversi config lama passwall-ssh-slowdns (jika ada)
 if [ -f /etc/config/passwall-ssh-slowdns ]; then
     OLD_MODE="$(uci -q get passwall-ssh.main.transport_mode 2>/dev/null)"
     OLD_SSH_EN="$(uci -q get passwall-ssh.main.enabled 2>/dev/null)"
@@ -70,8 +67,6 @@ if [ -f /etc/config/passwall-ssh-slowdns ]; then
         *) SD_TRANS="UDP" ;;
     esac
 
-    # Migrasi tetap dijalankan walau enabled='0' asalkan minimal salah satu field
-    # SlowDNS (domain / pubkey / username / password) sudah pernah diisi (bukan 'xxx')
     HAS_VALID_SD=0
     if is_filled "$SD_DOM" || is_filled "$SD_PUB" || is_filled "$SD_USER" || is_filled "$SD_PASS" || [ "$OLD_SD_EN" = "1" ]; then
         HAS_VALID_SD=1
@@ -97,7 +92,6 @@ if [ -f /etc/config/passwall-ssh-slowdns ]; then
             is_filled "$SD_PASS" && uci -q set "passwall-ssh.$SD_PROF_ID.password=$SD_PASS"
         fi
 
-        # Hanya alihkan profil aktif ke SlowDNS jika sebelumnya mode aktif memang SlowDNS
         if [ "$OLD_MODE" = "slowdns" ] || { [ "$OLD_SD_EN" = "1" ] && [ "$OLD_SSH_EN" != "1" ]; }; then
             uci -q set "passwall-ssh.main.selected_profile=$SD_PROF_ID"
             uci -q set "passwall-ssh.main.transport_mode=slowdns"
@@ -107,11 +101,9 @@ if [ -f /etc/config/passwall-ssh-slowdns ]; then
                 uci -q set "passwall-ssh.main.enabled=0"
             fi
         else
-            # Sedang memakai SSH: biarkan selected_profile & enabled milik SSH tetap utuh
             uci -q set "passwall-ssh.main.transport_mode=ssh"
         fi
     else
-        # SlowDNS benar-benar masih default kosong ('xxx') & tidak aktif -> tidak buat profil sampah
         CUR_SEL="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
         CUR_TYPE="$(uci -q get "passwall-ssh.$CUR_SEL.type" 2>/dev/null)"
         uci -q set "passwall-ssh.main.transport_mode=${CUR_TYPE:-ssh}"
