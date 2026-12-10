@@ -44,6 +44,7 @@ struct _LIBSSH2_DIRECT_TCPIP_OPEN
     packet_requirev_state_t reply_state;
     int state;
     int error;
+    int send_queued;
 };
 
 '''
@@ -90,6 +91,8 @@ def patch_channel(root: Path) -> None:
 static void direct_open_send_unlink(
     LIBSSH2_SESSION *session, LIBSSH2_DIRECT_TCPIP_OPEN *request)
 {
+    if(!request->send_queued)
+        return;
     if(request->send_prev)
         request->send_prev->send_next = request->send_next;
     else
@@ -102,6 +105,7 @@ static void direct_open_send_unlink(
 
     request->send_prev = NULL;
     request->send_next = NULL;
+    request->send_queued = 0;
 }
 
 static void direct_open_all_unlink(
@@ -300,6 +304,7 @@ libssh2_channel_direct_tcpip_open_start(
     else
         session->direct_open_send_head = request;
     session->direct_open_send_tail = request;
+    request->send_queued = 1;
 
     *request_out = request;
 
@@ -344,13 +349,14 @@ libssh2_channel_direct_tcpip_open_poll(
     request = *request_io;
     session = request->channel->session;
 
-    if(request->state == LIBSSH2_DIRECT_TCPIP_OPEN_QUEUED) {
+    if(session->direct_open_send_head) {
         rc = direct_open_flush_send_queue(session);
         if(rc == LIBSSH2_ERROR_EAGAIN)
             return rc;
-        if(rc && request->state != LIBSSH2_DIRECT_TCPIP_OPEN_FAILED)
-            return rc;
     }
+
+    if(request->state == LIBSSH2_DIRECT_TCPIP_OPEN_QUEUED)
+        return LIBSSH2_ERROR_EAGAIN;
 
     if(request->state == LIBSSH2_DIRECT_TCPIP_OPEN_FAILED) {
         rc = request->error ? request->error : LIBSSH2_ERROR_CHANNEL_FAILURE;
