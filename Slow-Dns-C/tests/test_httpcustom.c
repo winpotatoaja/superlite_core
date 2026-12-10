@@ -302,6 +302,19 @@ int main(void) {
     assert(hc_has_matching_kcp_push(kcp, sizeof(kcp), 0x12345678) == 1);
     assert(!hc_has_matching_kcp_push(kcp, sizeof(kcp), 0x12345679));
     assert(!hc_has_matching_kcp_push(kcp, sizeof(kcp) - 1, 0x12345678));
+    {
+        uint8_t retry[sizeof(kcp)];
+        uint8_t next_sequence[sizeof(kcp)];
+        memcpy(retry, kcp, sizeof(kcp));
+        memcpy(next_sequence, kcp, sizeof(kcp));
+        retry[8] = 0xA5; /* KCP retransmission timestamp changes. */
+        next_sequence[12] = 1; /* A new KCP sequence is a different packet. */
+        assert(hc_same_kcp_push_identity(
+            kcp, sizeof(kcp), retry, sizeof(retry), 0x12345678));
+        assert(!hc_same_kcp_push_identity(
+            kcp, sizeof(kcp), next_sequence, sizeof(next_sequence),
+            0x12345678));
+    }
 
     hc_packet_queue_init(&replay, 4);
     hc_packet_queue_init(&outgoing, 4);
