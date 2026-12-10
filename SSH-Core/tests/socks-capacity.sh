@@ -16,6 +16,30 @@ if [ "$MAX_CLIENTS" -lt 1 ] || [ "$MAX_CLIENTS" -gt 1024 ]; then
   echo "MAX_CLIENTS must be between 1 and 1024"; exit 2
 fi
 
+# The 1024-client test opens many independent sockets in the test client,
+# SSH-Core, sshd and the echo server. Ubuntu runners may default to a soft
+# RLIMIT_NOFILE of 1024, which makes the test server fail before SSH-Core's
+# configured capacity is reached. Raise the shared test-step limit explicitly.
+TEST_NOFILE_LIMIT=8192
+HARD_NOFILE_LIMIT="$(ulimit -Hn)"
+if [ "$HARD_NOFILE_LIMIT" != "unlimited" ]; then
+  case "$HARD_NOFILE_LIMIT" in
+    ''|*[!0-9]*)
+      echo "Unable to parse hard RLIMIT_NOFILE: $HARD_NOFILE_LIMIT"
+      exit 2
+      ;;
+  esac
+  if [ "$HARD_NOFILE_LIMIT" -lt "$TEST_NOFILE_LIMIT" ]; then
+    echo "Runner hard RLIMIT_NOFILE=$HARD_NOFILE_LIMIT is below required $TEST_NOFILE_LIMIT"
+    exit 2
+  fi
+fi
+if ! ulimit -Sn "$TEST_NOFILE_LIMIT"; then
+  echo "Unable to raise test soft RLIMIT_NOFILE to $TEST_NOFILE_LIMIT"
+  exit 2
+fi
+echo "TEST_RLIMIT_NOFILE soft=$(ulimit -Sn) hard=$(ulimit -Hn)"
+
 echo "===== TEST RAM AND FILE DESCRIPTOR CAPACITY POLICY ====="
 cc -std=c11 -Wall -Wextra -Werror \
   -o "$RUN_DIR/client-capacity-test" SSH-Core/tests/client-capacity-test.c
@@ -92,10 +116,13 @@ TEST_PASSWORD="$(openssl rand -hex 24)"
 printf "coretest:%s\\n" "$TEST_PASSWORD" | sudo chpasswd
 sudo mkdir -p /run/sshd
 sudo ssh-keygen -A
-sudo /usr/sbin/sshd -D -e -p 2222 -o ListenAddress=127.0.0.1 \
-  -o PasswordAuthentication=yes -o KbdInteractiveAuthentication=no \
-  -o PermitEmptyPasswords=no -o UsePAM=no -o AllowUsers=coretest \
-  > "$SSHD_LOG" 2>&1 &
+sudo sh -c '
+  ulimit -Sn "$1" || exit 1
+  echo "SSHD_RLIMIT_NOFILE soft=$(ulimit -Sn) hard=$(ulimit -Hn)"
+  exec /usr/sbin/sshd -D -e -p 2222 -o ListenAddress=127.0.0.1 \
+    -o PasswordAuthentication=yes -o KbdInteractiveAuthentication=no \
+    -o PermitEmptyPasswords=no -o UsePAM=no -o AllowUsers=coretest
+' sshd "$TEST_NOFILE_LIMIT" > "$SSHD_LOG" 2>&1 &
 SSHD_PID=$!
 
 cat > "$RUN_DIR/echo-server.py" <<'PY'
