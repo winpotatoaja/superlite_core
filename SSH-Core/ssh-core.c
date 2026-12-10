@@ -67,6 +67,7 @@
 #define SSH_CORE_DIRECT_TCPIP_OPEN_MAX 16U
 #define SSH_CORE_DIRECT_TCPIP_OPEN_PER_TARGET_MAX 8U
 #define SSH_CORE_DIRECT_TCPIP_OPEN_DNS_RESERVED 4U
+#define SSH_CORE_OPEN_TARGET_HASH_CAPACITY 2048U
 #define SSH_OPEN_ORPHAN_MAX_MS 150000LL
 #define S2C_ACTIVITY_WINDOW_MS 1000LL
 #define MAX_EVENTS             128
@@ -474,6 +475,20 @@ static __thread client_conn_t *g_open_queue_tail = NULL;
 static __thread client_conn_t *g_pending_client = NULL;
 static __thread client_conn_t *g_relay_rr_cursor = NULL;
 static __thread pending_op_t   g_pending_op = PENDING_NONE;
+
+typedef struct {
+    const char *host;
+    uint64_t hash;
+    uint16_t port;
+    unsigned int pending_count;
+    unsigned char occupied;
+    unsigned char queued_seen;
+} open_target_slot_t;
+
+/* Scratch index is worker-local. Target strings remain owned by g_clients
+ * throughout a single scheduler pass. */
+static __thread open_target_slot_t
+    g_open_target_slots[SSH_CORE_OPEN_TARGET_HASH_CAPACITY];
 
 /* Keep OPEN scheduling independent from the active-client relay list. */
 static void enqueue_open_client(client_conn_t *c) {
@@ -5213,43 +5228,74 @@ static size_t s2c_read_quantum_for_clients(void) {
     return (size_t)quantum;
 }
 
-/* Count outstanding OPEN tokens for a destination. Aborted local owners
- * still occupy a token until their matching late SSH reply is consumed. */
-static unsigned int pending_opens_for_target(const client_conn_t *candidate) {
-    unsigned int count = 0U;
-    if (!candidate) return 0U;
-    for (client_conn_t *c = g_clients; c; c = c->next) {
-        if (c->open_request &&
-            c->target_port == candidate->target_port &&
-            strcasecmp(c->target_host, candidate->target_host) == 0)
-            count++;
+/* FNV-1a over the case-folded host and port gives an O(1)-expected index for
+ * pending OPENs. The full host string is still compared to resolve collisions. */
+static uint64_t open_target_hash(const char *host, uint16_t port) {
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (const unsigned char *p = (const unsigned char *)host; *p; p++) {
+        hash ^= (uint64_t)(unsigned char)tolower(*p);
+        hash *= UINT64_C(1099511628211);
     }
-    return count;
+    hash ^= (uint64_t)(port >> 8);
+    hash *= UINT64_C(1099511628211);
+    hash ^= (uint64_t)(port & 0xffU);
+    hash *= UINT64_C(1099511628211);
+    return hash ? hash : UINT64_C(1);
 }
 
-/* Keep FIFO order within a host:port; allow other targets to pass a
- * destination whose in-flight quota is already full. */
-static int queued_target_is_oldest(const client_conn_t *candidate) {
-    if (!candidate) return 0;
-    for (client_conn_t *c = g_open_queue_head;
-         c && c != candidate; c = c->open_next) {
-        if (c->target_port == candidate->target_port &&
-            strcasecmp(c->target_host, candidate->target_host) == 0)
-            return 0;
+static open_target_slot_t *open_target_slot_for(const char *host,
+                                                uint16_t port) {
+    uint64_t hash;
+    size_t index;
+    if (!host || !*host) return NULL;
+    hash = open_target_hash(host, port);
+    index = (size_t)hash & (SSH_CORE_OPEN_TARGET_HASH_CAPACITY - 1U);
+    for (size_t probe = 0U;
+         probe < SSH_CORE_OPEN_TARGET_HASH_CAPACITY; probe++) {
+        open_target_slot_t *slot = &g_open_target_slots[index];
+        if (!slot->occupied) {
+            slot->occupied = 1U;
+            slot->hash = hash;
+            slot->host = host;
+            slot->port = port;
+            return slot;
+        }
+        if (slot->hash == hash && slot->port == port &&
+            strcasecmp(slot->host, host) == 0)
+            return slot;
+        index = (index + 1U) &
+                (SSH_CORE_OPEN_TARGET_HASH_CAPACITY - 1U);
     }
-    return 1;
+    return NULL;
 }
 
 static client_conn_t *next_eligible_open_client(LIBSSH2_SESSION *session) {
     unsigned int pending_total =
         libssh2_session_pending_direct_tcpip_opens(session);
+    memset(g_open_target_slots, 0, sizeof(g_open_target_slots));
+
+    /* One pass counts all extant tokens by host:port, including abandoned
+     * owners whose late confirmation is still required by libssh2. */
+    for (client_conn_t *c = g_clients; c; c = c->next) {
+        open_target_slot_t *slot;
+        if (!c->open_request) continue;
+        slot = open_target_slot_for(c->target_host, c->target_port);
+        if (slot) slot->pending_count++;
+    }
+
+    /* Queue traversal is linear: the first valid queued owner marks its
+     * host:port as seen even if saturated, preserving per-target FIFO while
+     * allowing a different destination (especially DNS) to pass it. */
     for (client_conn_t *c = g_open_queue_head; c; c = c->open_next) {
+        open_target_slot_t *slot;
         if (c->state != ST_SSH_OPENING || c->open_request ||
             c->abort_on_open || c->abort_on_pending ||
             c->close_after_ctrl || c->fd < 0)
             continue;
-        if (!queued_target_is_oldest(c)) continue;
-        if (pending_opens_for_target(c) >=
+        slot = open_target_slot_for(c->target_host, c->target_port);
+        if (!slot || slot->queued_seen) continue;
+        slot->queued_seen = 1U;
+        if (slot->pending_count >=
             SSH_CORE_DIRECT_TCPIP_OPEN_PER_TARGET_MAX)
             continue;
         /* Keep four pipeline slots available for DNS while web targets may
