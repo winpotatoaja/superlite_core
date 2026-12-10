@@ -4109,7 +4109,9 @@ static void handle_client_io(int epfd, client_conn_t *c, uint32_t events) {
         }
         c->req_len = 0;
         c->state = ST_SSH_OPENING;
-        c->open_started_ms = 0;
+        /* The request deadline includes time spent queued behind another
+         * direct-tcpip OPEN on this single libssh2 session. */
+        c->open_started_ms = now_ms();
         if (eof_hit) {
             c->client_eof = 1;
             c->need_send_eof = 1;
@@ -6598,9 +6600,18 @@ static int core_worker_run(int argc, char **argv) {
             } else if (!uctx.hup_seen && relay_idle_timeout_due(c, cfg.idle_timeout_sec, now_msec)) {
                 /* Idle expiry is intentionally silent; the timeout cleanup remains active. */
                 start_closing_client(epfd,c);
-            } else if (c->state == ST_SSH_OPENING && c == g_opening_client && c->open_started_ms > 0) {
+            } else if (c->state == ST_SSH_OPENING && c->open_started_ms > 0) {
                 long long elapsed = now_msec - c->open_started_ms;
-                if (!uctx.hup_seen && elapsed >= SSH_OPEN_HARD_TO_MS) {
+                if (c != g_opening_client) {
+                    /* A request still queued behind another OPEN cannot be
+                     * allowed to hold a local SOCKS socket indefinitely. */
+                    if (elapsed >= SSH_OPEN_SOFT_TO_MS && !c->abort_on_open &&
+                        !c->close_after_ctrl && c->fd >= 0) {
+                        c->abort_on_open = 1;
+                        c->open_started_ms = 0;
+                        send_socks_err_and_close(epfd, c, 0x04);
+                    }
+                } else if (!uctx.hup_seen && elapsed >= SSH_OPEN_HARD_TO_MS) {
                     /* Fail only this SOCKS OPEN. The libssh2 OPEN state must
                      * remain pinned until its late confirmation/failure is
                      * consumed, but already established channels stay alive. */
