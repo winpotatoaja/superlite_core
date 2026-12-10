@@ -94,6 +94,29 @@ jobs:
              "$TEST_DIR/run-pipelined-open-tests.sh" \
              "$RUNNER_TEMP/pipelined-open-bin/"
 
+      - name: Compile production SSH-Core against patched libssh2
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="$RUNNER_TEMP/libssh2-test-install"
+          cc -std=gnu11 -O1 -g -Wall -Wextra -pthread \
+            -I"$PREFIX/include" \
+            -I"$GITHUB_WORKSPACE/SSH-Core" \
+            "$GITHUB_WORKSPACE/SSH-Core/ssh-core.c" \
+            "$GITHUB_WORKSPACE/SSH-Core/tls_engine.c" \
+            "$GITHUB_WORKSPACE/SSH-Core/io_worker_pool.c" \
+            "$GITHUB_WORKSPACE/SSH-Core/client_lifetime.c" \
+            "$GITHUB_WORKSPACE/SSH-Core/io_worker_completion_tracker.c" \
+            "$PREFIX/lib/libssh2.a" -lssl -lcrypto -ldl -pthread \
+            -o "$RUNNER_TEMP/passwall-ssh-core"
+          "$RUNNER_TEMP/passwall-ssh-core" --help >/dev/null
+
+      - name: Check production SSH-Core regression invariants
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 SSH-Core/tests/check-core-regressions.py
+
       - name: Run out-of-order, partial-send, timeout and abort tests
         shell: bash
         env:
