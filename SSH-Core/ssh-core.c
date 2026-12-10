@@ -60,7 +60,7 @@
 #define S2C_SSH_READ_WINDOW_SIZE (512U * 1024U)
 #define MAX_EVENTS             128
 #define SSH_CORE_IO_QUEUE_CAPACITY 64U
-#define DEFAULT_MAX_CLIENTS_FALLBACK 128
+#define DEFAULT_MAX_CLIENTS_FALLBACK SSH_CORE_DEFAULT_MAX_CLIENTS_FALLBACK
 #define MAX_CLIENTS_LIMIT      SSH_CORE_MAX_CLIENTS_HARD_LIMIT
 #define DEFAULT_IDLE_TIMEOUT   600
 #define HANDSHAKE_TIMEOUT_MS   15000
@@ -1262,10 +1262,7 @@ static int detect_default_max_clients(void) {
         memory.mem_unit == 0U ||
         (uint64_t)memory.totalram >
             UINT64_MAX / (uint64_t)memory.mem_unit) {
-        int fallback = DEFAULT_MAX_CLIENTS_FALLBACK;
-        int fd_limit = (int)ssh_core_client_capacity_by_nofile(
-            nofile_soft_limit);
-        return fallback < fd_limit ? fallback : fd_limit;
+        return (int)ssh_core_client_capacity_fallback(nofile_soft_limit);
     }
 
     total_ram_bytes = (uint64_t)memory.totalram * (uint64_t)memory.mem_unit;
