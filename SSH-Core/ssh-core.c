@@ -4515,6 +4515,13 @@ static void record_eagain(LIBSSH2_SESSION *session, upstream_ctx_t *u,
 }
 
 static int finish_open_channel(int epfd, client_conn_t *c, LIBSSH2_CHANNEL *ch) {
+    long long open_elapsed_ms = c->open_started_ms > 0
+        ? now_ms() - c->open_started_ms : 0;
+    if (open_elapsed_ms >= 1000) {
+        log_yellow("[SSH OPEN] completed after %lld ms (client=%llu; target=%s:%u)",
+                   open_elapsed_ms, (unsigned long long)c->client_id,
+                   c->target_host, (unsigned)c->target_port);
+    }
     g_opening_client = NULL;
     /* Any deadline attached to an aborted in-flight OPEN ends with that OPEN.
      * If the resulting channel must close, start a fresh channel-free budget. */
@@ -6588,6 +6595,9 @@ static int core_worker_run(int argc, char **argv) {
                      * allowed to hold a local SOCKS socket indefinitely. */
                     if (elapsed >= SSH_OPEN_SOFT_TO_MS && !c->abort_on_open &&
                         !c->close_after_ctrl && c->fd >= 0) {
+                        log_yellow("[SSH OPEN] queued request timed out after %lld ms (client=%llu; target=%s:%u)",
+                                   elapsed, (unsigned long long)c->client_id,
+                                   c->target_host, (unsigned)c->target_port);
                         c->abort_on_open = 1;
                         c->open_started_ms = 0;
                         send_socks_err_and_close(epfd, c, 0x04);
@@ -6605,6 +6615,9 @@ static int core_worker_run(int argc, char **argv) {
                     /* A fully-sent OPEN waiting only for the remote target's
                      * answer is isolated to this SOCKS request. Keep the
                      * session and already established channels alive. */
+                    log_yellow("[SSH OPEN] remote target response timed out after %lld ms (client=%llu; target=%s:%u)",
+                               elapsed, (unsigned long long)c->client_id,
+                               c->target_host, (unsigned)c->target_port);
                     c->abort_on_open = 1;
                     c->open_started_ms = 0;
                     if (!c->close_after_ctrl && c->fd >= 0)
