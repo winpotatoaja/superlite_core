@@ -163,11 +163,11 @@ static void direct_open_release_request(LIBSSH2_SESSION *session,
  * Resume queued OPEN packet transmission in FIFO order. A partially sent
  * packet stays at the queue head and must be retried with the same buffers.
  */
-static int direct_open_flush_send_queue(LIBSSH2_SESSION *session)
+static int direct_open_flush_send_queue(
+    LIBSSH2_SESSION *session, LIBSSH2_DIRECT_TCPIP_OPEN *request)
 {
-    while(session->direct_open_send_head) {
-        LIBSSH2_DIRECT_TCPIP_OPEN *request =
-            session->direct_open_send_head;
+    if(!request || session->direct_open_send_head != request)
+        return LIBSSH2_ERROR_EAGAIN;
         int rc = _libssh2_transport_send(session, request->packet,
                                          request->packet_len,
                                          request->message,
@@ -308,11 +308,12 @@ libssh2_channel_direct_tcpip_open_start(
 
     *request_out = request;
 
-    /* A prior partial send owns transport->packet until its retry completes. */
-    if(session->direct_open_send_pending)
+    /* Never resume another request's partial packet from this token. */
+    if(session->direct_open_send_pending ||
+       session->direct_open_send_head != request)
         return 0;
 
-    rc = direct_open_flush_send_queue(session);
+    rc = direct_open_flush_send_queue(session, request);
     if(rc == LIBSSH2_ERROR_EAGAIN)
         return rc;
     if(rc)
@@ -349,8 +350,13 @@ libssh2_channel_direct_tcpip_open_poll(
     request = *request_io;
     session = request->channel->session;
 
-    if(session->direct_open_send_head) {
-        rc = direct_open_flush_send_queue(session);
+    if(request->state == LIBSSH2_DIRECT_TCPIP_OPEN_QUEUED) {
+        if(session->direct_open_send_pending &&
+           session->direct_open_send_pending != request)
+            return LIBSSH2_ERROR_EAGAIN;
+        if(session->direct_open_send_head != request)
+            return LIBSSH2_ERROR_EAGAIN;
+        rc = direct_open_flush_send_queue(session, request);
         if(rc == LIBSSH2_ERROR_EAGAIN)
             return rc;
     }
