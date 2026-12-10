@@ -19,8 +19,12 @@ require("g_pending_op == PENDING_OPEN &&\n                        g_pending_clie
 require("remote target timed out" in core and
         "send_socks_err_and_close(epfd, c, 0x04)" in core,
         "remote target timeout does not fail its SOCKS owner")
-require("if (!c->abort_on_open && !c->close_after_ctrl && c->fd >= 0)" in core,
-        "an already-aborted OPEN can retrigger its target timeout")
+require("libssh2_channel_direct_tcpip_open_is_sent(c->open_request)" in core,
+        "remote-target timeout can fire before the OPEN packet is sent")
+require("if (libssh2_channel_direct_tcpip_open_is_sent(c->open_request) &&" in core,
+        "target timeout isn't gated by the OPEN SENT state")
+require("libssh2_channel_direct_tcpip_open_is_sent" in patch23,
+        "libssh2 SENT-state query API is missing")
 
 # 2. Preserve TLS Engine memory for callbacks: stop/join, terminal flags,
 # session_free, then destroy the engine.
