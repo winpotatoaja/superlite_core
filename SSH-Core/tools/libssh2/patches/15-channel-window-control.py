@@ -3,7 +3,7 @@
 from pathlib import Path
 import sys
 
-WINDOW_BYTES = 512 * 1024
+WINDOW_BYTES = 1024
 MARKER = ".passwall-r61-window-backpressure-patched"
 VERSION_MARKER = '#define LIBSSH2_VERSION "1.11.1"'
 DIRECT_SIG = "static LIBSSH2_CHANNEL *\nchannel_direct_tcpip("
@@ -118,7 +118,7 @@ def patch(root: Path) -> None:
 
     path.write_text(source)
     (root / MARKER).write_text(
-        "libssh2 1.11.1 Passwall r61 direct-tcpip receive window 512 KiB\n"
+        "libssh2 1.11.1 Passwall r61 direct-tcpip initial receive window 1 KiB\n"
     )
     print("PASS: r61 limits only direct-tcpip initial receive window to 512 KiB; "
           "other channel types and 32 KiB packet size keep upstream defaults")
