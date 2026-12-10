@@ -4834,28 +4834,28 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
     }
 
     if (op == PENDING_OPEN) {
+        LIBSSH2_CHANNEL *ch = NULL;
         tls_begin_libssh2_call(u);
-        LIBSSH2_CHANNEL *ch = libssh2_channel_direct_tcpip_ex(
-            session, c->target_host, c->target_port, "127.0.0.1", 1080);
-        int open_err = ch ? 0 : libssh2_session_last_errno(session);
-        tls_finish_libssh2_call(u, !ch && open_err == LIBSSH2_ERROR_EAGAIN);
-        if (ch) {
+        int open_rc = libssh2_channel_direct_tcpip_open_poll(
+            &c->open_request, &ch);
+        tls_finish_libssh2_call(u, open_rc == LIBSSH2_ERROR_EAGAIN);
+        if (open_rc == 0 && ch) {
             clear_pending_operation();
+            if (g_opening_client == c) g_opening_client = NULL;
             if (u->hup_seen) {
-                g_opening_client = NULL;
-                dequeue_open_client(c);
                 c->channel = ch;
                 start_closing_client(epfd, c);
                 return 1;
             }
             return finish_open_channel(epfd, c, ch);
         }
-        int err = open_err;
-        if (err == LIBSSH2_ERROR_EAGAIN) {
+        if (open_rc == LIBSSH2_ERROR_EAGAIN) {
             int d = libssh2_session_block_directions(session);
             *agg_dirs_out |= d;
-            *did_ssh_read_out = 1;
-            if ((d & LIBSSH2_SESSION_BLOCK_OUTBOUND) || tls_want_requires_serial_retry(u)) {
+            if (d & LIBSSH2_SESSION_BLOCK_INBOUND)
+                *did_ssh_read_out = 1;
+            if ((d & LIBSSH2_SESSION_BLOCK_OUTBOUND) ||
+                tls_want_requires_serial_retry(u)) {
                 return 0;
             }
             if (c->abort_on_pending) {
@@ -4864,13 +4864,16 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
                 c->cleanup_deadline_ms = 0;
             }
             clear_pending_operation();
+            if (g_opening_client == c) g_opening_client = NULL;
             *retried_open_out = c;
             return 2;
         }
+
         clear_pending_operation();
-        g_opening_client = NULL;
+        if (g_opening_client == c) g_opening_client = NULL;
         dequeue_open_client(c);
-        if (!c->abort_on_open && !c->abort_on_pending && !c->close_after_ctrl && c->fd >= 0) {
+        if (!c->abort_on_open && !c->abort_on_pending &&
+            !c->close_after_ctrl && c->fd >= 0) {
             send_socks_err_and_close(epfd, c, 0x05);
         } else if (!c->close_after_ctrl || c->fd < 0) {
             c->abort_on_pending = 0;
@@ -4878,8 +4881,8 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
         } else {
             c->abort_on_pending = 0;
         }
-        if (is_libssh2_protocol_fatal(err)) return -1;
-        return (is_libssh2_socket_fatal(err) && !u->hup_seen) ? -1 : 1;
+        if (is_libssh2_protocol_fatal(open_rc)) return -1;
+        return (is_libssh2_socket_fatal(open_rc) && !u->hup_seen) ? -1 : 1;
     }
 
     if (op == PENDING_WRITE) {
