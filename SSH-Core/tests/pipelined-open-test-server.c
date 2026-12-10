@@ -8,7 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define TEST_COUNT 8
+#define TEST_COUNT 16
 #define BASE_PORT 41000
 
 static void fail(const char *what, ssh_session session)
@@ -231,7 +231,7 @@ int main(int argc, char **argv)
         }
     }
 
-    fprintf(stderr, "PASS: server observed all eight tokens on their matching OPEN channels\n");
+    fprintf(stderr, "PASS: server observed all sixteen tokens on their matching OPEN channels\n");
     sleep_ms(250U);
     rc = 0;
 
