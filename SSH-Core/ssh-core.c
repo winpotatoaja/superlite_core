@@ -58,9 +58,12 @@
 #define C2S_RELAY_BUF_SIZE     SSH_CORE_C2S_RELAY_BUF_SIZE
 #define S2C_RELAY_BUF_SIZE     SSH_CORE_S2C_RELAY_BUF_SIZE
 #define SSH_CORE_C2S_WRITE_QUANTUM (16U * 1024U)
-#define SSH_CORE_S2C_READ_QUANTUM  (32U * 1024U)
 #define SSH_CORE_S2C_SEND_QUANTUM  (32U * 1024U)
-#define S2C_SSH_READ_WINDOW_SIZE (512U * 1024U)
+/* Keep the 1 KiB initial window in sync with libssh2 patch 15. */
+#define S2C_SSH_WINDOW_INITIAL_SIZE 1024U
+#define S2C_SSH_WINDOW_BUDGET_MIN_BYTES (1024U * 1024U)
+#define S2C_SSH_WINDOW_PER_CLIENT_MIN_BYTES (2U * 1024U)
+#define S2C_SSH_READ_QUANTUM_MIN_BYTES 1024U
 #define MAX_EVENTS             128
 #define SSH_CORE_IO_QUEUE_CAPACITY 64U
 #define DEFAULT_MAX_CLIENTS_FALLBACK SSH_CORE_DEFAULT_MAX_CLIENTS_FALLBACK
@@ -5130,6 +5133,31 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
 }
 
 /* Return: 1 ada progres nyata, 2 wire bytes ditarik libssh2 (ulangi pass), 0 idle/EAGAIN, -1 session fatal */
+/*
+ * libssh2 1.11.1 targets an effective receive credit of
+ * window_size_initial + buflen in _libssh2_channel_read(). Divide a shared
+ * budget by the active client count so every channel's next read quantum
+ * respects its share. g_client_count is deliberately conservative: it also
+ * includes SOCKS handshakes and queued OPENs, never fewer clients than active
+ * relay channels.
+ */
+static size_t s2c_read_quantum_for_clients(void) {
+    uint64_t clients = g_client_count > 0 ? (uint64_t)g_client_count : 1U;
+    uint64_t budget = S2C_SSH_WINDOW_BUDGET_MIN_BYTES;
+    uint64_t minimum_budget = clients * S2C_SSH_WINDOW_PER_CLIENT_MIN_BYTES;
+    if (budget < minimum_budget) budget = minimum_budget;
+
+    uint64_t per_client = budget / clients;
+    uint64_t quantum = per_client > S2C_SSH_WINDOW_INITIAL_SIZE
+        ? per_client - S2C_SSH_WINDOW_INITIAL_SIZE
+        : S2C_SSH_READ_QUANTUM_MIN_BYTES;
+    if (quantum < S2C_SSH_READ_QUANTUM_MIN_BYTES)
+        quantum = S2C_SSH_READ_QUANTUM_MIN_BYTES;
+    if (quantum > S2C_RELAY_BUF_SIZE)
+        quantum = S2C_RELAY_BUF_SIZE;
+    return (size_t)quantum;
+}
+
 static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t *u,
                              int *agg_dirs_out, int *did_ssh_read_out) {
     int any_progress = 0;
@@ -5436,8 +5464,9 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
                  * Always use the current contiguous writable area. */
                 size_t avail = 0;
                 uint8_t *ptr = rb_write_slice(&c->s2c, &avail);
-                if (avail > SSH_CORE_S2C_READ_QUANTUM)
-                    avail = SSH_CORE_S2C_READ_QUANTUM;
+                size_t read_quantum = s2c_read_quantum_for_clients();
+                if (avail > read_quantum)
+                    avail = read_quantum;
                 if (ptr && avail > 0) {
                     ssize_t r = channel_read_with_rx_flush(
                         u, c->channel, (char *)ptr, avail);
