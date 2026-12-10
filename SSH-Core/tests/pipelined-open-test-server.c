@@ -89,7 +89,7 @@ static int run_echo_server(ssh_session session, int hold_non_dns)
                    held_count < TEST_COUNT) {
                     held[held_count++] = msg;
                     msg = NULL;
-                    fprintf(stderr, "SERVER: holding non-DNS OPEN #%u port=%d\\n",
+                    fprintf(stderr, "SERVER: holding non-DNS OPEN #%u port=%d\n",
                             held_count, destination_port);
                 }
                 else if(channel_count < TEST_COUNT + 1U) {
@@ -97,7 +97,7 @@ static int run_echo_server(ssh_session session, int hold_non_dns)
                         ssh_message_channel_request_open_reply_accept(msg);
                     if(!channels[channel_count])
                         fail("accepting loopback direct-tcpip channel", session);
-                    fprintf(stderr, "SERVER: accepted direct-tcpip port=%d\\n",
+                    fprintf(stderr, "SERVER: accepted direct-tcpip port=%d\n",
                             destination_port);
                     channel_count++;
                 }
