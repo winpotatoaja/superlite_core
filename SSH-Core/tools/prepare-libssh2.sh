@@ -45,6 +45,7 @@ run_patch 18-aes-ctr-bulk-and-transport.py "$PROJECT_ROOT"
 run_patch 19-crypto-diagnostics.py "$PROJECT_ROOT"
 run_patch 20-hmac-context-reuse.py "$PROJECT_ROOT"
 run_patch 21-crypto-error-path-hardening.py
+run_patch 22-session-idle-pump-keepalive-ack.py
 
 test -s "$LIBSSH2_SRC/src/transport.c"
 test -s "$LIBSSH2_SRC/src/cipher-chachapoly.c"
