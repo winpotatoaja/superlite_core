@@ -6928,7 +6928,8 @@ static int core_worker_run(int argc, char **argv) {
                         request_stop();
                         break;
                     }
-                    if (!c->abort_on_open && !c->close_after_ctrl && c->fd >= 0) {
+                    if (libssh2_channel_direct_tcpip_open_is_sent(c->open_request) &&
+                        !c->abort_on_open && !c->close_after_ctrl && c->fd >= 0) {
                         if (g_log_backpressure) {
                             log_yellow("[SSH OPEN] remote target timed out after %lld ms; failing SOCKS client and retaining OPEN token (client=%llu; target=%s:%u)",
                                        elapsed, (unsigned long long)c->client_id,
