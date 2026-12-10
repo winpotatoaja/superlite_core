@@ -210,9 +210,10 @@ def patch_packet_parser(root: Path) -> None:
  *
  * Process up to 64 complete SSH packets without requiring a channel read.
  * Channel payload packets are still queued in session->packets and remain
- * available to the regular channel APIs. Returns 1 when the packet budget is
- * exhausted, 0 when input is drained or would block on inbound data, EAGAIN
- * when packet processing is pinned on outbound I/O, or another negative
+ * available to the regular channel APIs. Returns 1 whenever one or more
+ * packets were consumed (including a full budget), 0 when no packet was
+ * consumed and input is drained or would block on inbound data, EAGAIN when
+ * packet processing is pinned on outbound I/O, or another negative
  * libssh2 error for a terminal protocol/socket failure.
  */
 LIBSSH2_API int
@@ -234,7 +235,7 @@ libssh2_session_pump(LIBSSH2_SESSION *session)
                (session->socket_block_directions &
                 LIBSSH2_SESSION_BLOCK_OUTBOUND))
                 return rc;
-            return 0;
+            return packets > 0U ? 1 : 0;
         }
         if(rc < 0)
             return _libssh2_error(session, rc, "session packet pump");
