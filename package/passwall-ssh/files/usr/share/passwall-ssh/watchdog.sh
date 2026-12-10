@@ -102,9 +102,6 @@ trigger_restart() {
         write_state "STARTING"
         touch /tmp/etc/passwall-ssh.is_retry
 
-        # Preserve the original watchdog contract: rc.common's standard
-        # restart action owns the complete stop/start transition.
-        # init preserves the TOFU pin only for an automatic is_retry restart.
         /etc/init.d/passwall-ssh restart &
     else
         log "$REASON"
@@ -117,8 +114,6 @@ trigger_restart() {
 }
 
 handle_startup_events() {
-    # Keep the original marker order: generic failure, authentication,
-    # then SSH KEX/host-key failure.
     if [ -f "$NEED_RESTART_FILE" ]; then
         local DETAIL
         DETAIL="$(head -n 1 "$NEED_RESTART_FILE" 2>/dev/null)"
@@ -203,8 +198,6 @@ echo "$CORE_PID" > "$CORE_PID_FILE"
 sleep 1
 wait_port 1080 60
 
-# Start routing only after the SSH core has authenticated and opened SOCKS5.
-# Routing errors publish need_restart; they never start a parallel rollback.
 /usr/share/passwall-ssh/passwall-ssh.sh start &
 
 LOOP_COUNTER=0
@@ -213,8 +206,6 @@ while true; do
     sleep 2
     LOOP_COUNTER=$((LOOP_COUNTER + 1))
 
-    # Do not reset retry count merely because SOCKS is ready. Routing and
-    # SmartDNS must also finish; passwall-ssh.sh writes CONNECTED only then.
     if [ "$STABLE_RESET_DONE" = "0" ] &&
        [ "$(cat "$STATE_FILE" 2>/dev/null)" = "CONNECTED" ]; then
         rm -f "$RETRY_FILE"
