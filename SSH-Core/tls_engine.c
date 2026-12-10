@@ -57,6 +57,8 @@ struct tls_engine {
     int tx_terminal_error;
     int stop_requested;
     int diagnostics_enabled;
+    /* Set by TLS owner while RX ring is full; cleared by SSH owner on drain. */
+    int rx_space_waiting;
     tls_engine_diag_snapshot_t diagnostics;
 };
 
@@ -741,10 +743,37 @@ static void *tls_engine_thread(void *opaque)
         }
 
         /*
+         * When the RX ring is full, publish the wait state before sleeping.
+         * Recheck after publishing to close the race where the owner drains
+         * the ring just before the waiter flag becomes visible. If space is
+         * already available, restart the loop and recompute socket interests
+         * rather than polling with a stale, disabled POLLIN mask.
+         */
+        if (!rx_closed && !write_pending && !read_pending) {
+            if (ring_free(&engine->tls_to_ssh) == 0) {
+                __atomic_store_n(&engine->rx_space_waiting, 1,
+                                 __ATOMIC_RELEASE);
+                if (ring_free(&engine->tls_to_ssh) > 0) {
+                    __atomic_store_n(&engine->rx_space_waiting, 0,
+                                     __ATOMIC_RELEASE);
+                    continue;
+                }
+            } else {
+                __atomic_store_n(&engine->rx_space_waiting, 0,
+                                 __ATOMIC_RELEASE);
+                if (!(socket_events & POLLIN))
+                    continue;
+            }
+        } else {
+            __atomic_store_n(&engine->rx_space_waiting, 0,
+                             __ATOMIC_RELEASE);
+        }
+
+        /*
          * poll() reports POLLERR/POLLHUP even when events == 0. Do not keep
          * the socket in the poll set when there is no work to do, or after a
          * known HUP while the RX ring is full. The owner signals worker_event_fd
-         * whenever it drains RX space, at which point socket polling resumes.
+         * only when it consumes bytes while this RX-space waiter is registered.
          */
         int socket_wait_fd = engine->socket_fd;
         if (socket_events == 0 ||
@@ -1243,7 +1272,14 @@ ssize_t tls_engine_recv(tls_engine_t *engine, void *data, size_t length)
     }
 
     if (copied) {
-        signal_eventfd(engine->worker_event_fd);
+        /*
+         * Wake the TLS worker only when it previously stopped because the
+         * decrypted RX ring was full. TX queue notifications remain handled
+         * independently by tls_engine_send().
+         */
+        if (__atomic_exchange_n(&engine->rx_space_waiting, 0,
+                                __ATOMIC_ACQ_REL))
+            signal_eventfd(engine->worker_event_fd);
         /*
          * RX close_notify/error can be observed while plaintext is still in
          * tls_to_ssh. The SSH Owner intentionally delays publishing its RX
