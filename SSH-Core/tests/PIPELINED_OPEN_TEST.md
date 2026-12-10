@@ -16,18 +16,21 @@ AddressSanitizer and UndefinedBehaviorSanitizer.
   over each client channel, and the server verifies that each token arrived on
   the channel belonging to the original destination port. The server then
   sends an index-specific ACK which the client verifies.
-- Partial-send retry: the libssh2 send callback limits writes to five bytes
-  and injects EAGAIN on every fourth callback while the OPEN packets are sent.
-  The test requires both short writes and injected EAGAIN to occur.
-- In-flight bound: all sixteen request slots are filled; the seventeenth request must
-  be refused with LIBSSH2_ERROR_EAGAIN and a null request token.
+- Partial-send retry and SENT state: the libssh2 send callback limits writes
+  to five bytes and injects EAGAIN on every fourth callback. The public query
+  must report all initially queued/partially-sent tokens as not SENT.
+- In-flight bound: all sixteen request slots are filled; the seventeenth request
+  must be refused with LIBSSH2_ERROR_EAGAIN and a null request token.
 - Late confirmation after owner abort: the test marks the application-side
   owner as gone, retains the libssh2 request token, accepts a delayed server
   confirmation, and closes the resulting orphan channel.
 - Active OPEN deadline / teardown: the server withholds a confirmation. The
   client observes EAGAIN until a short test deadline and frees the SSH session
-  while the OPEN remains unconfirmed. The patched session teardown must release
-  the pending request/channel state. ASan/UBSan run over this path.
+  while the OPEN remains unconfirmed.
+- Terminal transport cleanup: after sixteen channels are confirmed, the client
+  replaces its socket callbacks with immediate EPIPE/ECONNRESET callbacks and
+  frees the session without sending CHANNEL_CLOSE or waiting for the peer.
+  ASan/UBSan check that the local channel state is released.
 
 The short 300 ms deadline is test-only. This does not change or directly
 exercise the production 15 s queued-client or 30 s active-OPEN timers in
