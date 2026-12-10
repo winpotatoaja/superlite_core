@@ -342,13 +342,19 @@ jobs:
             echo "libssh2: 1.11.1 with Passwall-SSH patch set"
             echo "Private libssh2 runtime: /usr/lib/passwall-ssh/"
             echo "Core binary: /usr/bin/passwall-ssh-core"
-            echo "Install command: ${PACKAGE_FORMAT/ /} package"
+            if [[ "$PACKAGE_FORMAT" == "ipk" ]]; then
+              echo "Install command: opkg install $(basename "$PACKAGE")"
+            else
+              echo "Install command: apk add --allow-untrusted $(basename "$PACKAGE")"
+            fi
             echo "Binary size: $(stat -c '%s bytes' "$BIN")"
             echo "Private libssh2 size: $(stat -c '%s bytes' "$LIB_REAL")"
           } > "$GITHUB_WORKSPACE/dist/BUILD-INFO.txt"
 
           cd "$GITHUB_WORKSPACE/dist"
-          sha256sum ./*.ipk ./*.apk 2>/dev/null > SHA256SUMS
+          find . -maxdepth 1 -type f \\
+            \\( -name '*.ipk' -o -name '*.apk' \\) -print0 \\
+            | sort -z | xargs -0 sha256sum > SHA256SUMS
           sha256sum -c SHA256SUMS
           echo "PASS: SSH-Core $OPENWRT_VERSION/$PACKAGE_ARCH package verified."
 
