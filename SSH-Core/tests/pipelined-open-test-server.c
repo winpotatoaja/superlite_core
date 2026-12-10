@@ -9,6 +9,7 @@
 #include <unistd.h>
 
 #define TEST_COUNT 16
+#define ECHO_CHANNEL_MAX 64U
 #define BASE_PORT 41000
 
 static void fail(const char *what, ssh_session session)
@@ -71,7 +72,7 @@ static void authenticate(ssh_session session)
 static int run_echo_server(ssh_session session, int hold_non_dns)
 {
     ssh_message held[TEST_COUNT] = {0};
-    ssh_channel channels[TEST_COUNT + 1U] = {0};
+    ssh_channel channels[ECHO_CHANNEL_MAX] = {0};
     unsigned int held_count = 0U;
     unsigned int channel_count = 0U;
 
@@ -92,7 +93,7 @@ static int run_echo_server(ssh_session session, int hold_non_dns)
                     fprintf(stderr, "SERVER: holding non-DNS OPEN #%u port=%d\n",
                             held_count, destination_port);
                 }
-                else if(channel_count < TEST_COUNT + 1U) {
+                else if(channel_count < ECHO_CHANNEL_MAX) {
                     channels[channel_count] =
                         ssh_message_channel_request_open_reply_accept(msg);
                     if(!channels[channel_count])
