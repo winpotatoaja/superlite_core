@@ -6612,9 +6612,18 @@ static int core_worker_run(int argc, char **argv) {
                         send_socks_err_and_close(epfd, c, 0x04);
                     }
                 } else if (!uctx.hup_seen && elapsed >= SSH_OPEN_HARD_TO_MS) {
-                    /* Fail only this SOCKS OPEN. The libssh2 OPEN state must
-                     * remain pinned until its late confirmation/failure is
-                     * consumed, but already established channels stay alive. */
+                    if (g_pending_op == PENDING_OPEN && g_pending_client == c) {
+                        /* A partially-sent libssh2 OPEN is still pinned to
+                         * the transport callback. Only this socket-level
+                         * failure can justify the legacy session fallback. */
+                        write_marker(NEED_RESTART_FILE, "channel open transport write timeout");
+                        exit_code = 1;
+                        request_stop();
+                        break;
+                    }
+                    /* A fully-sent OPEN waiting only for the remote target's
+                     * answer is isolated to this SOCKS request. Keep the
+                     * session and already established channels alive. */
                     c->abort_on_open = 1;
                     c->open_started_ms = 0;
                     if (!c->close_after_ctrl && c->fd >= 0)
