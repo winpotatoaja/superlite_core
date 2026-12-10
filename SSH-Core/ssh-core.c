@@ -3084,6 +3084,15 @@ static ssize_t ssh_send_cb(libssh2_socket_t sock, const void *buffer, size_t len
     upstream_ctx_t *u = (upstream_ctx_t *)(*abstract);
     if (!u) return -EIO;
     if (length == 0) return 0;
+    /*
+     * Once the upstream transport is known dead, never queue more encrypted
+     * bytes. libssh2 channel/session teardown interprets this terminal error
+     * as a broken transport and can release local channel state without
+     * waiting for peer CHANNEL_CLOSE acknowledgements that cannot arrive.
+     */
+    if (u->tx_terminal ||
+        (u->hup_seen && u->upstream_epoll_detached))
+        return -EPIPE;
     if (u->skip_ssh_banner_bytes > 0) {
         size_t take = length < u->skip_ssh_banner_bytes ? length : u->skip_ssh_banner_bytes;
         u->skip_ssh_banner_bytes -= take;
@@ -6655,11 +6664,15 @@ static int core_worker_run(int argc, char **argv) {
                         if (getsockopt(upstream_fd, SOL_SOCKET, SO_ERROR,
                                        &so_err, &so_len) == 0 && so_err)
                             uctx.tx_terminal = 1;
+                        /* EPOLLERR is a terminal transport condition even if
+                         * SO_ERROR was already consumed by another check. */
+                        uctx.tx_terminal = 1;
                         uctx.hup_seen = 1;
                         uctx.upstream_epoll_detached = 1;
                         upstream_readable = 1;
                     }
                     if (e & EPOLLHUP) {
+                        uctx.tx_terminal = 1;
                         uctx.hup_seen = 1;
                         uctx.upstream_epoll_detached = 1;
                         upstream_readable = 1;
@@ -6992,8 +7005,10 @@ static int core_worker_run(int argc, char **argv) {
     if (listen_fd >= 0) close(listen_fd);
     long long shutdown_deadline_ms = now_ms() + SHUTDOWN_IO_TIMEOUT_MS;
     if (session && !g_skip_libssh2_cleanup) {
+        int upstream_transport_dead = uctx.tx_terminal ||
+            (uctx.hup_seen && uctx.upstream_epoll_detached);
         int disconnect_rc = 0;
-        if (exit_code == 0) {
+        if (exit_code == 0 && !upstream_transport_dead) {
             disconnect_rc = session_disconnect_with_deadline(
                 session, &uctx, shutdown_deadline_ms);
             if (disconnect_rc == LIBSSH2_ERROR_EAGAIN) {
@@ -7003,6 +7018,11 @@ static int core_worker_run(int argc, char **argv) {
                 log_yellow("libssh2_session_disconnect returned %d during shutdown", disconnect_rc);
             }
         }
+        /*
+         * On a dead upstream, ssh_send_cb() now returns EPIPE immediately.
+         * Keep TLS Engine alive until session_free has released libssh2's
+         * channels and any callbacks that may still use the transport.
+         */
         if (!g_skip_libssh2_cleanup) {
             int free_rc = session_free_with_deadline(
                 &session, &uctx, shutdown_deadline_ms);
