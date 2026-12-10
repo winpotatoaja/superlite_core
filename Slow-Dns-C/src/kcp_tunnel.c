@@ -91,8 +91,14 @@ static int kcp_output(const char *buf, int len, ikcpcb *kcp, void *user) {
     sd_kcp_tunnel *t = (sd_kcp_tunnel *)user;
     (void)kcp;
     if (!t || len <= 0) return -1;
-    return sd_hc_dns_send(t->dns, (const uint8_t *)buf, (size_t)len) == 0
-        ? len : -1;
+    if (sd_hc_dns_send(t->dns, (const uint8_t *)buf, (size_t)len) != 0) {
+        fprintf(stderr,
+                "KCP tunnel: failed to send DNS carrier packet "
+                "(conv=%08x bytes=%d): %s\n",
+                (unsigned)t->conv, len, strerror(errno));
+        return -1;
+    }
+    return len;
 }
 
 static void *rx_worker(void *arg) {
@@ -115,7 +121,13 @@ static void *rx_worker(void *arg) {
             }
             input_rc = ikcp_input(t->kcp, (const char *)packet,
                                   (long)packet_len);
-            if (input_rc != 0) t->failed = 1;
+            if (input_rc != 0) {
+                t->failed = 1;
+                fprintf(stderr,
+                        "KCP tunnel: ikcp_input rejected DNS payload "
+                        "(conv=%08x bytes=%zu rc=%d)\n",
+                        (unsigned)t->conv, packet_len, input_rc);
+            }
             pthread_cond_broadcast(&t->changed);
             pthread_mutex_unlock(&t->lock);
             if (input_rc != 0) break;
@@ -132,7 +144,13 @@ static void *rx_worker(void *arg) {
                     poll_delay = SD_KCP_POLL_MAX_MS;
             }
         } else {
-            if (!atomic_load(&t->stop)) set_failure(t);
+            if (!atomic_load(&t->stop)) {
+                fprintf(stderr,
+                        "KCP tunnel: DNS receive loop stopped with a fatal "
+                        "transport error (conv=%08x)\n",
+                        (unsigned)t->conv);
+                set_failure(t);
+            }
             break;
         }
     }
