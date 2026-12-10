@@ -821,10 +821,24 @@ static void *tls_engine_thread(void *opaque)
                                  __ATOMIC_RELEASE);
                 break;
             }
-            /* Backpressure is temporary: keep buffered plaintext intact and
-             * sleep on worker_event_fd until the owner frees RX capacity. */
-            if (ring_free(&engine->tls_to_ssh) == 0)
+            /* Publish TX termination immediately even if buffered RX
+             * plaintext cannot yet be drained. Preserve the RX ring: the SSH
+             * owner must consume those bytes before observing RX termination. */
+            if (ring_free(&engine->tls_to_ssh) == 0) {
+                int socket_error = 0;
+                socklen_t error_length = sizeof(socket_error);
+                if ((pfds[0].revents & POLLERR) &&
+                    getsockopt(engine->socket_fd, SOL_SOCKET, SO_ERROR,
+                               &socket_error, &error_length) < 0)
+                    socket_error = errno;
+                int expected_error = 0;
+                if (__atomic_compare_exchange_n(
+                        &engine->tx_terminal_error, &expected_error,
+                        socket_error ? socket_error : EPIPE, 0,
+                        __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+                    signal_eventfd(engine->owner_event_fd);
                 continue;
+            }
         }
         if ((pfds[0].revents & POLLERR) &&
             !(pfds[0].revents & (POLLIN | POLLHUP))) {
