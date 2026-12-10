@@ -2,9 +2,6 @@ name: Test SSH-Core pipelined direct-tcpip OPEN
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - fix/slow-dns-audit
 
 permissions:
   contents: read
@@ -137,61 +134,3 @@ jobs:
           python3 SSH-Core/tests/run-production-daemon-tests.py \
             "$RUNNER_TEMP/pipelined-open-test-server" \
             "$RUNNER_TEMP/passwall-ssh-core"
-
-
-      - name: Prepare Gemini audit bundle
-        if: always()
-        shell: bash
-        run: |
-          set -euo pipefail
-          BASE_SHA="8f824048accd4c4f5fc05e0cbe4729b3e249444b"
-          OUT="$RUNNER_TEMP/gemini-ssh-core-audit"
-          ZIP="$RUNNER_TEMP/gemini-ssh-core-audit.zip"
-          git fetch --no-tags --depth=1 origin "$BASE_SHA"
-          mkdir -p "$OUT/files"
-          git diff --name-only "$BASE_SHA" "$GITHUB_SHA" -- .github/workflows/test-pipelined-open.yml SSH-Core/ > "$OUT/changed-files.txt"
-          while IFS= read -r file; do
-            [ -n "$file" ] || continue
-            mkdir -p "$OUT/files/$(dirname "$file")"
-            git show "$GITHUB_SHA:$file" > "$OUT/files/$file"
-          done < "$OUT/changed-files.txt"
-          git diff --binary "$BASE_SHA" "$GITHUB_SHA" -- .github/workflows/test-pipelined-open.yml SSH-Core/ > "$OUT/changes.patch"
-          cat > "$OUT/README_FOR_GEMINI.md" <<'EOF'
-          # SSH-Core audit bundle
-
-          Repository: winpotatoaja/superlite_core
-          Branch: fix/slow-dns-audit
-          Base: 8f824048accd4c4f5fc05e0cbe4729b3e249444b
-          Source commit: see the Actions run commit SHA.
-
-          This bundle contains only the changed files under SSH-Core/ and
-          .github/workflows/test-pipelined-open.yml. The files/ directory
-          contains their complete versions from the source commit. changes.patch
-          contains the unified diff against the base commit.
-
-          Focus areas for review:
-          - Relay round-robin scheduler cursor lifetime and fairness.
-          - Pending libssh2 operations and zero-timeout busy-loop gating.
-          - Pipelined direct-tcpip OPEN lifetime, orphan handling, slot release,
-            DNS-reserved capacity, and per-destination accounting.
-          - Shutdown predicate and terminal libssh2/TLS teardown ordering.
-          - S2C fairness quantum and activity tracking.
-          - libssh2 patch 15, 22, and 23 correctness.
-          - Regression guards and production-daemon integration harness.
-
-          Please independently inspect for concurrency races, use-after-free,
-          deadlocks, starvation, protocol-state inconsistencies, and portability
-          or sanitizer blind spots. Do not assume passing CI proves correctness
-          on MIPS or on a real TLS/modem link.
-          EOF
-          (cd "$RUNNER_TEMP" && zip -qr "$ZIP" gemini-ssh-core-audit)
-          test -s "$ZIP"
-
-      - name: Upload Gemini audit bundle
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ssh-core-gemini-audit
-          path: ${{ runner.temp }}/gemini-ssh-core-audit.zip
-          if-no-files-found: error
-          retention-days: 14
