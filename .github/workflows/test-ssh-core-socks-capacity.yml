@@ -2,18 +2,6 @@ name: SSH-Core SOCKS Capacity Stress Test
 
 on:
   workflow_dispatch:
-    inputs:
-      max_clients:
-        description: Maximum SOCKS clients to test (1..256)
-        required: true
-        default: "256"
-        type: choice
-        options:
-          - "64"
-          - "96"
-          - "128"
-          - "192"
-          - "256"
 
 permissions:
   contents: read
@@ -27,7 +15,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
-      MAX_CLIENTS: ${{ inputs.max_clients }}
+      MAX_CLIENTS: "256"
     steps:
       - name: Checkout SSH-Core sources only
         uses: actions/checkout@v4
@@ -178,7 +166,7 @@ PY
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: ssh-core-socks-stress-${{ inputs.max_clients }}
+          name: ssh-core-socks-stress-256
           path: |
             ${{ runner.temp }}/core.log
             ${{ runner.temp }}/core.stdout
