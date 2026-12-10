@@ -226,7 +226,7 @@ def patch_keepalive_retry(root: Path) -> None:
         "    int keepalive_interval;\n"
         "    int keepalive_want_reply;\n"
         "    time_t keepalive_last_sent;\n"
-        "    unsigned char keepalive_data[sizeof(\\\"\\\\x50\\\\x00\\\\x00\\\\x00\\\\x15keepalive@libssh2.orgW\\\") - 1U];\n"
+        "    unsigned char keepalive_data[32];\n"
     )
     priv_src = once(priv_src, old_fields, new_fields,
                     "add persistent libssh2 keepalive packet storage")
