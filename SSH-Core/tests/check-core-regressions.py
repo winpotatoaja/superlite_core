@@ -38,6 +38,13 @@ require("#define SSH_OPEN_ORPHAN_MAX_MS 150000LL" in core and
 require("SSH_CORE_DIRECT_TCPIP_OPEN_DNS_RESERVED 4U" in core and
         "c->target_port != 53U" in core,
         "DNS OPEN capacity is not reserved against web-target blackholes")
+require("#define SSH_CORE_OPEN_TARGET_HASH_CAPACITY 2048U" in core and
+        "open_target_hash(" in core and "open_target_slot_for(" in core and
+        "g_open_target_slots" in core,
+        "OPEN scheduler lacks its worker-local destination index")
+require("pending_opens_for_target(" not in core and
+        "queued_target_is_oldest(" not in core,
+        "quadratic per-candidate OPEN destination scans remain")
 start_closing = section(core, "static void start_closing_client",
                         "static int client_read_epoll_allowed")
 require("release_client_admission_slot(c);" in start_closing,
