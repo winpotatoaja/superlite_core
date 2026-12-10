@@ -184,6 +184,7 @@ jobs:
           nm -D "$STAGING/usr/lib/libssh2.so" | grep -F 'libssh2_session_set_chacha_threshold'
           nm -D "$STAGING/usr/lib/libssh2.so" | grep -F 'libssh2_session_pump'
           nm -D "$STAGING/usr/lib/libssh2.so" | grep -F 'libssh2_keepalive_get_reply'
+          nm -D "$STAGING/usr/lib/libssh2.so" | grep -F 'libssh2_keepalive_send_now'
           grep -aFq 'chacha20-poly1305@openssh.com' "$STAGING/usr/lib/libssh2.so"
           echo "PASS: patched libssh2 1.11.1 staged for mipsel_24kc."
 
