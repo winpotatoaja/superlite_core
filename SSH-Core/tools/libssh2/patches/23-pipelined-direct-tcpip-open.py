@@ -9,7 +9,7 @@ from pathlib import Path
 import sys
 
 MARKER = ".passwall-pipelined-direct-tcpip-open-patched"
-MAX_INFLIGHT = 8
+MAX_INFLIGHT = 16
 
 
 def once(src: str, old: str, new: str, label: str) -> str:
@@ -87,7 +87,7 @@ channel_direct_streamlocal'''
     code = r'''#define LIBSSH2_DIRECT_TCPIP_OPEN_QUEUED 0
 #define LIBSSH2_DIRECT_TCPIP_OPEN_SENT   1
 #define LIBSSH2_DIRECT_TCPIP_OPEN_FAILED 2
-#define LIBSSH2_DIRECT_TCPIP_OPEN_MAX    8U
+#define LIBSSH2_DIRECT_TCPIP_OPEN_MAX    16U
 
 static void direct_open_send_unlink(
     LIBSSH2_SESSION *session, LIBSSH2_DIRECT_TCPIP_OPEN *request)
@@ -535,7 +535,7 @@ def patch_public_header(root: Path) -> None:
     api = anchor + (
         "\n"
         "/* Bounded asynchronous direct-tcpip OPEN. The send side is serialized;\n"
-        " * up to eight sent OPEN requests may await out-of-order confirmations. */\n"
+        " * up to sixteen sent OPEN requests may await out-of-order confirmations. */\n"
         "LIBSSH2_API int\n"
         "libssh2_channel_direct_tcpip_open_start(\n"
         "    LIBSSH2_SESSION *session, const char *host, int port,\n"
@@ -569,7 +569,7 @@ def patch(root: Path) -> None:
     patch_session_free(root)
     patch_public_header(root)
     (root / MARKER).write_text(
-        "libssh2 1.11.1 bounded pipelined direct-tcpip OPEN (max 8 in flight)\n"
+        "libssh2 1.11.1 bounded pipelined direct-tcpip OPEN (max 16 in flight)\n"
     )
     print("PASS: bounded pipelined direct-tcpip OPEN API applied")
 
