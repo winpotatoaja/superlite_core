@@ -70,6 +70,7 @@ static __thread int g_tcp_dial_debug = 1;
 #define SOCKS_HS_TIMEOUT_SEC   15
 #define SSH_OPEN_SOFT_TO_MS    15000
 #define SSH_OPEN_HARD_TO_MS    30000
+/* Exceeds TCP_USER_TIMEOUT (30s); queued channel cleanup has no deadline. */
 #define SSH_CHANNEL_CLEANUP_TIMEOUT_MS 35000
 #define SHUTDOWN_IO_TIMEOUT_MS 2500
 #define UPSTREAM_DRAIN_TIMEOUT_MS 15000
@@ -4661,6 +4662,8 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
     }
 
     if (op == PENDING_SSH_PUMP) {
+        /* This retry may own a partially-sent reply; drain on terminal socket
+         * failure instead of treating queued channel payload as lost. */
         tls_begin_libssh2_call(u);
         int rc = libssh2_session_pump(session);
         tls_finish_libssh2_call(u, rc == LIBSSH2_ERROR_EAGAIN);
@@ -6645,7 +6648,8 @@ static int core_worker_run(int argc, char **argv) {
 
         /* Drain session-level SSH packets independently from channel reads.
          * libssh2 queues CHANNEL_DATA internally, so this does not discard
-         * payload when a relay's S2C ring has no free space. */
+         * payload when a relay's S2C ring has no free space. Once RX is
+         * terminal, channel_read_with_rx_flush() drains packets already queued. */
         if (g_pending_op == PENDING_NONE && !uctx.rx_terminal &&
             (upstream_readable || tls_buffered_input_pending(&uctx))) {
             uint64_t pump_rx_before = uctx.rx_seq;
@@ -6772,10 +6776,8 @@ static int core_worker_run(int argc, char **argv) {
                 /* The core scheduler uses monotonic time; do not let a wall
                  * clock adjustment inside libssh2 delay the next probe. */
                 note_keepalive_probe_sent(&uctx);
-                
                 if (g_log_backpressure) log_blue("SSH keepalive sent");
             } else if (ka_rc == LIBSSH2_ERROR_EAGAIN) {
-                
                 int ka_dirs = libssh2_session_block_directions(session);
                 agg_dirs |= ka_dirs;
                 set_pending_operation(NULL, PENDING_KEEPALIVE);
