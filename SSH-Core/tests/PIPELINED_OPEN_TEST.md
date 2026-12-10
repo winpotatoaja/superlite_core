@@ -11,7 +11,7 @@ AddressSanitizer and UndefinedBehaviorSanitizer.
 
 ## Coverage
 
-- Out-of-order confirmations: the server retains eight incoming direct-tcpip
+- Out-of-order confirmations: the server retains sixteen incoming direct-tcpip
   OPEN messages and accepts them in reverse order. Unique data tokens are sent
   over each client channel, and the server verifies that each token arrived on
   the channel belonging to the original destination port. The server then
@@ -34,3 +34,14 @@ exercise the production 15 s queued-client or 30 s active-OPEN timers in
 ssh-core.c; those remain application-level lifecycle behavior. Likewise, the
 late-abort case validates the libssh2 token/late-reply cleanup contract, not
 the full SOCKS/epoll owner bookkeeping of the production daemon.
+
+
+## Production SSH-Core regression guards
+
+The workflow also compiles the production daemon against the exact patched
+native libssh2 and checks the OPEN timeout isolation, TLS/libssh2 shutdown
+ordering, per-target admission, scheduler fairness/complexity, packet-pump
+progress, and 16 KiB receive-window policy.
+
+These checks complement the loopback protocol tests. They do not replace
+live OpenWrt throughput and modem-disconnect validation.
