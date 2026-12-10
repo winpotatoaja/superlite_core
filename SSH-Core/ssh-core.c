@@ -59,11 +59,13 @@
 #define S2C_RELAY_BUF_SIZE     SSH_CORE_S2C_RELAY_BUF_SIZE
 #define SSH_CORE_C2S_WRITE_QUANTUM (16U * 1024U)
 #define SSH_CORE_S2C_SEND_QUANTUM  (32U * 1024U)
-/* Keep the 1 KiB initial window in sync with libssh2 patch 15. */
-#define S2C_SSH_WINDOW_INITIAL_SIZE 1024U
+/* Keep the 16 KiB initial window in sync with libssh2 patch 15. */
+#define S2C_SSH_WINDOW_INITIAL_SIZE 16384U
 #define S2C_SSH_WINDOW_BUDGET_MIN_BYTES (1024U * 1024U)
-#define S2C_SSH_WINDOW_PER_CLIENT_MIN_BYTES (2U * 1024U)
-#define S2C_SSH_READ_QUANTUM_MIN_BYTES 1024U
+#define S2C_SSH_WINDOW_PER_CLIENT_MIN_BYTES (24U * 1024U)
+#define S2C_SSH_READ_QUANTUM_MIN_BYTES 8192U
+#define SSH_CORE_DIRECT_TCPIP_OPEN_MAX 16U
+#define SSH_CORE_DIRECT_TCPIP_OPEN_PER_TARGET_MAX 8U
 #define MAX_EVENTS             128
 #define SSH_CORE_IO_QUEUE_CAPACITY 64U
 #define DEFAULT_MAX_CLIENTS_FALLBACK SSH_CORE_DEFAULT_MAX_CLIENTS_FALLBACK
@@ -82,6 +84,9 @@ static __thread int g_tcp_dial_debug = 1;
 /* Bound a channel CLOSE that the peer never acknowledges. */
 #define SSH_CHANNEL_CLEANUP_TIMEOUT_MS 35000
 #define SHUTDOWN_IO_TIMEOUT_MS 2500
+#define SSH_SHUTDOWN_DISCONNECT_TIMEOUT_MS 200
+#define TLS_SHUTDOWN_GRACEFUL_TIMEOUT_MS 250
+#define SSH_SHUTDOWN_SESSION_FREE_TIMEOUT_MS 500
 #define UPSTREAM_DRAIN_TIMEOUT_MS 15000
 #define UPSTREAM_DRAIN_POLL_MS 25
 #ifndef DELAY_WAIT_POLL_MAX_MS
@@ -5159,20 +5164,130 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
  * relay channels.
  */
 static size_t s2c_read_quantum_for_clients(void) {
-    uint64_t clients = g_client_count > 0 ? (uint64_t)g_client_count : 1U;
+    uint64_t active_relays = 0U;
     uint64_t budget = S2C_SSH_WINDOW_BUDGET_MIN_BYTES;
-    uint64_t minimum_budget = clients * S2C_SSH_WINDOW_PER_CLIENT_MIN_BYTES;
+    long long now = now_ms();
+
+    /* Idle SOCKS sockets do not consume S2C scheduling budget. Count relay
+     * channels with buffered/recent traffic so new TLS handshakes are included. */
+    for (client_conn_t *c = g_clients; c; c = c->next) {
+        int recent_activity = c->last_activity_ms > 0 &&
+            now >= c->last_activity_ms &&
+            now - c->last_activity_ms <= 2000LL;
+        if (c->state == ST_RELAY && c->channel && c->fd >= 0 &&
+            !c->ssh_eof && !c->client_dead && !c->client_reset &&
+            (c->s2c.used > 0U || c->c2s.used > 0U || recent_activity))
+            active_relays++;
+    }
+    if (active_relays == 0U) active_relays = 1U;
+
+    uint64_t minimum_budget =
+        active_relays * S2C_SSH_WINDOW_PER_CLIENT_MIN_BYTES;
     if (budget < minimum_budget) budget = minimum_budget;
 
-    uint64_t per_client = budget / clients;
-    uint64_t quantum = per_client > S2C_SSH_WINDOW_INITIAL_SIZE
-        ? per_client - S2C_SSH_WINDOW_INITIAL_SIZE
+    uint64_t per_relay = budget / active_relays;
+    uint64_t quantum = per_relay > S2C_SSH_WINDOW_INITIAL_SIZE
+        ? per_relay - S2C_SSH_WINDOW_INITIAL_SIZE
         : S2C_SSH_READ_QUANTUM_MIN_BYTES;
     if (quantum < S2C_SSH_READ_QUANTUM_MIN_BYTES)
         quantum = S2C_SSH_READ_QUANTUM_MIN_BYTES;
     if (quantum > S2C_RELAY_BUF_SIZE)
         quantum = S2C_RELAY_BUF_SIZE;
     return (size_t)quantum;
+}
+
+/* Count outstanding OPEN tokens for a destination. Aborted local owners
+ * still occupy a token until their matching late SSH reply is consumed. */
+static unsigned int pending_opens_for_target(const client_conn_t *candidate) {
+    unsigned int count = 0U;
+    if (!candidate) return 0U;
+    for (client_conn_t *c = g_clients; c; c = c->next) {
+        if (c->open_request &&
+            c->target_port == candidate->target_port &&
+            strcasecmp(c->target_host, candidate->target_host) == 0)
+            count++;
+    }
+    return count;
+}
+
+/* Keep FIFO order within a host:port; allow other targets to pass a
+ * destination whose in-flight quota is already full. */
+static int queued_target_is_oldest(const client_conn_t *candidate) {
+    if (!candidate) return 0;
+    for (client_conn_t *c = g_open_queue_head;
+         c && c != candidate; c = c->open_next) {
+        if (c->target_port == candidate->target_port &&
+            strcasecmp(c->target_host, candidate->target_host) == 0)
+            return 0;
+    }
+    return 1;
+}
+
+static client_conn_t *next_eligible_open_client(void) {
+    for (client_conn_t *c = g_open_queue_head; c; c = c->open_next) {
+        if (c->state != ST_SSH_OPENING || c->open_request ||
+            c->abort_on_open || c->abort_on_pending ||
+            c->close_after_ctrl || c->fd < 0)
+            continue;
+        if (!queued_target_is_oldest(c)) continue;
+        if (pending_opens_for_target(c) >=
+            SSH_CORE_DIRECT_TCPIP_OPEN_PER_TARGET_MAX)
+            continue;
+        return c;
+    }
+    return NULL;
+}
+
+/* Fill the global OPEN pipeline before relay scheduling. A slow destination
+ * cannot occupy more than eight outstanding slots. */
+static int start_queued_open_clients(int epfd, LIBSSH2_SESSION *session,
+                                     upstream_ctx_t *u, int *agg_dirs,
+                                     int *stop_loop) {
+    int any_progress = 0;
+    while (!*stop_loop && !u->hup_seen &&
+           libssh2_session_pending_direct_tcpip_opens(session) <
+               SSH_CORE_DIRECT_TCPIP_OPEN_MAX) {
+        client_conn_t *c = next_eligible_open_client();
+        if (!c) break;
+
+        if (c->open_started_ms == 0) c->open_started_ms = now_ms();
+        tls_begin_libssh2_call(u);
+        int open_rc = libssh2_channel_direct_tcpip_open_start(
+            session, c->target_host, c->target_port,
+            "127.0.0.1", 1080, &c->open_request);
+        tls_finish_libssh2_call(
+            u, open_rc == LIBSSH2_ERROR_EAGAIN && c->open_request != NULL);
+
+        if (c->open_request) {
+            dequeue_open_client(c);
+            any_progress = 1;
+            if (open_rc == LIBSSH2_ERROR_EAGAIN) {
+                g_opening_client = c;
+                record_eagain(session, u, c, PENDING_OPEN,
+                              agg_dirs, stop_loop);
+            }
+            continue;
+        }
+
+        /* EAGAIN without a token means the library's global cap is full. */
+        if (open_rc == LIBSSH2_ERROR_EAGAIN) break;
+
+        dequeue_open_client(c);
+        any_progress = 1;
+        if (is_libssh2_protocol_fatal(open_rc)) return -1;
+        if (!c->abort_on_open && !c->abort_on_pending &&
+            !c->close_after_ctrl && c->fd >= 0) {
+            send_socks_err_and_close(epfd, c, 0x05);
+        } else if (!c->close_after_ctrl || c->fd < 0) {
+            c->abort_on_pending = 0;
+            remove_client(epfd, c);
+        } else {
+            c->abort_on_pending = 0;
+        }
+        if (is_libssh2_socket_fatal(open_rc) && !u->hup_seen)
+            return -1;
+    }
+    return any_progress;
 }
 
 static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t *u,
@@ -5201,13 +5316,24 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
         if (pr == 1) any_progress = 1;
     }
 
+    if (!u->hup_seen) {
+        int open_start_rc = start_queued_open_clients(
+            epfd, session, u, &agg_dirs, &stop_loop);
+        if (open_start_rc < 0) {
+            *agg_dirs_out = agg_dirs;
+            note_upstream_rx_progress(u, rx_before, &did_ssh_read);
+            *did_ssh_read_out = did_ssh_read;
+            return -1;
+        }
+        if (open_start_rc > 0) any_progress = 1;
+    }
+
     /*
-     * Snapshot stable client IDs for this scheduling pass. A circular raw
-     * pointer cursor can become dangling when the sole client (or the current
-     * tail) is removed during this pump. IDs let us skip removed clients
-     * without revisiting a node or dereferencing freed storage.
+     * The SSH Owner is the sole mutator during this function. A client can
+     * only be removed while it is the current item, so pointer snapshots are
+     * safe and avoid N linked-list searches during an N-client scheduler pass.
      */
-    uint64_t relay_rr_ids[MAX_CLIENTS_LIMIT];
+    client_conn_t *relay_rr_clients[MAX_CLIENTS_LIMIT];
     size_t relay_rr_count = 0U;
     client_conn_t *relay_rr_first = g_relay_rr_next_client_id
         ? find_client_by_id(g_relay_rr_next_client_id) : NULL;
@@ -5216,16 +5342,14 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
         client_conn_t *snapshot = relay_rr_first;
         do {
             if (relay_rr_count >= MAX_CLIENTS_LIMIT) break;
-            relay_rr_ids[relay_rr_count++] = snapshot->client_id;
+            relay_rr_clients[relay_rr_count++] = snapshot;
             snapshot = snapshot->next ? snapshot->next : g_clients;
         } while (snapshot && snapshot != relay_rr_first);
     }
 
     size_t relay_rr_index = 0U;
     while (relay_rr_index < relay_rr_count && !stop_loop) {
-        uint64_t visit_id = relay_rr_ids[relay_rr_index++];
-        client_conn_t *c = find_client_by_id(visit_id);
-        if (!c) continue;
+        client_conn_t *c = relay_rr_clients[relay_rr_index++];
         client_conn_t *next = c->next;
 
         if (c->state == ST_SSH_OPENING) {
@@ -5280,57 +5404,8 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
                         return -1;
                     }
                 }
-            } else if (!c->open_request &&
-                       g_open_queue_head == c &&
-                       !u->hup_seen &&
-                       !c->close_after_ctrl &&
-                       !c->abort_on_open &&
-                       !c->abort_on_pending) {
-                if (c->open_started_ms == 0) c->open_started_ms = now_ms();
-                tls_begin_libssh2_call(u);
-                int open_rc = libssh2_channel_direct_tcpip_open_start(
-                    session, c->target_host, c->target_port,
-                    "127.0.0.1", 1080, &c->open_request);
-                tls_finish_libssh2_call(
-                    u, open_rc == LIBSSH2_ERROR_EAGAIN &&
-                       c->open_request != NULL);
-                if (c->open_request) {
-                    /* The library accepted this FIFO entry. Its own bounded
-                     * queue now owns the request while its reply is pending. */
-                    dequeue_open_client(c);
-                    any_progress = 1;
-                    if (open_rc == LIBSSH2_ERROR_EAGAIN) {
-                        g_opening_client = c;
-                        record_eagain(session, u, c, PENDING_OPEN,
-                                      &agg_dirs, &stop_loop);
-                    }
-                } else if (open_rc != LIBSSH2_ERROR_EAGAIN) {
-                    dequeue_open_client(c);
-                    if (is_libssh2_protocol_fatal(open_rc)) {
-                        *agg_dirs_out = agg_dirs;
-                        note_upstream_rx_progress(u, rx_before, &did_ssh_read);
-                        *did_ssh_read_out = did_ssh_read;
-                        return -1;
-                    }
-                    if (!c->abort_on_open && !c->abort_on_pending &&
-                        !c->close_after_ctrl && c->fd >= 0) {
-                        send_socks_err_and_close(epfd, c, 0x05);
-                    } else if (!c->close_after_ctrl || c->fd < 0) {
-                        c->abort_on_pending = 0;
-                        remove_client(epfd, c);
-                    } else {
-                        c->abort_on_pending = 0;
-                    }
-                    if (is_libssh2_socket_fatal(open_rc) && !u->hup_seen) {
-                        *agg_dirs_out = agg_dirs;
-                        note_upstream_rx_progress(u, rx_before, &did_ssh_read);
-                        *did_ssh_read_out = did_ssh_read;
-                        return -1;
-                    }
-                }
-                /* EAGAIN without a token means the library's in-flight cap
-                 * is full. Leave this client at the FIFO head for next pass. */
             }
+
         } else if (c->state == ST_RELAY) {
             if (client_dead_ready_to_close(c)) {
                 c->need_send_eof = 0;
@@ -5704,10 +5779,12 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
 
     if (!g_clients) {
         g_relay_rr_next_client_id = 0U;
-    } else if (relay_rr_count > 1U) {
-        g_relay_rr_next_client_id = relay_rr_ids[1];
-    } else if (relay_rr_count == 1U) {
-        g_relay_rr_next_client_id = relay_rr_ids[0];
+    } else if (relay_rr_count > 0U) {
+        /* Continue with the first unvisited item when stop_loop interrupted
+         * this pass; wrap only after all snapshot items were visited. */
+        size_t next_index = relay_rr_index % relay_rr_count;
+        g_relay_rr_next_client_id =
+            relay_rr_clients[next_index]->client_id;
     }
     *agg_dirs_out = agg_dirs;
     note_upstream_rx_progress(u, rx_before, &did_ssh_read);
@@ -6833,19 +6910,33 @@ static int core_worker_run(int argc, char **argv) {
                            !uctx.hup_seen &&
                            elapsed >= SSH_OPEN_HARD_TO_MS) {
                     /*
-                     * A sent OPEN still owns a request token until its matching
-                     * reply arrives. Restart the session at the hard deadline;
-                     * do not discard the token or reuse its local channel ID.
+                     * Restart only if this request is still blocking the
+                     * serialized transport send. A sent OPEN waiting for its
+                     * remote destination is isolated to its local SOCKS owner.
+                     * Retain its request token until any late SSH reply arrives.
                      */
-                    if (g_log_backpressure) {
-                        log_yellow("[SSH OPEN] hard timeout after %lld ms; restarting SSH session (client=%llu; target=%s:%u)",
-                                   elapsed, (unsigned long long)c->client_id,
-                                   c->target_host, (unsigned)c->target_port);
+                    if (g_pending_op == PENDING_OPEN &&
+                        g_pending_client == c) {
+                        if (g_log_backpressure) {
+                            log_yellow("[SSH OPEN] transport send stuck after %lld ms; restarting SSH session (client=%llu; target=%s:%u)",
+                                       elapsed, (unsigned long long)c->client_id,
+                                       c->target_host, (unsigned)c->target_port);
+                        }
+                        write_marker(NEED_RESTART_FILE,
+                                     "channel open transport send timeout");
+                        exit_code = 1;
+                        request_stop();
+                        break;
                     }
-                    write_marker(NEED_RESTART_FILE, "channel open hard timeout");
-                    exit_code = 1;
-                    request_stop();
-                    break;
+                    if (!c->abort_on_open && !c->close_after_ctrl && c->fd >= 0) {
+                        if (g_log_backpressure) {
+                            log_yellow("[SSH OPEN] remote target timed out after %lld ms; failing SOCKS client and retaining OPEN token (client=%llu; target=%s:%u)",
+                                       elapsed, (unsigned long long)c->client_id,
+                                       c->target_host, (unsigned)c->target_port);
+                        }
+                        c->abort_on_open = 1;
+                        send_socks_err_and_close(epfd, c, 0x04);
+                    }
                 }
             }
         }
@@ -7074,51 +7165,81 @@ static int core_worker_run(int argc, char **argv) {
     }
     if (epfd >= 0) close(epfd);
     if (listen_fd >= 0) close(listen_fd);
-    long long shutdown_deadline_ms = now_ms() + SHUTDOWN_IO_TIMEOUT_MS;
+    long long shutdown_deadline_ms = 0;
+    int tls_engine_joined = (uctx.tls == NULL);
+
     if (session && !g_skip_libssh2_cleanup) {
-        int upstream_transport_dead = uctx.tx_terminal;
-        int pending_open_count = session
-            ? (libssh2_session_pending_direct_tcpip_opens(session) > 0U) : 0;
-        int disconnect_rc = 0;
+        int upstream_transport_dead = uctx.tx_terminal || uctx.hup_seen;
+        int pending_open_count =
+            libssh2_session_pending_direct_tcpip_opens(session) > 0U;
         if (exit_code == 0 && !upstream_transport_dead &&
-            !pending_open_count) {
-            disconnect_rc = session_disconnect_with_deadline(
+            !pending_open_count && g_pending_op == PENDING_NONE) {
+            shutdown_deadline_ms =
+                now_ms() + SSH_SHUTDOWN_DISCONNECT_TIMEOUT_MS;
+            int disconnect_rc = session_disconnect_with_deadline(
                 session, &uctx, shutdown_deadline_ms);
             if (disconnect_rc == LIBSSH2_ERROR_EAGAIN) {
-                log_yellow("SSH disconnect remained pending after deadline; skipping session_free and TLS shutdown");
+                log_yellow("SSH disconnect not flushed within shutdown budget; skipping libssh2 cleanup");
                 g_skip_libssh2_cleanup = 1;
             } else if (disconnect_rc < 0) {
                 log_yellow("libssh2_session_disconnect returned %d during shutdown", disconnect_rc);
             }
         }
-        /*
-         * On a dead upstream, ssh_send_cb() now returns EPIPE immediately.
-         * Keep TLS Engine alive until session_free has released libssh2's
-         * channels and any callbacks that may still use the transport.
-         */
-        if (!g_skip_libssh2_cleanup) {
-            int free_rc = session_free_with_deadline(
-                &session, &uctx, shutdown_deadline_ms);
-            if (free_rc == LIBSSH2_ERROR_EAGAIN) {
-                log_yellow("Session cleanup remained pending after deadline; skipping TLS shutdown");
-                g_skip_libssh2_cleanup = 1;
-            } else if (free_rc < 0) {
-                log_yellow("libssh2_session_free returned %d during shutdown", free_rc);
-                g_skip_libssh2_cleanup = 1;
-            }
+    }
+
+    /*
+     * Stop and join the TLS owner before freeing libssh2. Keep the TLS Engine
+     * allocation/rings alive because libssh2 callbacks still reference them.
+     */
+    if (uctx.tls) {
+        int graceful = exit_code == 0 && !g_skip_libssh2_cleanup &&
+                       !uctx.tx_terminal && !uctx.hup_seen;
+        int stop_timeout = graceful
+            ? TLS_SHUTDOWN_GRACEFUL_TIMEOUT_MS : 1;
+        tls_engine_stop(uctx.tls, graceful, stop_timeout);
+        if (tls_engine_join(uctx.tls) != 0) {
+            log_yellow("TLS Engine join failed: %s", strerror(errno));
+            tls_engine_joined = 0;
+            g_skip_libssh2_cleanup = 1;
+        } else {
+            tls_engine_joined = 1;
         }
     }
-    if (uctx.tls) {
-        int graceful = exit_code == 0 && !g_skip_libssh2_cleanup && session == NULL;
-        tls_engine_stop(uctx.tls, graceful, SHUTDOWN_IO_TIMEOUT_MS);
-        if (tls_engine_join(uctx.tls) != 0)
-            log_yellow("TLS Engine join failed: %s", strerror(errno));
+
+    /* After TLS owner join, make every future libssh2 callback fail locally. */
+    if (tls_engine_joined && session) {
+        uctx.pre_off = 0U;
+        uctx.pre_len = 0U;
+        uctx.rx_flush_eagain = 0;
+        uctx.rx_terminal = 1;
+        uctx.rx_terminal_rc = -ECONNRESET;
+        uctx.tx_terminal = 1;
+    }
+
+    if (session && !g_skip_libssh2_cleanup && tls_engine_joined) {
+        shutdown_deadline_ms =
+            now_ms() + SSH_SHUTDOWN_SESSION_FREE_TIMEOUT_MS;
+        int free_rc = session_free_with_deadline(
+            &session, &uctx, shutdown_deadline_ms);
+        if (free_rc == LIBSSH2_ERROR_EAGAIN) {
+            log_yellow("Session cleanup remained pending after terminal transport; retaining libssh2 session state");
+            g_skip_libssh2_cleanup = 1;
+        } else if (free_rc < 0) {
+            log_yellow("libssh2_session_free returned %d during forced shutdown", free_rc);
+            g_skip_libssh2_cleanup = 1;
+        }
+    }
+
+    if (uctx.tls && tls_engine_joined) {
         tls_engine_destroy(uctx.tls);
         uctx.tls = NULL;
         upstream_watch_fd = -1;
+    } else if (uctx.tls) {
+        /* Do not free an Engine or borrowed SSL_CTX while its owner thread lives. */
+        log_yellow("TLS Engine retained because its owner thread did not join");
     }
-    if (ssl_ctx) SSL_CTX_free(ssl_ctx);
-    if (upstream_fd >= 0) close(upstream_fd);
+    if (ssl_ctx && tls_engine_joined) SSL_CTX_free(ssl_ctx);
+    if (upstream_fd >= 0 && tls_engine_joined) close(upstream_fd);
     return exit_code;
 
 fail_cleanup:
