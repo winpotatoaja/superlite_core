@@ -5291,7 +5291,9 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
                 int open_rc = libssh2_channel_direct_tcpip_open_start(
                     session, c->target_host, c->target_port,
                     "127.0.0.1", 1080, &c->open_request);
-                tls_finish_libssh2_call(u, open_rc == LIBSSH2_ERROR_EAGAIN);
+                tls_finish_libssh2_call(
+                    u, open_rc == LIBSSH2_ERROR_EAGAIN &&
+                       c->open_request != NULL);
                 if (c->open_request) {
                     /* The library accepted this FIFO entry. Its own bounded
                      * queue now owns the request while its reply is pending. */
@@ -6937,7 +6939,7 @@ static int core_worker_run(int argc, char **argv) {
             break;
         }
 
-        if (did_ssh_read || g_opening_client != NULL ||
+        if (did_ssh_read || has_pending_direct_tcpip_opens() ||
             has_readable_relay_channel() || has_window_waiter()) {
             idle_rx_paused = 0;
         } else if (upstream_readable && g_pending_op == PENDING_NONE &&
