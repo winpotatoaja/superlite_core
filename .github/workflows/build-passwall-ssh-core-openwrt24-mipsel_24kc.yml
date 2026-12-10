@@ -217,7 +217,7 @@ jobs:
           cd sdk
           make package/passwall-ssh-core/compile -j"$(nproc)" V=s
 
-          mapfile -t PACKAGES < <(find bin/packages -type f -name "passwall-ssh-core_1.0.1-r4_${PACKAGE_ARCH}.ipk" -print | sort)
+          mapfile -t PACKAGES < <(find bin/packages -type f -name "passwall-ssh-core_1.0.1-r5_${PACKAGE_ARCH}.ipk" -print | sort)
           if [[ "${#PACKAGES[@]}" -ne 1 ]]; then
             echo "::error::Expected exactly one passwall-ssh-core IPK for ${PACKAGE_ARCH}; found ${#PACKAGES[@]}."
             printf '%s\n' "${PACKAGES[@]}"
@@ -276,7 +276,7 @@ jobs:
             echo "Package: $(basename "$IPK")"
             echo "Build branch: $GITHUB_REF_NAME"
             echo "Source commit: $GITHUB_SHA"
-            echo "Core package version: 1.0.1-r4"
+            echo "Core package version: 1.0.1-r5"
             echo "Architecture: $PACKAGE_ARCH"
             echo "Target: $TARGET/$SUBTARGET"
             echo "ELF: 32-bit little-endian MIPS"
