@@ -352,8 +352,8 @@ jobs:
           } > "$GITHUB_WORKSPACE/dist/BUILD-INFO.txt"
 
           cd "$GITHUB_WORKSPACE/dist"
-          find . -maxdepth 1 -type f \\
-            \\( -name '*.ipk' -o -name '*.apk' \\) -print0 \\
+          find . -maxdepth 1 -type f \
+            \( -name '*.ipk' -o -name '*.apk' \\) -print0 \\
             | sort -z | xargs -0 sha256sum > SHA256SUMS
           sha256sum -c SHA256SUMS
           echo "PASS: SSH-Core $OPENWRT_VERSION/$PACKAGE_ARCH package verified."
