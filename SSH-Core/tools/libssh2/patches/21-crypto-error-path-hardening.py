@@ -208,6 +208,93 @@ int libssh2_test_hmac256_invalidate(void **abstract)
     path.write_text(src)
 
 
+def patch_keepalive_retry(root: Path) -> None:
+    """Make the SSH keepalive send resumable after nonblocking EAGAIN.
+
+    transport_send() requires the same data pointer and length on every retry.
+    Keep the small global-request packet inside LIBSSH2_SESSION so a retry from
+    the application uses stable storage even after the previous call returns.
+    """
+    priv_path = root / "src/libssh2_priv.h"
+    priv_src = priv_path.read_text()
+    old_fields = (
+        "    int keepalive_interval;\n"
+        "    int keepalive_want_reply;\n"
+        "    time_t keepalive_last_sent;\n"
+    )
+    new_fields = (
+        "    int keepalive_interval;\n"
+        "    int keepalive_want_reply;\n"
+        "    time_t keepalive_last_sent;\n"
+        "    unsigned char keepalive_data[sizeof(\\\"\\\\x50\\\\x00\\\\x00\\\\x00\\\\x15keepalive@libssh2.orgW\\\") - 1U];\n"
+    )
+    priv_src = once(priv_src, old_fields, new_fields,
+                    "add persistent libssh2 keepalive packet storage")
+    priv_path.write_text(priv_src)
+
+    keepalive_path = root / "src/keepalive.c"
+    keepalive_src = keepalive_path.read_text()
+    old_send = r'''        /* Format is
+           "SSH_MSG_GLOBAL_REQUEST || 4-byte len || str || want-reply". */
+        unsigned char keepalive_data[]
+            = "\x50\x00\x00\x00\x15keepalive@libssh2.orgW";
+        size_t len = sizeof(keepalive_data) - 1;
+        int rc;
+
+        keepalive_data[len - 1] =
+            (unsigned char)session->keepalive_want_reply;
+
+        rc = _libssh2_transport_send(session, keepalive_data, len, NULL, 0);
+        /* Silently ignore PACKET_EAGAIN here: if the write buffer is
+           already full, sending another keepalive is not useful. */
+        if(rc && rc != LIBSSH2_ERROR_EAGAIN) {
+            _libssh2_error(session, LIBSSH2_ERROR_SOCKET_SEND,
+                           "Unable to send keepalive message");
+            return rc;
+        }
+
+        session->keepalive_last_sent = now;
+        if(seconds_to_next)
+            *seconds_to_next = session->keepalive_interval;'''
+    new_send = r'''        /* Format is
+           "SSH_MSG_GLOBAL_REQUEST || 4-byte len || str || want-reply".
+           Storage belongs to the session because transport_send() requires
+           identical pointer/length arguments when resuming a partial write. */
+        static const unsigned char keepalive_template[]
+            = "\x50\x00\x00\x00\x15keepalive@libssh2.orgW";
+        size_t len = sizeof(keepalive_template) - 1U;
+        int rc;
+
+        memcpy(session->keepalive_data, keepalive_template, len);
+        session->keepalive_data[len - 1U] =
+            (unsigned char)session->keepalive_want_reply;
+
+        rc = _libssh2_transport_send(session, session->keepalive_data,
+                                     len, NULL, 0);
+        if(rc == LIBSSH2_ERROR_EAGAIN) {
+            /* Keep keepalive_last_sent unchanged. The caller must retry this
+             * same session-owned buffer after the reported socket direction
+             * becomes ready. */
+            return rc;
+        }
+        if(rc) {
+            _libssh2_error(session, LIBSSH2_ERROR_SOCKET_SEND,
+                           "Unable to send keepalive message");
+            return rc;
+        }
+
+        session->keepalive_last_sent = now;
+        if(seconds_to_next)
+            *seconds_to_next = session->keepalive_interval;'''
+    if keepalive_src.count(old_send) != 1:
+        raise RuntimeError(
+            "keepalive send block: expected exactly one original block, found "
+            + str(keepalive_src.count(old_send))
+        )
+    keepalive_src = keepalive_src.replace(old_send, new_send, 1)
+    keepalive_path.write_text(keepalive_src)
+
+
 def patch(root: Path) -> None:
     if not (root / ".passwall-r64-portable-aes-ctr-patched").is_file():
         raise RuntimeError("Crypto error hardening requires the AES-CTR transport patch")
@@ -222,6 +309,7 @@ def patch(root: Path) -> None:
     patch_hmac_init_validation(root)
     patch_force_dup_test_path(root)
     patch_mac_test_accessors(root)
+    patch_keepalive_retry(root)
     (root / MARKER).write_text(
         "Crypto error hardening: MAC RX cleanup and post-auth minimum SSH padding validation\n"
     )
