@@ -35,6 +35,8 @@ int main(void) {
     int failed = 0;
 
     /* 30% RAM budget / 288 KiB of relay buffers per client. */
+    failed |= check_capacity("128 MB-class device (120 MiB MemTotal)",
+                             120ULL * MIB, TEST_NOFILE, 128U);
     failed |= check_capacity("128 MiB RAM", 128ULL * MIB, TEST_NOFILE, 136U);
     failed |= check_capacity("242.5 MiB RAM", 242ULL * MIB + MIB / 2U,
                              TEST_NOFILE, 258U);
