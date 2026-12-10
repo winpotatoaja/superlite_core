@@ -19,7 +19,7 @@ AddressSanitizer and UndefinedBehaviorSanitizer.
 - Partial-send retry: the libssh2 send callback limits writes to five bytes
   and injects EAGAIN on every fourth callback while the OPEN packets are sent.
   The test requires both short writes and injected EAGAIN to occur.
-- In-flight bound: the eight request slots are filled; the ninth request must
+- In-flight bound: all sixteen request slots are filled; the seventeenth request must
   be refused with LIBSSH2_ERROR_EAGAIN and a null request token.
 - Late confirmation after owner abort: the test marks the application-side
   owner as gone, retains the libssh2 request token, accepts a delayed server
