@@ -126,3 +126,11 @@ jobs:
         run: |
           set -euo pipefail
           bash "$RUNNER_TEMP/pipelined-open-bin/run-pipelined-open-tests.sh"
+
+      - name: Run production SSH-Core SOCKS/SSH loopback tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 SSH-Core/tests/run-production-daemon-tests.py \
+            "$RUNNER_TEMP/pipelined-open-test-server" \
+            "$RUNNER_TEMP/passwall-ssh-core"
