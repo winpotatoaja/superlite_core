@@ -20,7 +20,7 @@ define Package/passwall-ssh-core
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Single-session non-blocking libssh2 SOCKS5 relay core
-  DEPENDS:=+libssh2 +libopenssl +(mips||mipsel):libatomic
+  DEPENDS:=+libopenssl +zlib +(mips||mipsel):libatomic
 endef
 
 define Package/passwall-ssh-core/description
@@ -62,7 +62,12 @@ endef
 
 define Package/passwall-ssh-core/install
 	$(INSTALL_DIR) $(1)/usr/bin
+	$(INSTALL_DIR) $(1)/usr/lib/passwall-ssh
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/passwall-ssh-core $(1)/usr/bin/passwall-ssh-core
+	# Keep the patched libssh2 private to this core; the executable RUNPATH points here.
+	test -e $(STAGING_DIR)/usr/lib/libssh2.so.1
+	$(CP) $(STAGING_DIR)/usr/lib/libssh2.so.1* $(1)/usr/lib/passwall-ssh/
+	test -e $(1)/usr/lib/passwall-ssh/libssh2.so.1
 endef
 
 $(eval $(call BuildPackage,passwall-ssh-core))
