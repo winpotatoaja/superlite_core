@@ -2008,7 +2008,39 @@ static int set_nonblock(int fd, int nb) {
 static void tune_tcp_socket(int fd) {
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
-    setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one)) < 0)
+        return;
+
+#ifdef TCP_KEEPIDLE
+    {
+        int idle_seconds = 15;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE,
+                         &idle_seconds, sizeof(idle_seconds));
+    }
+#endif
+#ifdef TCP_KEEPINTVL
+    {
+        int interval_seconds = 5;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL,
+                         &interval_seconds, sizeof(interval_seconds));
+    }
+#endif
+#ifdef TCP_KEEPCNT
+    {
+        int probe_count = 3;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT,
+                         &probe_count, sizeof(probe_count));
+    }
+#endif
+#ifdef TCP_USER_TIMEOUT
+    {
+        /* Bound outstanding, unacknowledged TCP data without relying on the
+         * kernel's multi-minute default retransmission lifetime. */
+        unsigned int timeout_ms = 30000U;
+        (void)setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT,
+                         &timeout_ms, sizeof(timeout_ms));
+    }
+#endif
 }
 
 static long long now_ms(void) {
@@ -4309,7 +4341,8 @@ static int drain_io_worker_completions(int epfd,
                         !c->client_eof && rb_free_space(&c->c2s) > 0U) {
                         handle_client_io(epfd, c, EPOLLIN |
                             (c->hup_pending ? EPOLLHUP : EPOLLRDHUP));
-                    } else {
+                    } else if (!c->hup_pending && !c->rdhup_pending &&
+                               !c->client_dead && !c->fd_close_pending) {
                         uint32_t want = client_rdhup_flag(c);
                         if (client_read_epoll_allowed(c)) want |= EPOLLIN;
                         if ((c->s2c.used > 0U) ||
@@ -6228,7 +6261,9 @@ static int core_worker_run(int argc, char **argv) {
     int force_next_tick = 0;
     int idle_rx_paused = 0;
     long long last_ka_try_ms = 0;
+    long long next_ka_due_ms = 0;
     long long last_emfile_log_ms = 0;
+    long long last_max_clients_log_ms = 0;
     exit_code = 0;
 
     while (!stop_requested()) {
@@ -6317,6 +6352,14 @@ static int core_worker_run(int argc, char **argv) {
                         break;
                     }
                     if (!reserve_client_slot(cfg.max_clients)) {
+                        long long now_reject_ms = now_ms();
+                        if (now_reject_ms - last_max_clients_log_ms >= 5000LL) {
+                            int active_clients =
+                                __atomic_load_n(&g_total_client_count, __ATOMIC_RELAXED);
+                            log_yellow("[SOCKS] max clients reached (%d/%d); rejecting new connections",
+                                       active_clients, cfg.max_clients);
+                            last_max_clients_log_ms = now_reject_ms;
+                        }
                         close(cfd);
                         continue;
                     }
@@ -6558,9 +6601,12 @@ static int core_worker_run(int argc, char **argv) {
             }
         }
 
+        int keepalive_due = next_ka_due_ms > 0
+            ? now_msec >= next_ka_due_ms
+            : (now_msec - uctx.last_activity_ms) >=
+                  (long long)cfg.keepalive_sec * 1000LL;
         if (!uctx.hup_seen && keepalive_can_start(&uctx, g_pending_op) &&
-            cfg.keepalive_sec > 0 &&
-            (now_msec - uctx.last_activity_ms) >= (long long)cfg.keepalive_sec * 1000LL &&
+            cfg.keepalive_sec > 0 && keepalive_due &&
             (now_msec - last_ka_try_ms) >= 1000LL) {
             int next_sec = 0;
             last_ka_try_ms = now_msec;
@@ -6568,9 +6614,21 @@ static int core_worker_run(int argc, char **argv) {
             int ka_rc = libssh2_keepalive_send(session, &next_sec);
             tls_finish_libssh2_call(&uctx, ka_rc == LIBSSH2_ERROR_EAGAIN);
             if (ka_rc == 0) {
-                uctx.last_activity_ms = now_msec;
-                if (g_log_backpressure) log_blue("SSH keepalive sent");
+                if (next_sec >= cfg.keepalive_sec) {
+                    /* The probe was actually queued/sent. */
+                    uctx.last_activity_ms = now_msec;
+                    next_ka_due_ms = 0;
+                    if (g_log_backpressure) log_blue("SSH keepalive sent");
+                } else {
+                    /* libssh2's wall-clock interval has not elapsed yet.
+                     * Retry at its exact remaining interval; do not restart
+                     * the full idle timer and accidentally double the gap. */
+                    int retry_seconds = next_sec > 0 ? next_sec : 1;
+                    next_ka_due_ms = now_msec +
+                                     (long long)retry_seconds * 1000LL;
+                }
             } else if (ka_rc == LIBSSH2_ERROR_EAGAIN) {
+                next_ka_due_ms = 0;
                 int ka_dirs = libssh2_session_block_directions(session);
                 agg_dirs |= ka_dirs;
                 set_pending_operation(NULL, PENDING_KEEPALIVE);
