@@ -48,3 +48,26 @@ progress, and 16 KiB receive-window policy.
 
 These checks complement the loopback protocol tests. They do not replace
 live OpenWrt throughput and modem-disconnect validation.
+
+## Production daemon loopback tests
+
+The workflow also launches the production `passwall-ssh-core` daemon (not just
+the libssh2 harness) against a loopback libssh server. This exercises its real
+SOCKS5 listener, epoll client lifecycle, direct-tcpip OPEN scheduler, relay
+data path, and shutdown path.
+
+- **32 concurrent SOCKS clients:** the server accepts and echoes direct-tcpip
+  channels. Sixteen clients are reset while the remaining sixteen transfer
+  payloads; the daemon is then stopped while relay channels remain active.
+- **DNS capacity reservation:** the server deliberately withholds confirmations
+  for non-DNS destinations. The test verifies that only twelve non-DNS OPENs
+  are submitted while four pipeline slots remain available, then opens port 53
+  and verifies a DNS-target channel can still carry payload.
+- **Sanitizer instrumentation:** the production daemon is built with
+  AddressSanitizer and UndefinedBehaviorSanitizer. The runtime harness checks
+  for sanitizer diagnostics; LeakSanitizer is disabled in this process-level
+  test because one scenario deliberately terminates the upstream transport.
+
+The daemon integration test uses raw TCP SSH on the runner. It does not replace
+live OpenWrt testing, real modem disconnect/reconnect testing, or runtime
+validation of the TLS transport owner on the target architecture.
