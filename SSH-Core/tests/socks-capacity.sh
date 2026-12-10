@@ -115,7 +115,7 @@ def handle(conn):
 server = socket.socket()
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 server.bind(("127.0.0.1", 3333))
-server.listen(512)
+server.listen(2048)
 while True:
     conn, _ = server.accept()
     threading.Thread(target=handle, args=(conn,), daemon=True).start()
@@ -151,6 +151,7 @@ KEEPALIVE=15
 VERIFY_TLS=0
 HOSTKEY_AUTO_PIN=1
 HOSTKEY_FILE=/tmp/passwall-ssh-core-capacity-hostkey
+MAX_CLIENTS=$MAX_CLIENTS
 ENV
 
 echo "===== START SSH-CORE (MAX_CLIENTS=$MAX_CLIENTS) ====="
