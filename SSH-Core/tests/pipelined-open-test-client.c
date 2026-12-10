@@ -157,6 +157,15 @@ static int run_reverse(unsigned int port)
         }
     }
 
+    for(i = 0; i < TEST_COUNT; i++) {
+        if(libssh2_channel_direct_tcpip_open_is_sent(requests[i])) {
+            fprintf(stderr, "CLIENT FAIL: OPEN %u reported SENT before fragmented packet completed\n", i);
+            cleanup_client(session, fd);
+            return 1;
+        }
+    }
+    fprintf(stderr, "PASS: partially sent and queued OPEN tokens report not-SENT\n");
+
     {
         LIBSSH2_DIRECT_TCPIP_OPEN *ninth = NULL;
         rc = libssh2_channel_direct_tcpip_open_start(
@@ -260,7 +269,7 @@ static int run_reverse(unsigned int port)
             return 1;
         }
     }
-    fprintf(stderr, "PASS: reversed confirmations mapped to the correct channel IDs (8/8)\n");
+    fprintf(stderr, "PASS: reversed confirmations mapped to the correct channel IDs (16/16)\n");
 
     for(i = 0; i < TEST_COUNT; i++) {
         if(channels[i]) {
