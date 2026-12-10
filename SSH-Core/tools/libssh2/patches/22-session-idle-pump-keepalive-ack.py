@@ -155,7 +155,31 @@ libssh2_keepalive_get_reply(LIBSSH2_SESSION *session, int *success)
     # Insert after the single keepalive_send function at end of this file.
     if not src.endswith(anchor):
         raise RuntimeError("keepalive_send end anchor not found")
-    src = src[:-len(anchor)] + anchor + reply_api
+    send_now_api = r'''
+/*
+ * libssh2_keepalive_send_now()
+ *
+ * Send a keepalive probe immediately. The caller is responsible for
+ * scheduling this call with a monotonic clock. Pending writes still resume
+ * from the same session-owned packet buffer; an outstanding reply prevents
+ * a second probe from being queued.
+ */
+LIBSSH2_API int
+libssh2_keepalive_send_now(LIBSSH2_SESSION *session)
+{
+    if(!session)
+        return LIBSSH2_ERROR_BAD_USE;
+    if(!session->keepalive_interval)
+        return 0;
+    if(session->keepalive_reply_pending && !session->keepalive_send_pending)
+        return LIBSSH2_ERROR_EAGAIN;
+
+    if(!session->keepalive_send_pending)
+        session->keepalive_last_sent = 0;
+    return libssh2_keepalive_send(session, NULL);
+}
+'''
+    src = src[:-len(anchor)] + anchor + reply_api + send_now_api
     path.write_text(src)
 
 
@@ -240,6 +264,8 @@ def patch_public_header(root: Path) -> None:
         "/* Consume the response to the outstanding keepalive request. */\n"
         "LIBSSH2_API int libssh2_keepalive_get_reply(LIBSSH2_SESSION *session,\n"
         "                                            int *success);\n"
+        "/* Send a keepalive immediately; schedule calls with a monotonic clock. */\n"
+        "LIBSSH2_API int libssh2_keepalive_send_now(LIBSSH2_SESSION *session);\n"
         "\n"
         "/* Process session-level SSH packets while preserving queued channel data.\n"
         " * Returns 1 when its bounded packet budget is exhausted. */\n"
