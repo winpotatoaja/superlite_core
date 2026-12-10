@@ -616,6 +616,7 @@ static void *tls_engine_thread(void *opaque)
     int read_want = 0;
 
     int rx_closed = 0;
+    int socket_hup_seen = 0;
     int fatal_error = 0;
     long long graceful_deadline_ms = 0;
     uint32_t diag_rx_burst = 0;
@@ -739,8 +740,20 @@ static void *tls_engine_thread(void *opaque)
                 socket_events |= POLLIN;
         }
 
+        /*
+         * poll() reports POLLERR/POLLHUP even when events == 0. Do not keep
+         * the socket in the poll set when there is no work to do, or after a
+         * known HUP while the RX ring is full. The owner signals worker_event_fd
+         * whenever it drains RX space, at which point socket polling resumes.
+         */
+        int socket_wait_fd = engine->socket_fd;
+        if (socket_events == 0 ||
+            (socket_hup_seen && !rx_closed &&
+             ring_free(&engine->tls_to_ssh) == 0))
+            socket_wait_fd = -1;
+
         struct pollfd pfds[2] = {
-            { .fd = engine->socket_fd, .events = socket_events },
+            { .fd = socket_wait_fd, .events = socket_events },
             { .fd = engine->worker_event_fd, .events = POLLIN }
         };
 #ifdef TLS_ENGINE_DIAGNOSTICS
@@ -794,21 +807,41 @@ static void *tls_engine_thread(void *opaque)
             fatal_error = EBADF;
             break;
         }
-        if (pfds[0].revents & POLLERR) {
-            if (!(pfds[0].revents & (POLLIN | POLLHUP))) {
+        if (pfds[0].revents & POLLHUP) {
+            socket_hup_seen = 1;
+            if (rx_closed) {
                 int socket_error = 0;
                 socklen_t error_length = sizeof(socket_error);
-                if (getsockopt(engine->socket_fd, SOL_SOCKET, SO_ERROR,
+                if ((pfds[0].revents & POLLERR) &&
+                    getsockopt(engine->socket_fd, SOL_SOCKET, SO_ERROR,
                                &socket_error, &error_length) < 0)
                     socket_error = errno;
-                fatal_error = socket_error ? socket_error : EIO;
+                __atomic_store_n(&engine->tx_terminal_error,
+                                 socket_error ? socket_error : EPIPE,
+                                 __ATOMIC_RELEASE);
                 break;
             }
+            /* Backpressure is temporary: keep buffered plaintext intact and
+             * sleep on worker_event_fd until the owner frees RX capacity. */
+            if (ring_free(&engine->tls_to_ssh) == 0)
+                continue;
+        }
+        if ((pfds[0].revents & POLLERR) &&
+            !(pfds[0].revents & (POLLIN | POLLHUP))) {
+            int socket_error = 0;
+            socklen_t error_length = sizeof(socket_error);
+            if (getsockopt(engine->socket_fd, SOL_SOCKET, SO_ERROR,
+                           &socket_error, &error_length) < 0)
+                socket_error = errno;
+            fatal_error = socket_error ? socket_error : EIO;
+            break;
         }
 
         /* Pinned SSL_write must complete before another SSL operation. */
         if (write_pending) {
-            if (pfds[0].revents & write_want) {
+            int write_ready = (pfds[0].revents & write_want) != 0 ||
+                ((pfds[0].revents & POLLHUP) && (write_want & POLLIN));
+            if (write_ready) {
 #ifdef TLS_ENGINE_DIAGNOSTICS
                 int before = ring_used(&engine->ssh_to_tls);
 #endif
@@ -828,13 +861,22 @@ static void *tls_engine_thread(void *opaque)
                     stat_write_want_write++;
 #endif
                 if (rc < 0) break;
+                if (socket_hup_seen && write_pending) {
+                    fatal_error = EPIPE;
+                    break;
+                }
+            } else if (socket_hup_seen) {
+                fatal_error = EPIPE;
+                break;
             }
             continue;
         }
 
         /* Pinned SSL_read must likewise complete before another SSL operation. */
         if (read_pending) {
-            if (pfds[0].revents & read_want) {
+            int read_ready = (pfds[0].revents & read_want) != 0 ||
+                ((pfds[0].revents & POLLHUP) && (read_want & POLLIN));
+            if (read_ready) {
 #ifdef TLS_ENGINE_DIAGNOSTICS
                 int before = ring_used(&engine->tls_to_ssh);
 #endif
@@ -851,7 +893,21 @@ static void *tls_engine_thread(void *opaque)
                     stat_read_want_write++;
 #endif
                 if (rc < 0) break;
-                if (rc == 2) rx_closed = 1;
+                if (rc == 2) {
+                    rx_closed = 1;
+                    if (socket_hup_seen) {
+                        __atomic_store_n(&engine->tx_terminal_error, EPIPE,
+                                         __ATOMIC_RELEASE);
+                        break;
+                    }
+                }
+                if (socket_hup_seen && read_pending) {
+                    fatal_error = EPIPE;
+                    break;
+                }
+            } else if (socket_hup_seen) {
+                fatal_error = EPIPE;
+                break;
             }
             continue;
         }
@@ -905,7 +961,20 @@ static void *tls_engine_thread(void *opaque)
                 stat_read_want_write++;
 #endif
             if (rc < 0) break;
-            if (rc == 2) rx_closed = 1;
+            if (rc == 2) {
+                rx_closed = 1;
+                if (socket_hup_seen) {
+                    __atomic_store_n(&engine->tx_terminal_error, EPIPE,
+                                     __ATOMIC_RELEASE);
+                    break;
+                }
+            }
+            if (socket_hup_seen && rc == 0) {
+                /* HUP is level-triggered; WANT_READ cannot make progress once
+                 * the peer has closed its TCP send side. */
+                fatal_error = EPIPE;
+                break;
+            }
             if (rc > 0 || rc == 2 || read_pending) continue;
         }
 
