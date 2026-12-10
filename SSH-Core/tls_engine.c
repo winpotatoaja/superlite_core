@@ -21,6 +21,8 @@
 #include <unistd.h>
 
 #define TLS_ENGINE_IO_CHUNK 16384U
+/* Bound consecutive successful TLS reads before giving a ready TX queue a turn. */
+#define TLS_ENGINE_RX_BURST_MAX 4U
 #define TLS_ENGINE_STACK_SIZE (512U * 1024U)
 #define TLS_ENGINE_DEFAULT_TIMEOUT_MS 15000
 #define TLS_ENGINE_DEFAULT_SHUTDOWN_MS 2500
@@ -93,6 +95,27 @@ static int ring_free(const spsc_rb_t *q)
 {
     int used = ring_used(q);
     return used >= (int)q->capacity ? 0 : (int)q->capacity - used;
+}
+
+/* Nonblocking readiness probe used after an RX burst; never waits for TX. */
+static int tls_socket_writable_now(int fd)
+{
+    struct pollfd pfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+    int rc;
+    do {
+        rc = poll(&pfd, 1U, 0);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0)
+        return -1;
+    if (rc == 0)
+        return 0;
+    if (pfd.revents & POLLNVAL) {
+        errno = EBADF;
+        return -1;
+    }
+    if (pfd.revents & (POLLERR | POLLHUP))
+        return 0;
+    return (pfd.revents & POLLOUT) != 0;
 }
 
 static int tls_diag_active(const tls_engine_t *engine)
@@ -477,13 +500,16 @@ static int engine_try_read_measured(tls_engine_t *engine, SSL *ssl,
             tls_diag_add(&engine->diagnostics.rx_want_read, 1U);
         if (*pending && *want_events == POLLOUT)
             tls_diag_add(&engine->diagnostics.rx_want_write, 1U);
-        if (rc > 0 && transferred > 0) {
+    }
+    if (rc > 0 && transferred > 0) {
+        if (*rx_burst < UINT32_MAX)
+            (*rx_burst)++;
+        *tx_burst = 0;
+        if (enabled) {
             tls_diag_add(&engine->diagnostics.rx_completed, 1U);
             tls_diag_add(&engine->diagnostics.rx_bytes,
                          transferred > UINT32_MAX ? UINT32_MAX :
                                                    (uint32_t)transferred);
-            (*rx_burst)++;
-            *tx_burst = 0;
             tls_diag_max(&engine->diagnostics.rx_burst_max, *rx_burst);
         }
     }
@@ -514,13 +540,16 @@ static int engine_try_write_measured(tls_engine_t *engine, SSL *ssl,
             tls_diag_add(&engine->diagnostics.tx_want_read, 1U);
         if (*pending && *want_events == POLLOUT)
             tls_diag_add(&engine->diagnostics.tx_want_write, 1U);
-        if (rc > 0 && transferred > 0) {
+    }
+    if (rc > 0 && transferred > 0) {
+        if (*tx_burst < UINT32_MAX)
+            (*tx_burst)++;
+        *rx_burst = 0;
+        if (enabled) {
             tls_diag_add(&engine->diagnostics.tx_completed, 1U);
             tls_diag_add(&engine->diagnostics.tx_bytes,
                          transferred > UINT32_MAX ? UINT32_MAX :
                                                    (uint32_t)transferred);
-            (*tx_burst)++;
-            *rx_burst = 0;
             tls_diag_max(&engine->diagnostics.tx_burst_max, *tx_burst);
         }
     }
@@ -642,8 +671,41 @@ static void *tls_engine_thread(void *opaque)
          * - A WANT_READ/WANT_WRITE operation is pinned and must be retried
          *   with the same arguments before any other SSL operation.
          * - With no pinned operation, decrypted RX data is serviced before
-         *   starting another TX write.
+         *   starting another TX write, but only for a bounded burst when TX
+         *   is queued and the socket can accept it.
          */
+        if (!write_pending && !read_pending &&
+            ring_used(&engine->ssh_to_tls) > 0 &&
+            diag_rx_burst >= TLS_ENGINE_RX_BURST_MAX) {
+            int writable = tls_socket_writable_now(engine->socket_fd);
+            if (writable < 0) {
+                fatal_error = errno ? errno : EIO;
+                break;
+            }
+            if (writable) {
+#ifdef TLS_ENGINE_DIAGNOSTICS
+                int before = ring_used(&engine->ssh_to_tls);
+#endif
+                int rc = engine_try_write_measured(
+                    engine, ssl, &write_pending, &write_ticket,
+                    &write_length, &write_want, &fatal_error,
+                    &diag_rx_burst, &diag_tx_burst, 0);
+#ifdef TLS_ENGINE_DIAGNOSTICS
+                stat_write_calls++;
+                if (rc > 0)
+                    stat_write_bytes += (uint64_t)(before -
+                        ring_used(&engine->ssh_to_tls));
+                if (write_pending && write_want == POLLIN)
+                    stat_write_want_read++;
+                if (write_pending && write_want == POLLOUT)
+                    stat_write_want_write++;
+#endif
+                if (rc < 0) break;
+                if (rc > 0 || write_pending)
+                    continue;
+            }
+        }
+
         if (!write_pending && !read_pending && !rx_closed &&
             SSL_pending(ssl) > 0 && ring_free(&engine->tls_to_ssh) > 0) {
 #ifdef TLS_ENGINE_DIAGNOSTICS
@@ -794,9 +856,36 @@ static void *tls_engine_thread(void *opaque)
             continue;
         }
 
+        /* Once the RX burst budget is spent, service a ready TX before RX. */
+        if (ring_used(&engine->ssh_to_tls) > 0 &&
+            diag_rx_burst >= TLS_ENGINE_RX_BURST_MAX &&
+            (pfds[0].revents & POLLOUT) &&
+            !(pfds[0].revents & (POLLERR | POLLHUP))) {
+#ifdef TLS_ENGINE_DIAGNOSTICS
+            int before = ring_used(&engine->ssh_to_tls);
+#endif
+            int rc = engine_try_write_measured(
+                engine, ssl, &write_pending, &write_ticket, &write_length,
+                &write_want, &fatal_error, &diag_rx_burst, &diag_tx_burst,
+                (pfds[0].revents & POLLIN) != 0);
+#ifdef TLS_ENGINE_DIAGNOSTICS
+            stat_write_calls++;
+            if (rc > 0)
+                stat_write_bytes += (uint64_t)(before -
+                    ring_used(&engine->ssh_to_tls));
+            if (write_pending && write_want == POLLIN)
+                stat_write_want_read++;
+            if (write_pending && write_want == POLLOUT)
+                stat_write_want_write++;
+#endif
+            if (rc < 0) break;
+            if (rc > 0 || write_pending)
+                continue;
+        }
+
         /*
-         * No operation is pinned. Prefer inbound data when both socket
-         * directions are ready; service one read before starting another write.
+         * No operation is pinned. RX remains available while TX is not
+         * writable, but a ready TX gets priority after the bounded RX burst.
          */
         if (!rx_closed && ring_free(&engine->tls_to_ssh) > 0 &&
             (pfds[0].revents & (POLLIN | POLLHUP))) {
