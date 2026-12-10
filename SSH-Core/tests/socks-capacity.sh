@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -eu
+set -euo pipefail
 
 MAX_CLIENTS="${MAX_CLIENTS:-256}"
 RUN_DIR="${RUNNER_TEMP:-/tmp}"
@@ -16,50 +16,68 @@ if [ "$MAX_CLIENTS" -lt 1 ] || [ "$MAX_CLIENTS" -gt 256 ]; then
   echo "MAX_CLIENTS must be between 1 and 256"; exit 2
 fi
 
-cat > "$RUN_DIR/libssh2_diag_stub.c" <<'EOF'
-#include <string.h>
-#include "libssh2_diag.h"
+LIBSSH2_VERSION="1.11.1"
+LIBSSH2_SHA256="9954cb54c4f548198a7cbebad248bdc87dd64bd26185708a294b2b50771e3769"
+LIBSSH2_ARCHIVE="$RUN_DIR/libssh2-$LIBSSH2_VERSION.tar.xz"
+LIBSSH2_SRC="$RUN_DIR/libssh2-$LIBSSH2_VERSION"
+LIBSSH2_BUILD="$RUN_DIR/libssh2-build"
+LIBSSH2_PREFIX="$RUN_DIR/libssh2-install"
 
-void libssh2_session_set_chacha_workers(LIBSSH2_SESSION *session,
-                                        unsigned int workers)
-{
-    (void)session;
-    (void)workers;
-}
+echo "===== DOWNLOAD PINNED LIBSSH2 $LIBSSH2_VERSION ====="
+curl -fL --retry 3 --connect-timeout 20 --max-time 300 \
+  "https://www.libssh2.org/download/libssh2-$LIBSSH2_VERSION.tar.xz" \
+  -o "$LIBSSH2_ARCHIVE"
+printf '%s  %s\n' "$LIBSSH2_SHA256" "$LIBSSH2_ARCHIVE" | sha256sum -c -
+tar -xJf "$LIBSSH2_ARCHIVE" -C "$RUN_DIR"
+test -d "$LIBSSH2_SRC"
 
-int libssh2_session_set_chacha_threshold(LIBSSH2_SESSION *session,
-                                         unsigned int threshold_bytes)
-{
-    (void)session;
-    (void)threshold_bytes;
-    return 0;
-}
+echo "===== APPLY THE SAME LIBSSH2 PATCH SET AS PRODUCTION ====="
+sh SSH-Core/tools/prepare-libssh2.sh "$LIBSSH2_SRC"
 
-void libssh2_session_diag_timing_enable(LIBSSH2_SESSION *session,
-                                        int enabled)
-{
-    (void)session;
-    (void)enabled;
-}
+echo "===== BUILD PATCHED LIBSSH2 SHARED LIBRARY ====="
+cmake -S "$LIBSSH2_SRC" -B "$LIBSSH2_BUILD" \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$LIBSSH2_PREFIX" \
+  -DCMAKE_INSTALL_LIBDIR=lib \
+  -DBUILD_SHARED_LIBS=ON \
+  -DBUILD_STATIC_LIBS=OFF \
+  -DCRYPTO_BACKEND=OpenSSL \
+  -DENABLE_ZLIB_COMPRESSION=ON \
+  -DLIBSSH2_NO_DEPRECATED=OFF \
+  2>&1 | tee "$RUN_DIR/libssh2-cmake-configure.log"
+cmake --build "$LIBSSH2_BUILD" --parallel 2 \
+  2>&1 | tee "$RUN_DIR/libssh2-build.log"
+cmake --install "$LIBSSH2_BUILD"
 
-int libssh2_session_diag_timing_snapshot(LIBSSH2_SESSION *session,
-                                         LIBSSH2_DIAG_TIMING *timing,
-                                         int reset)
-{
-    (void)session;
-    (void)reset;
-    if (timing) memset(timing, 0, sizeof(*timing));
-    return 0;
-}
-EOF
+LIBSSH2_LIB="$LIBSSH2_PREFIX/lib/libssh2.so.1.0.1"
+LIBSSH2_LIBDIR="$LIBSSH2_PREFIX/lib"
+test -s "$LIBSSH2_LIB"
+test -e "$LIBSSH2_LIBDIR/libssh2.so.1"
+for symbol in \
+  libssh2_session_pump \
+  libssh2_keepalive_send_now \
+  libssh2_keepalive_get_reply \
+  libssh2_session_diag_timing_enable \
+  libssh2_session_diag_timing_snapshot \
+  libssh2_session_set_chacha_workers \
+  libssh2_session_set_chacha_threshold; do
+  nm -D --defined-only "$LIBSSH2_LIB" | grep -F "$symbol" >/dev/null
+  echo "PASS: patched libssh2 exports $symbol"
+done
 
-echo "===== BUILD SSH-CORE ====="
-cc -O2 -std=gnu11 -pthread -Wall -Wextra -I SSH-Core -o "$CORE_BIN" \
+echo "===== BUILD SSH-CORE AGAINST PATCHED LIBSSH2 ====="
+cc -O2 -std=gnu11 -pthread -Wall -Wextra \
+  -Werror=implicit-function-declaration \
+  -I"$LIBSSH2_PREFIX/include" -I SSH-Core \
+  -o "$CORE_BIN" \
   SSH-Core/ssh-core.c SSH-Core/tls_engine.c SSH-Core/io_worker_pool.c \
   SSH-Core/client_lifetime.c SSH-Core/io_worker_completion_tracker.c \
-  "$RUN_DIR/libssh2_diag_stub.c" \
-  $(pkg-config --cflags --libs libssh2 openssl) -lz
-"$CORE_BIN" --help
+  -L"$LIBSSH2_LIBDIR" -Wl,-rpath,"$LIBSSH2_LIBDIR" \
+  -lssh2 -lssl -lcrypto -lz
+LD_LIBRARY_PATH="$LIBSSH2_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+  "$CORE_BIN" --help
+ldd "$CORE_BIN" | tee "$RUN_DIR/core-ldd.log"
+grep -F "$LIBSSH2_LIBDIR" "$RUN_DIR/core-ldd.log"
 
 echo "===== PREPARE LOCAL SSH SERVER ====="
 if ! id coretest >/dev/null 2>&1; then
