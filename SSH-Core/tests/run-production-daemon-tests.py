@@ -91,7 +91,7 @@ def start_daemon(daemon_bin, ssh_port, socks_port, log_path, temp_dir):
             "-log-backpressure", "1",
             "-log", log_path,
         ],
-        stdout=open(os.path.join(temp_dir, "daemon-stdout.log"), "w"),
+        stdout=open(log_path + ".stdout", "w"),
         stderr=subprocess.STDOUT,
         env=env,
     )
@@ -147,8 +147,9 @@ def wait_daemon_exit(process, log_path, timeout=10.0):
 
 
 def check_sanitizer_log(path):
-    content = file_text(path)
-    forbidden = ("ERROR: AddressSanitizer", "runtime error:", "LeakSanitizer:")
+    content = file_text(path) + "\n" + file_text(path + ".stdout")
+    forbidden = ("ERROR: AddressSanitizer", "AddressSanitizer:DEADLYSIGNAL",
+                 "runtime error:", "UndefinedBehaviorSanitizer:", "LeakSanitizer:")
     for marker in forbidden:
         if marker in content:
             raise RuntimeError("sanitizer finding " + marker + ":\n" + content[-8000:])
@@ -197,7 +198,11 @@ def phase_echo(server_bin, daemon_bin, hostkey, work_dir):
         # Leave live channels present while requesting daemon shutdown. The
         # server socket remains up so the normal disconnect path is exercised.
         daemon.send_signal(signal.SIGTERM)
-        wait_daemon_exit(daemon, daemon_log)
+        shutdown_rc = wait_daemon_exit(daemon, daemon_log)
+        if shutdown_rc != 0:
+            raise RuntimeError("graceful SSH-Core shutdown returned " + str(shutdown_rc) +
+                               "\\n" + file_text(daemon_log) +
+                               "\\n" + file_text(daemon_log + ".stdout"))
         daemon = None
         for sock in sockets[16:]:
             try:
@@ -281,7 +286,11 @@ def phase_dns_reserve(server_bin, daemon_bin, hostkey, work_dir):
         server.kill()
         server.wait(timeout=3)
         daemon.send_signal(signal.SIGTERM)
-        wait_daemon_exit(daemon, daemon_log, timeout=10.0)
+        shutdown_rc = wait_daemon_exit(daemon, daemon_log, timeout=10.0)
+        if shutdown_rc < 0:
+            raise RuntimeError("SSH-Core was terminated by signal " + str(-shutdown_rc) +
+                               "\\n" + file_text(daemon_log) +
+                               "\\n" + file_text(daemon_log + ".stdout"))
         daemon = None
         check_sanitizer_log(daemon_log)
     finally:
