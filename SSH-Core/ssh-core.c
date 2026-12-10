@@ -70,7 +70,7 @@ static __thread int g_tcp_dial_debug = 1;
 #define SOCKS_HS_TIMEOUT_SEC   15
 #define SSH_OPEN_SOFT_TO_MS    15000
 #define SSH_OPEN_HARD_TO_MS    30000
-/* Exceeds TCP_USER_TIMEOUT (30s); queued channel cleanup has no deadline. */
+/* Bound a channel CLOSE that the peer never acknowledges. */
 #define SSH_CHANNEL_CLEANUP_TIMEOUT_MS 35000
 #define SHUTDOWN_IO_TIMEOUT_MS 2500
 #define UPSTREAM_DRAIN_TIMEOUT_MS 15000
@@ -5467,7 +5467,6 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
             int rc = libssh2_channel_free(c->channel);
             tls_finish_libssh2_call(u, rc == LIBSSH2_ERROR_EAGAIN);
             if (rc == LIBSSH2_ERROR_EAGAIN) {
-                int dirs = libssh2_session_block_directions(session);
                 /* Inbound-only CLOSE waits are non-serial, not unbounded.
                  * Keep the same deadline used for outbound cleanup retries. */
                 set_client_cleanup_deadline(c);
