@@ -1,13 +1,6 @@
 name: Build SSH-Core - OpenWrt 24 mipsel_24kc + OpenWrt 25 x86_64
 
-on:
-  workflow_dispatch:
-    inputs:
-      source_ref:
-        description: "Branch containing the SSH-Core source to build"
-        required: true
-        type: string
-        default: fix/slow-dns-audit
+on: [workflow_dispatch]
 
 permissions:
   contents: read
@@ -51,14 +44,14 @@ jobs:
       EXPECTED_ELF_CLASS: ${{ matrix.expected_elf_class }}
       EXPECTED_ELF_DATA: ${{ matrix.expected_elf_data }}
       EXPECTED_ELF_MACHINE: ${{ matrix.expected_elf_machine }}
-      SOURCE_REF: ${{ inputs.source_ref }}
+      SOURCE_REF: fix/slow-dns-audit
       CORE_PACKAGE_VERSION: "1.0.1-r5"
 
     steps:
       - name: Checkout requested SSH-Core source branch
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref }}
+          ref: fix/slow-dns-audit
           fetch-depth: 1
 
       - name: Validate SSH-Core source and package release
