@@ -1,5 +1,4 @@
 #!/bin/sh
-# Validate SlowDNS settings from the selected unified profile in passwall-ssh.
 
 UCI_PACKAGE="passwall-ssh"
 UCI_SECTION=""
