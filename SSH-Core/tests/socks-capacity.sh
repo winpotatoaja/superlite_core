@@ -270,5 +270,11 @@ finally:
             pass
 PY
 
+if ! grep -Fq "max clients reached ($MAX_CLIENTS/$MAX_CLIENTS); rejecting new connections" "$CORE_LOG" "$CORE_STDOUT" 2>/dev/null; then
+  echo "FAIL: SSH-Core did not log the expected capacity rejection"
+  exit 1
+fi
+echo "PASS: SSH-Core logged the capacity rejection at $MAX_CLIENTS/$MAX_CLIENTS"
+
 echo "===== CORE LOG ====="
 cat "$CORE_LOG" 2>/dev/null || cat "$CORE_STDOUT"
