@@ -1,6 +1,4 @@
 #!/bin/sh
-# Passwall-SSH SlowDNS backend.
-# SlowDNS (DNSTT) client -> local SSH SOCKS -> badvpn-tun2socks.
 
 UCI_PACKAGE="passwall-ssh"
 UCI_SECTION="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
