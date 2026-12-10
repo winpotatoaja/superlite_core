@@ -35,7 +35,7 @@ local function write_file(path, data)
 end
 
 -- ==========================================
--- HELPER: OS & ARCHITECTURE DETECTION
+--    HELPER: OS & ARCHITECTURE DETECTION
 -- ==========================================
 local function get_system_info()
     local sys = require "luci.sys"
