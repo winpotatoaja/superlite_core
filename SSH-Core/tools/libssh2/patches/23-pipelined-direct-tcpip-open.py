@@ -230,7 +230,8 @@ libssh2_channel_direct_tcpip_open_start(
     shost_len = strlen(shost);
     channel_type_len = sizeof("direct-tcpip") - 1U;
     if(host_len > UINT32_MAX || shost_len > UINT32_MAX ||
-       host_len + shost_len > SIZE_MAX - 16U)
+       host_len > SIZE_MAX - 16U ||
+       shost_len > SIZE_MAX - 16U - host_len)
         return LIBSSH2_ERROR_INVAL;
 
     request = LIBSSH2_CALLOC(session, sizeof(*request));
