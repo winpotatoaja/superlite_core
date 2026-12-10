@@ -101,7 +101,7 @@ def patch(root: Path) -> None:
         "PASSWALL_DIRECT_TCPIP_WINDOW_SIZE,",
     )
     source = replace_once(source, direct_old, direct_new,
-                          "set only the direct-tcpip initial receive window to 1 KiB")
+                          "set only the direct-tcpip initial receive window to 16 KiB")
 
     direct_function = extract_function(source, DIRECT_SIG)
     streamlocal_function = extract_function(source, STREAMLOCAL_SIG)
@@ -118,9 +118,9 @@ def patch(root: Path) -> None:
 
     path.write_text(source)
     (root / MARKER).write_text(
-        "libssh2 1.11.1 Passwall r61 direct-tcpip initial receive window 1 KiB\n"
+        "libssh2 1.11.1 Passwall direct-tcpip initial receive window 16 KiB\n"
     )
-    print("PASS: r61 limits only direct-tcpip initial receive window to 1 KiB; "
+    print("PASS: limits only direct-tcpip initial receive window to 16 KiB; "
           "other channel types and 32 KiB packet size keep upstream defaults")
 
 if __name__ == "__main__":
