@@ -8,11 +8,6 @@ on:
         required: true
         default: "47519948999"
         type: string
-  push:
-    branches:
-      - main
-    paths:
-      - ".github/workflows/assemble-badvpn-socks5-udp-core.yml"
 
 permissions:
   actions: read

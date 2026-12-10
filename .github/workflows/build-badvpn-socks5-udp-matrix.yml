@@ -2,11 +2,6 @@ name: Build BadVPN SOCKS5 UDP OpenWrt runtime matrix
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - main
-    paths:
-      - "package/badvpn/**"
 
 permissions:
   contents: write
