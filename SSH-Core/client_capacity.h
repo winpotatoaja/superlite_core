@@ -78,4 +78,21 @@ static inline uint32_t ssh_core_client_capacity_from_resources(
     return (uint32_t)ram_clients;
 }
 
+/*
+ * Convert the kernel sysinfo result into the default capacity. Keeping the
+ * validation here makes the exact production fallback path testable without
+ * depending on whether a test host can force sysinfo() itself to fail.
+ */
+static inline uint32_t ssh_core_client_capacity_from_sysinfo(
+    int sysinfo_result, uint64_t totalram, uint64_t mem_unit,
+    uint64_t nofile_soft_limit) {
+    if (sysinfo_result != 0 || totalram == 0U || mem_unit == 0U ||
+        totalram > UINT64_MAX / mem_unit) {
+        return ssh_core_client_capacity_fallback(nofile_soft_limit);
+    }
+
+    return ssh_core_client_capacity_from_resources(
+        totalram * mem_unit, nofile_soft_limit);
+}
+
 #endif

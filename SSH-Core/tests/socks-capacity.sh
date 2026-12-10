@@ -305,5 +305,56 @@ if grep -Fq "max clients reached" "$CORE_LOG" "$CORE_STDOUT" 2>/dev/null; then
 fi
 echo "PASS: capacity rejection remains silent in SSH-Core logs"
 
+echo "===== VERIFY RUNTIME AUTO-DETECTION (NO MAX_CLIENTS OVERRIDE) ====="
+AUTO_EXPECTED="$("$RUN_DIR/client-capacity-test" --host-expected)"
+case "$AUTO_EXPECTED" in
+  ''|*[!0-9]*) echo "Invalid host auto-detection expectation: $AUTO_EXPECTED"; exit 2 ;;
+esac
+kill "$CORE_PID"
+wait "$CORE_PID" 2>/dev/null || true
+CORE_PID=""
+cat > "$RUN_DIR/core-auto.env" <<ENV
+TRANSPORT=SSH
+HOST=127.0.0.1
+HOST_PORT=2222
+USERNAME=coretest
+PASSWORD=$TEST_PASSWORD
+SOCKS_ADDR=127.0.0.1:1080
+KEEPALIVE=15
+VERIFY_TLS=0
+HOSTKEY_AUTO_PIN=1
+HOSTKEY_FILE=/tmp/passwall-ssh-core-capacity-hostkey
+ENV
+if grep -q '^MAX_CLIENTS=' "$RUN_DIR/core-auto.env"; then
+  echo "FAIL: auto-detection environment unexpectedly contains MAX_CLIENTS"
+  exit 1
+fi
+: > "$CORE_LOG"
+: > "$CORE_STDOUT"
+"$CORE_BIN" -env "$RUN_DIR/core-auto.env" -log "$CORE_LOG" \
+  > "$CORE_STDOUT" 2>&1 &
+CORE_PID=$!
+for i in $(seq 1 60); do
+  if grep -q 'SOCKS5 Listening' "$CORE_LOG" "$CORE_STDOUT" 2>/dev/null; then break; fi
+  if ! kill -0 "$CORE_PID" 2>/dev/null; then
+    cat "$CORE_LOG" "$CORE_STDOUT" 2>/dev/null || true
+    echo "FAIL: SSH-Core auto-detection startup exited early"
+    exit 1
+  fi
+  sleep 1
+done
+if ! grep -q 'SOCKS5 Listening' "$CORE_LOG" "$CORE_STDOUT" 2>/dev/null; then
+  cat "$CORE_LOG" "$CORE_STDOUT" 2>/dev/null || true
+  echo "FAIL: SSH-Core auto-detection startup did not open SOCKS"
+  exit 1
+fi
+if ! grep -Fq "SOCKS client capacity: $AUTO_EXPECTED" "$CORE_LOG" "$CORE_STDOUT" 2>/dev/null; then
+  cat "$CORE_LOG" "$CORE_STDOUT" 2>/dev/null || true
+  echo "FAIL: runtime auto-detected capacity did not match sysinfo/RLIMIT_NOFILE"
+  echo "EXPECTED_AUTO_CAPACITY=$AUTO_EXPECTED"
+  exit 1
+fi
+echo "PASS: runtime auto-detection selected $AUTO_EXPECTED clients without MAX_CLIENTS or -max-clients"
+
 echo "===== CORE LOG ====="
 cat "$CORE_LOG" 2>/dev/null || cat "$CORE_STDOUT"

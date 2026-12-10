@@ -1255,19 +1255,17 @@ static int detect_fd_client_limit(void) {
 /* The RAM-derived limit budgets 30% of MemTotal for the two relay rings. */
 static int detect_default_max_clients(void) {
     struct sysinfo memory;
-    uint64_t total_ram_bytes;
     uint64_t nofile_soft_limit = current_nofile_soft_limit();
+    int sysinfo_result = sysinfo(&memory);
 
-    if (sysinfo(&memory) < 0 || memory.totalram == 0UL ||
-        memory.mem_unit == 0U ||
-        (uint64_t)memory.totalram >
-            UINT64_MAX / (uint64_t)memory.mem_unit) {
-        return (int)ssh_core_client_capacity_fallback(nofile_soft_limit);
+    if (sysinfo_result < 0) {
+        return (int)ssh_core_client_capacity_from_sysinfo(
+            sysinfo_result, 0U, 0U, nofile_soft_limit);
     }
 
-    total_ram_bytes = (uint64_t)memory.totalram * (uint64_t)memory.mem_unit;
-    return (int)ssh_core_client_capacity_from_resources(
-        total_ram_bytes, nofile_soft_limit);
+    return (int)ssh_core_client_capacity_from_sysinfo(
+        0, (uint64_t)memory.totalram, (uint64_t)memory.mem_unit,
+        nofile_soft_limit);
 }
 
 static int parse_strict_dec_size(const char *s, size_t *out, size_t max_val) {
