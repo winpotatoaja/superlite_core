@@ -239,7 +239,7 @@ libssh2_session_pump(LIBSSH2_SESSION *session)
         }
         if(rc < 0)
             return _libssh2_error(session, rc, "session packet pump");
-        return 0;
+        return packets > 0U ? 1 : 0;
     }
 
     return 1;
