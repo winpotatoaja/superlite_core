@@ -1,4 +1,5 @@
 #!/bin/sh
+#update
 set -eu
 
 UCI_PACKAGE="passwall-ssh"
