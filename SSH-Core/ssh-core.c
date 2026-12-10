@@ -6812,9 +6812,9 @@ static int core_worker_run(int argc, char **argv) {
                 start_closing_client(epfd,c);
             } else if (c->state == ST_SSH_OPENING && c->open_started_ms > 0) {
                 long long elapsed = now_msec - c->open_started_ms;
-                if (c != g_opening_client) {
-                    /* A request still queued behind another OPEN cannot be
-                     * allowed to hold a local SOCKS socket indefinitely. */
+                if (!c->open_request && c->open_queued) {
+                    /* Only requests which have not entered libssh2 use the
+                     * shorter local queue timeout. */
                     if (elapsed >= SSH_OPEN_SOFT_TO_MS && !c->abort_on_open &&
                         !c->close_after_ctrl && c->fd >= 0) {
                         if (g_log_backpressure) {
@@ -6827,16 +6827,13 @@ static int core_worker_run(int argc, char **argv) {
                         c->open_started_ms = 0;
                         send_socks_err_and_close(epfd, c, 0x04);
                     }
-                } else if (!uctx.hup_seen && elapsed >= SSH_OPEN_HARD_TO_MS) {
+                } else if (c->open_request &&
+                           !uctx.hup_seen &&
+                           elapsed >= SSH_OPEN_HARD_TO_MS) {
                     /*
-                     * libssh2 serializes CHANNEL_OPEN on this session. Even
-                     * after the OPEN packet was fully sent, the outstanding
-                     * request still owns the session's open state until its
-                     * confirmation/failure arrives. We cannot clear
-                     * g_opening_client and safely start another OPEN here:
-                     * a late reply would otherwise be matched to the wrong
-                     * operation. Recover the session at the hard deadline
-                     * instead of resetting this timer and retrying forever.
+                     * A sent OPEN still owns a request token until its matching
+                     * reply arrives. Restart the session at the hard deadline;
+                     * do not discard the token or reuse its local channel ID.
                      */
                     if (g_log_backpressure) {
                         log_yellow("[SSH OPEN] hard timeout after %lld ms; restarting SSH session (client=%llu; target=%s:%u)",
@@ -6847,9 +6844,6 @@ static int core_worker_run(int argc, char **argv) {
                     exit_code = 1;
                     request_stop();
                     break;
-                } else if (elapsed >= SSH_OPEN_SOFT_TO_MS && !c->abort_on_open && !c->close_after_ctrl && c->fd >= 0) {
-                    c->abort_on_open = 1;
-                    send_socks_err_and_close(epfd, c, 0x04);
                 }
             }
         }
