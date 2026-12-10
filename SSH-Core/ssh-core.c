@@ -4552,7 +4552,8 @@ static void record_eagain(LIBSSH2_SESSION *session, upstream_ctx_t *u,
 static int finish_open_channel(int epfd, client_conn_t *c, LIBSSH2_CHANNEL *ch) {
     long long open_elapsed_ms = c->open_started_ms > 0
         ? now_ms() - c->open_started_ms : 0;
-    if (open_elapsed_ms >= 1000) {
+    if (!c->abort_on_open && !c->abort_on_pending &&
+        open_elapsed_ms >= 1000 && g_log_backpressure) {
         log_yellow("[SSH OPEN] completed after %lld ms (client=%llu; target=%s:%u)",
                    open_elapsed_ms, (unsigned long long)c->client_id,
                    c->target_host, (unsigned)c->target_port);
@@ -6632,33 +6633,35 @@ static int core_worker_run(int argc, char **argv) {
                      * allowed to hold a local SOCKS socket indefinitely. */
                     if (elapsed >= SSH_OPEN_SOFT_TO_MS && !c->abort_on_open &&
                         !c->close_after_ctrl && c->fd >= 0) {
-                        log_yellow("[SSH OPEN] queued request timed out after %lld ms (client=%llu; target=%s:%u)",
-                                   elapsed, (unsigned long long)c->client_id,
-                                   c->target_host, (unsigned)c->target_port);
+                        if (g_log_backpressure) {
+                            log_yellow("[SSH OPEN] queued request timed out after %lld ms (client=%llu; target=%s:%u)",
+                                       elapsed, (unsigned long long)c->client_id,
+                                       c->target_host, (unsigned)c->target_port);
+                        }
                         c->abort_on_open = 1;
                         c->open_started_ms = 0;
                         send_socks_err_and_close(epfd, c, 0x04);
                     }
                 } else if (!uctx.hup_seen && elapsed >= SSH_OPEN_HARD_TO_MS) {
-                    if (g_pending_op == PENDING_OPEN && g_pending_client == c) {
-                        /* A partially-sent libssh2 OPEN is still pinned to
-                         * the transport callback. Only this socket-level
-                         * failure can justify the legacy session fallback. */
-                        write_marker(NEED_RESTART_FILE, "channel open transport write timeout");
-                        exit_code = 1;
-                        request_stop();
-                        break;
+                    /*
+                     * libssh2 serializes CHANNEL_OPEN on this session. Even
+                     * after the OPEN packet was fully sent, the outstanding
+                     * request still owns the session's open state until its
+                     * confirmation/failure arrives. We cannot clear
+                     * g_opening_client and safely start another OPEN here:
+                     * a late reply would otherwise be matched to the wrong
+                     * operation. Recover the session at the hard deadline
+                     * instead of resetting this timer and retrying forever.
+                     */
+                    if (g_log_backpressure) {
+                        log_yellow("[SSH OPEN] hard timeout after %lld ms; restarting SSH session (client=%llu; target=%s:%u)",
+                                   elapsed, (unsigned long long)c->client_id,
+                                   c->target_host, (unsigned)c->target_port);
                     }
-                    /* A fully-sent OPEN waiting only for the remote target's
-                     * answer is isolated to this SOCKS request. Keep the
-                     * session and already established channels alive. */
-                    log_yellow("[SSH OPEN] remote target response timed out after %lld ms (client=%llu; target=%s:%u)",
-                               elapsed, (unsigned long long)c->client_id,
-                               c->target_host, (unsigned)c->target_port);
-                    c->abort_on_open = 1;
-                    c->open_started_ms = 0;
-                    if (!c->close_after_ctrl && c->fd >= 0)
-                        send_socks_err_and_close(epfd, c, 0x04);
+                    write_marker(NEED_RESTART_FILE, "channel open hard timeout");
+                    exit_code = 1;
+                    request_stop();
+                    break;
                 } else if (elapsed >= SSH_OPEN_SOFT_TO_MS && !c->abort_on_open && !c->close_after_ctrl && c->fd >= 0) {
                     c->abort_on_open = 1;
                     send_socks_err_and_close(epfd, c, 0x04);
