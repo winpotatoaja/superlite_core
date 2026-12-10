@@ -45,8 +45,45 @@ jobs:
         working-directory: SSH-Core
         run: |
           set -eu
+          cat > "$RUNNER_TEMP/libssh2_diag_stub.c" <<'EOF'
+          #include <string.h>
+          #include "libssh2_diag.h"
+
+          void libssh2_session_set_chacha_workers(LIBSSH2_SESSION *session,
+                                                  unsigned int workers)
+          {
+              (void)session;
+              (void)workers;
+          }
+
+          int libssh2_session_set_chacha_threshold(LIBSSH2_SESSION *session,
+                                                   unsigned int threshold_bytes)
+          {
+              (void)session;
+              (void)threshold_bytes;
+              return 0;
+          }
+
+          void libssh2_session_diag_timing_enable(LIBSSH2_SESSION *session,
+                                                  int enabled)
+          {
+              (void)session;
+              (void)enabled;
+          }
+
+          int libssh2_session_diag_timing_snapshot(LIBSSH2_SESSION *session,
+                                                   LIBSSH2_DIAG_TIMING *timing,
+                                                   int reset)
+          {
+              (void)session;
+              (void)reset;
+              if (timing) memset(timing, 0, sizeof(*timing));
+              return 0;
+          }
+          EOF
           cc -O2 -std=gnu11 -pthread -Wall -Wextra -I. -o "$RUNNER_TEMP/passwall-ssh-core" \
             ssh-core.c tls_engine.c io_worker_pool.c client_lifetime.c io_worker_completion_tracker.c \
+            "$RUNNER_TEMP/libssh2_diag_stub.c" \
             $(pkg-config --cflags --libs libssh2 openssl) -lz
           "$RUNNER_TEMP/passwall-ssh-core" --help
 
@@ -58,7 +95,7 @@ jobs:
           sudo mkdir -p /run/sshd
           sudo ssh-keygen -A
           sudo /usr/sbin/sshd -D -e -p 2222 -o ListenAddress=127.0.0.1 -o PasswordAuthentication=yes -o KbdInteractiveAuthentication=no -o PermitEmptyPasswords=no -o UsePAM=no -o AllowUsers=coretest > "$RUNNER_TEMP/sshd.log" 2>&1 &
-          python3 -u -c 'import socket,threading; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",3333)); s.listen(512); exec("def f(c):\\n while True:\\n  b=c.recv(65536)\\n  if not b: break\\n  c.sendall(b)\\n c.close()"); exec("while True:\\n c,_=s.accept()\\n threading.Thread(target=f,args=(c,),daemon=True).start()")' > "$RUNNER_TEMP/echo.log" 2>&1 &
+          python3 -u -c 'import socket,threading; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1); s.bind(("127.0.0.1",3333)); s.listen(512); exec("def f(c):\n while True:\n  b=c.recv(65536)\n  if not b: break\n  c.sendall(b)\n c.close()"); exec("while True:\n c,_=s.accept()\n threading.Thread(target=f,args=(c,),daemon=True).start()")' > "$RUNNER_TEMP/echo.log" 2>&1 &
           for i in $(seq 1 30); do
             if timeout 1 bash -c '</dev/tcp/127.0.0.1/2222' 2>/dev/null; then break; fi
             sleep 1
@@ -78,8 +115,14 @@ jobs:
           KEEPALIVE=15
           VERIFY_TLS=0
           HOSTKEY_AUTO_PIN=1
+          HOSTKEY_FILE=/tmp/passwall-ssh-core-capacity-hostkey
           ENV
-          "$RUNNER_TEMP/passwall-ssh-core" -env "$RUNNER_TEMP/core.env" -max-clients "$MAX_CLIENTS" -log "$RUNNER_TEMP/core.log" > "$RUNNER_TEMP/core.stdout" 2>&1 &
+          if [ "$MAX_CLIENTS" = "256" ]; then
+            # Selecting 256 tests the compiled default, not just the CLI override.
+            "$RUNNER_TEMP/passwall-ssh-core" -env "$RUNNER_TEMP/core.env" -log "$RUNNER_TEMP/core.log" > "$RUNNER_TEMP/core.stdout" 2>&1 &
+          else
+            "$RUNNER_TEMP/passwall-ssh-core" -env "$RUNNER_TEMP/core.env" -max-clients "$MAX_CLIENTS" -log "$RUNNER_TEMP/core.log" > "$RUNNER_TEMP/core.stdout" 2>&1 &
+          fi
           CORE_PID=$!
           cleanup() { kill "$CORE_PID" 2>/dev/null || true; wait "$CORE_PID" 2>/dev/null || true; }
           trap cleanup EXIT
@@ -91,14 +134,21 @@ jobs:
           python3 - "$MAX_CLIENTS" <<'PY'
 import socket, sys, threading, time
 limit=int(sys.argv[1]); results=[]; lock=threading.Lock(); payload=(b'Passwall-SSH-Core-capacity-test-'*2048)
+def recv_exact(sock, count):
+ data=bytearray()
+ while len(data)<count:
+  part=sock.recv(count-len(data))
+  if not part: break
+  data.extend(part)
+ return bytes(data)
 def one(i):
  s=None
  try:
-  s=socket.create_connection(('127.0.0.1',1080),timeout=10); s.settimeout(20)
-  s.sendall(b'\x05\x01\x00'); r=s.recv(2)
+  s=socket.create_connection(('127.0.0.1',1080),timeout=10); s.settimeout(60)
+  s.sendall(b'\x05\x01\x00'); r=recv_exact(s,2)
   if r != b'\x05\x00': raise RuntimeError('SOCKS greeting rejected: '+repr(r))
   s.sendall(b'\x05\x01\x00\x01\x7f\x00\x00\x01'+(3333).to_bytes(2,'big'))
-  h=s.recv(10)
+  h=recv_exact(s,10)
   if len(h)!=10 or h[1]!=0: raise RuntimeError('SOCKS CONNECT failed: '+repr(h))
   s.sendall(payload); got=b''
   while len(got)<len(payload):

@@ -57,7 +57,7 @@
 #define S2C_SSH_READ_WINDOW_SIZE (512U * 1024U)
 #define MAX_EVENTS             128
 #define SSH_CORE_IO_QUEUE_CAPACITY 64U
-#define DEFAULT_MAX_CLIENTS    64
+#define DEFAULT_MAX_CLIENTS    256
 #define MAX_CLIENTS_LIMIT      256
 #define DEFAULT_IDLE_TIMEOUT   600
 #define HANDSHAKE_TIMEOUT_MS   15000
@@ -6265,7 +6265,7 @@ static int core_worker_run(int argc, char **argv) {
     }
     if (set_nonblock(listen_fd, 1) < 0 ||
         bind(listen_fd, (struct sockaddr *)&listen_addr, listen_addr_len) < 0 ||
-        listen(listen_fd, 128) < 0) {
+        listen(listen_fd, cfg.max_clients) < 0) {
         log_red("Failed to open SOCKS5 on %s:%d (%s)", listen_ip, listen_port, strerror(errno));
         write_marker(NEED_RESTART_FILE, "SOCKS5 bind failed");
         goto fail_cleanup;
