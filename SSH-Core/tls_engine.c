@@ -566,9 +566,9 @@ static int tls_shutdown_bounded(SSL *ssl, int fd, int timeout_ms)
         int rc = SSL_shutdown(ssl);
         if (rc == 1) return 0;
         if (rc == 0) {
-            int waited = wait_socket_until(fd, POLLIN, deadline);
-            if (waited <= 0) return waited == 0 ? ETIMEDOUT : errno;
-            continue;
+            /* Local close_notify is sent. Do not wait for peer close_notify
+             * once the bounded SSH shutdown has finished. */
+            return 0;
         }
 
         int error = SSL_get_error(ssl, rc);
