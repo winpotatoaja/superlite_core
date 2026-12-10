@@ -6684,7 +6684,9 @@ static int core_worker_run(int argc, char **argv) {
                 exit_code = 1;
                 request_stop();
                 break;
-            } else if (pump_rc > 0) {
+            } else if (pump_rc > 0 || uctx.rx_seq != pump_rx_before) {
+                /* A packet may have completed an outstanding OPEN or queued
+                 * a keepalive ACK even when the pump then drained to EAGAIN. */
                 force_next_tick = 1;
             }
         }
