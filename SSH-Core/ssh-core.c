@@ -5010,14 +5010,9 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
         if (rc == LIBSSH2_ERROR_EAGAIN) {
             int dirs = libssh2_session_block_directions(session);
             *agg_dirs_out |= dirs;
-            /* Waiting only for the peer's CLOSE is per-channel state. Let
-             * other relay channels continue pumping; ST_CLOSING retries this
-             * same libssh2 free operation on later passes. */
-            /* A peer CLOSE wait is still a live SSH channel and must remain
-             * bounded. Clear the serialized retry when only inbound data is
-             * needed so other channels can continue, but keep the cleanup
-             * deadline active; otherwise a silent peer can pin this client
-             * slot and channel forever. */
+            /* A peer CLOSE wait is per-channel state. Keep it bounded,
+             * but clear the serialized retry when only inbound data is needed
+             * so other relay channels can continue pumping. */
             set_client_cleanup_deadline(c);
             if (!(dirs & LIBSSH2_SESSION_BLOCK_OUTBOUND) &&
                 !tls_want_requires_serial_retry(u)) {
@@ -6566,8 +6561,9 @@ static int core_worker_run(int argc, char **argv) {
         for (client_conn_t *c = g_clients, *nxt = NULL; c; c = nxt) {
             nxt = c->next;
             if (!uctx.hup_seen && client_cleanup_timeout_due(c, now_msec)) {
-                log_red("Pending SSH channel cleanup exceeded %d ms; forcing session teardown",
-                        SSH_CHANNEL_CLEANUP_TIMEOUT_MS);
+                log_red("SSH channel cleanup timeout after %d ms (client=%llu; active=%d); forcing session teardown",
+                        SSH_CHANNEL_CLEANUP_TIMEOUT_MS,
+                        (unsigned long long)c->client_id, g_client_count);
                 write_marker(NEED_RESTART_FILE, "ssh channel cleanup timeout");
                 exit_code = 1;
                 g_skip_libssh2_cleanup = 1;
