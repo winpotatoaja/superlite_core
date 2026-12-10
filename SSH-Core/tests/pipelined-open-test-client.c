@@ -21,6 +21,22 @@ static unsigned int g_send_calls;
 static unsigned int g_partial_calls;
 static unsigned int g_forced_eagain;
 
+static ssize_t terminal_send(libssh2_socket_t fd, const void *buffer,
+                             size_t length, int flags, void **abstract)
+{
+    (void)fd; (void)buffer; (void)length; (void)flags; (void)abstract;
+    errno = EPIPE;
+    return -EPIPE;
+}
+
+static ssize_t terminal_recv(libssh2_socket_t fd, void *buffer,
+                             size_t length, int flags, void **abstract)
+{
+    (void)fd; (void)buffer; (void)length; (void)flags; (void)abstract;
+    errno = ECONNRESET;
+    return -ECONNRESET;
+}
+
 static ssize_t fragmented_send(libssh2_socket_t fd, const void *buffer,
                                size_t length, int flags, void **abstract)
 {
@@ -271,13 +287,27 @@ static int run_reverse(unsigned int port)
     }
     fprintf(stderr, "PASS: reversed confirmations mapped to the correct channel IDs (16/16)\n");
 
-    for(i = 0; i < TEST_COUNT; i++) {
-        if(channels[i]) {
-            (void)libssh2_channel_close(channels[i]);
-            (void)libssh2_channel_free(channels[i]);
-        }
+    /*
+     * Simulate the SSH-Core terminal callbacks after an upstream/modem loss.
+     * Leave all sixteen confirmed channels active; session_free must release
+     * their local channel state without waiting for peer CHANNEL_CLOSE replies.
+     */
+    (void)shutdown(fd, SHUT_RDWR);
+    close(fd);
+    fd = -1;
+    (void)libssh2_session_callback_set2(
+        session, LIBSSH2_CALLBACK_SEND,
+        (libssh2_cb_generic *)terminal_send);
+    (void)libssh2_session_callback_set2(
+        session, LIBSSH2_CALLBACK_RECV,
+        (libssh2_cb_generic *)terminal_recv);
+    rc = libssh2_session_free(session);
+    session = NULL;
+    if(rc != 0) {
+        fprintf(stderr, "CLIENT FAIL: terminal session_free with 16 active channels returned %d\n", rc);
+        return 1;
     }
-    cleanup_client(session, fd);
+    fprintf(stderr, "PASS: terminal transport freed all sixteen active channels\n");
     return 0;
 }
 
