@@ -4684,9 +4684,8 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
     }
 
     if (op == PENDING_KEEPALIVE) {
-        int next_sec = 0;
         tls_begin_libssh2_call(u);
-        int rc = libssh2_keepalive_send(session, &next_sec);
+        int rc = libssh2_keepalive_send_now(session);
         tls_finish_libssh2_call(u, rc == LIBSSH2_ERROR_EAGAIN);
         int settled = settle_pending_keepalive_result(rc);
         if (settled > 0) {
@@ -6752,25 +6751,16 @@ static int core_worker_run(int argc, char **argv) {
             keepalive_can_start(&uctx, g_pending_op) &&
             cfg.keepalive_sec > 0 && keepalive_due &&
             (now_msec - last_ka_try_ms) >= 1000LL) {
-            int next_sec = 0;
             last_ka_try_ms = now_msec;
             tls_begin_libssh2_call(&uctx);
-            int ka_rc = libssh2_keepalive_send(session, &next_sec);
+            int ka_rc = libssh2_keepalive_send_now(session);
             tls_finish_libssh2_call(&uctx, ka_rc == LIBSSH2_ERROR_EAGAIN);
             if (ka_rc == 0) {
-                if (next_sec >= cfg.keepalive_sec) {
-                    /* The probe was actually queued/sent. */
-                    note_keepalive_probe_sent(&uctx);
-                    next_ka_due_ms = 0;
-                    if (g_log_backpressure) log_blue("SSH keepalive sent");
-                } else {
-                    /* libssh2's wall-clock interval has not elapsed yet.
-                     * Retry at its exact remaining interval; do not restart
-                     * the full idle timer and accidentally double the gap. */
-                    int retry_seconds = next_sec > 0 ? next_sec : 1;
-                    next_ka_due_ms = now_msec +
-                                     (long long)retry_seconds * 1000LL;
-                }
+                /* The core scheduler uses monotonic time; do not let a wall
+                 * clock adjustment inside libssh2 delay the next probe. */
+                note_keepalive_probe_sent(&uctx);
+                next_ka_due_ms = 0;
+                if (g_log_backpressure) log_blue("SSH keepalive sent");
             } else if (ka_rc == LIBSSH2_ERROR_EAGAIN) {
                 next_ka_due_ms = 0;
                 int ka_dirs = libssh2_session_block_directions(session);
