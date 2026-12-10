@@ -156,7 +156,7 @@ local initial_local_ip = get_initial_local_ip()
 local profile_types_json = (next(profile_types) ~= nil) and json.stringify(profile_types) or "{}"
 
 -- ==========================================
--- TOP STATUS PANEL & CUSTOM TABS
+--       TOP STATUS PANEL & CUSTOM TABS
 -- ==========================================
 local top_sec = m:section(SimpleSection)
 local header_ui = top_sec:option(DummyValue, "_header")
