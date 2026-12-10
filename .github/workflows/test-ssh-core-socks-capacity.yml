@@ -8,6 +8,34 @@ permissions:
 jobs:
   stress:
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      MAX_CLIENTS: "256"
     steps:
-      - name: Confirm manual workflow dispatch
-        run: echo "SSH-Core capacity workflow is available for manual dispatch"
+      - name: Checkout SSH-Core sources only
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          sparse-checkout: SSH-Core
+          sparse-checkout-cone-mode: true
+
+      - name: Install native build and SSH test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config libssh2-1-dev libssl-dev zlib1g-dev openssh-server python3
+
+      - name: Build and stress-test SSH-Core
+        run: bash SSH-Core/tests/socks-capacity.sh
+
+      - name: Upload stress-test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-core-socks-stress-256
+          path: |
+            ${{ runner.temp }}/core.log
+            ${{ runner.temp }}/core.stdout
+            ${{ runner.temp }}/sshd.log
+            ${{ runner.temp }}/echo.log
+          if-no-files-found: warn
+          retention-days: 14
