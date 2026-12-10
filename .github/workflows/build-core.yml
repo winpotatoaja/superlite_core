@@ -162,7 +162,7 @@ jobs:
         run: |
           set -euo pipefail
           for source in \
-            ssh-core.c chacha_runtime_config.h client_event_token.h \
+            ssh-core.c client_capacity.h chacha_runtime_config.h client_event_token.h \
             client_lifetime.c client_lifetime.h \
             io_worker_completion_tracker.c io_worker_completion_tracker.h \
             io_worker_pool.c io_worker_pool.h libssh2_diag.h spsc_rb.h \
