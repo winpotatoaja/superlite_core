@@ -57,6 +57,9 @@
 #define MAX_HTTP_SKIP_BODY     (16U * 1024U * 1024U)
 #define C2S_RELAY_BUF_SIZE     SSH_CORE_C2S_RELAY_BUF_SIZE
 #define S2C_RELAY_BUF_SIZE     SSH_CORE_S2C_RELAY_BUF_SIZE
+#define SSH_CORE_C2S_WRITE_QUANTUM (16U * 1024U)
+#define SSH_CORE_S2C_READ_QUANTUM  (32U * 1024U)
+#define SSH_CORE_S2C_SEND_QUANTUM  (32U * 1024U)
 #define S2C_SSH_READ_WINDOW_SIZE (512U * 1024U)
 #define MAX_EVENTS             128
 #define SSH_CORE_IO_QUEUE_CAPACITY 64U
@@ -455,6 +458,7 @@ static __thread client_conn_t *g_opening_client = NULL;
 static __thread client_conn_t *g_open_queue_head = NULL;
 static __thread client_conn_t *g_open_queue_tail = NULL;
 static __thread client_conn_t *g_pending_client = NULL;
+static __thread uint64_t g_relay_rr_next_client_id = 0;
 static __thread pending_op_t   g_pending_op = PENDING_NONE;
 
 /* Keep OPEN scheduling independent from the active-client relay list. */
@@ -3786,16 +3790,20 @@ static void reject_nonrelay_clients_on_upstream_hup(int epfd) {
     }
 }
 
-static int send_from_rb(int fd, rb_t *r, int keep_pos) {
-    while (r->used > 0) {
+static int send_from_rb(int fd, rb_t *r, int keep_pos, size_t max_bytes) {
+    size_t sent_total = 0;
+    while (r->used > 0 && sent_total < max_bytes) {
         size_t avail = 0;
         const uint8_t *ptr = rb_read_slice(r, &avail);
         if (!ptr || avail == 0) break;
+        size_t budget = max_bytes - sent_total;
+        if (avail > budget) avail = budget;
         ssize_t n = send(fd, ptr, avail, MSG_DONTWAIT | MSG_NOSIGNAL);
         if (g_log_perf) g_perf_stats.socks_tx_calls++;
         if (n > 0) {
             if (g_log_perf) g_perf_stats.socks_tx_bytes += (uint64_t)n;
             if (rb_commit_read(r, (size_t)n, keep_pos) < 0) return -1;
+            sent_total += (size_t)n;
             if ((size_t)n < avail) {
                 if (g_log_perf) g_perf_stats.socks_tx_partial++;
                 break;
@@ -3999,7 +4007,8 @@ static int flush_s2c_to_client(int epfd, client_conn_t *c) {
 
     size_t before = c->s2c.used;
     uint64_t tx_started_ns = g_log_perf ? perf_now_ns() : 0;
-    int tx_rc = send_from_rb(c->fd, &c->s2c, 0);
+    int tx_rc = send_from_rb(c->fd, &c->s2c, 0,
+                             SSH_CORE_S2C_SEND_QUANTUM);
     perf_note_s2c_nonempty(c, before);
     if (g_log_perf) {
         g_perf_stats.socks_tx_flush_calls++;
@@ -5147,9 +5156,13 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
         if (pr == 1) any_progress = 1;
     }
 
-    client_conn_t *c = g_clients;
-    while (c && !stop_loop) {
-        client_conn_t *next = c->next;
+    client_conn_t *c = g_relay_rr_next_client_id
+        ? find_client_by_id(g_relay_rr_next_client_id) : NULL;
+    if (!c) c = g_clients;
+    size_t visits_left = g_client_count > 0 ? (size_t)g_client_count : 0U;
+    while (c && !stop_loop && visits_left-- > 0U) {
+        client_conn_t *next = c->next ? c->next : g_clients;
+        g_relay_rr_next_client_id = next ? next->client_id : 0U;
 
         if (c->state == ST_SSH_OPENING) {
             int opening_already_started = (g_opening_client == c);
@@ -5254,6 +5267,8 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
                     }
                 } else {
                     ptr = rb_read_slice(&c->c2s, &avail);
+                    if (avail > SSH_CORE_C2S_WRITE_QUANTUM)
+                        avail = SSH_CORE_C2S_WRITE_QUANTUM;
                 }
                 if (ptr && avail > 0) {
                     tls_begin_libssh2_call(u);
@@ -5421,6 +5436,8 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
                  * Always use the current contiguous writable area. */
                 size_t avail = 0;
                 uint8_t *ptr = rb_write_slice(&c->s2c, &avail);
+                if (avail > SSH_CORE_S2C_READ_QUANTUM)
+                    avail = SSH_CORE_S2C_READ_QUANTUM;
                 if (ptr && avail > 0) {
                     ssize_t r = channel_read_with_rx_flush(
                         u, c->channel, (char *)ptr, avail);
@@ -5576,6 +5593,7 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
         c = next;
     }
 
+    if (!g_clients) g_relay_rr_next_client_id = 0U;
     *agg_dirs_out = agg_dirs;
     note_upstream_rx_progress(u, rx_before, &did_ssh_read);
     *did_ssh_read_out = did_ssh_read;
