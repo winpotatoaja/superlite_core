@@ -182,12 +182,14 @@ require(core.count("c->open_started_ms = now_ms();") == 1 and
 require("MAX_INFLIGHT = 16" in patch23 and
         "#define LIBSSH2_DIRECT_TCPIP_OPEN_MAX    16U" in patch23,
         "libssh2 direct-tcpip OPEN limit is not sixteen")
-require("WINDOW_BYTES = 16 * 1024" in patch15 and
-        "initial receive window 16 KiB" in patch15,
+require("WINDOW_BYTES = 2 * 1024 * 1024" in patch15 and
+        "initial receive window 2 MiB" in patch15,
         "patch 15 values or diagnostic labels are not synchronized")
-require("#define S2C_SSH_WINDOW_INITIAL_SIZE 16384U" in core and
-        "#define S2C_SSH_READ_QUANTUM_MIN_BYTES 8192U" in core,
-        "SSH-Core receive-window policy is not synchronized")
+require("#define S2C_SSH_WINDOW_INITIAL_SIZE (2U * 1024U * 1024U)" in core and
+        "#define S2C_SSH_READ_QUANTUM_MIN_BYTES 8192U" in core and
+        "budget += active_relays * S2C_SSH_WINDOW_INITIAL_SIZE;" in core and
+        "active_relays * (S2C_SSH_WINDOW_INITIAL_SIZE +" in core,
+        "SSH-Core 2 MiB receive-window policy/budget is not synchronized")
 
 # 9. Shutdown does not treat an ordinary ST_CLOSING channel as pinned caller
 # memory, and session_free does not wait on a stopped TLS notify fd.
