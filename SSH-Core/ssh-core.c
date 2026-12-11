@@ -338,6 +338,8 @@ typedef struct {
     int      handshake_observe;
     uint64_t handshake_rx_bytes;
     uint64_t handshake_tx_bytes;
+    uint8_t  handshake_tx_prefix[32];
+    size_t   handshake_tx_prefix_len;
     uint64_t handshake_rx_eagain;
     uint64_t handshake_tx_eagain;
     unsigned int handshake_rx_eof;
@@ -358,9 +360,17 @@ static void observe_handshake_rx(upstream_ctx_t *u, const void *buffer,
     }
 }
 
-static void observe_handshake_tx(upstream_ctx_t *u, size_t length) {
-    if (!u || !u->handshake_observe || length == 0U) return;
+static void observe_handshake_tx(upstream_ctx_t *u, const void *buffer,
+                                 size_t length) {
+    if (!u || !u->handshake_observe || !buffer || length == 0U) return;
     u->handshake_tx_bytes += (uint64_t)length;
+    size_t room = sizeof(u->handshake_tx_prefix) - u->handshake_tx_prefix_len;
+    size_t take = length < room ? length : room;
+    if (take > 0U) {
+        memcpy(u->handshake_tx_prefix + u->handshake_tx_prefix_len,
+               buffer, take);
+        u->handshake_tx_prefix_len += take;
+    }
 }
 
 /* Used by the early TLS delay/drain helper and defined with relay state helpers. */
@@ -3181,7 +3191,7 @@ static ssize_t ssh_send_cb(libssh2_socket_t sock, const void *buffer, size_t len
         size_t write_length = length > 32768U ? 32768U : length;
         ssize_t r = tls_engine_send(u->tls, buffer, write_length);
         if (r > 0) {
-            observe_handshake_tx(u, (size_t)r);
+            observe_handshake_tx(u, buffer, (size_t)r);
             u->last_activity_ms = now_ms();
             return r;
         }
@@ -6345,6 +6355,8 @@ static int core_worker_run(int argc, char **argv) {
         free(raw_payload);
         return 1;
     }
+    log_blue("[TCP-DIAG] connected remote=%s fd=%d",
+             upstream_address[0] ? upstream_address : "unknown", upstream_fd);
 
     /* Keep the socket number as libssh2's callback cookie. For TLS it remains
      * open but is owned exclusively by TLS Engine; only upstream_watch_fd is
@@ -6503,6 +6515,23 @@ static int core_worker_run(int argc, char **argv) {
     }
     if (has_embedded_banner) {
         uctx.skip_ssh_banner_bytes = strlen(SSH_CLIENT_BANNER "\r\n");
+    }
+    if (payload_starts_http_request && g_log_perf) {
+        char request_hex[193];
+        size_t request_off = 0U;
+        size_t request_len = strlen(translated);
+        size_t request_take = request_len < 96U ? request_len : 96U;
+        for (size_t i = 0U; i < request_take; i++) {
+            int n = snprintf(request_hex + request_off,
+                             sizeof(request_hex) - request_off,
+                             "%02x", (unsigned char)translated[i]);
+            if (n <= 0 || (size_t)n >= sizeof(request_hex) - request_off)
+                break;
+            request_off += (size_t)n;
+        }
+        request_hex[request_off] = '\0';
+        log_blue("[HTTP-UPGRADE-DIAG] request_bytes=%zu first_bytes_hex=%s",
+                 request_len, request_hex);
     }
 
     char *split_ds = strstr(translated, "[delay_split]");
@@ -6670,7 +6699,9 @@ static int core_worker_run(int argc, char **argv) {
         if (hs_rc != 0) {
             char *emsg = NULL;
             char prefix_hex[sizeof(uctx.handshake_rx_prefix) * 2U + 1U];
+            char tx_prefix_hex[sizeof(uctx.handshake_tx_prefix) * 2U + 1U];
             size_t prefix_off = 0U;
+            size_t tx_prefix_off = 0U;
             for (size_t i = 0U; i < uctx.handshake_rx_prefix_len; i++) {
                 int n = snprintf(prefix_hex + prefix_off,
                                  sizeof(prefix_hex) - prefix_off,
@@ -6679,10 +6710,20 @@ static int core_worker_run(int argc, char **argv) {
                     break;
                 prefix_off += (size_t)n;
             }
+            for (size_t i = 0U; i < uctx.handshake_tx_prefix_len; i++) {
+                int n = snprintf(tx_prefix_hex + tx_prefix_off,
+                                 sizeof(tx_prefix_hex) - tx_prefix_off,
+                                 "%02x", uctx.handshake_tx_prefix[i]);
+                if (n <= 0 || (size_t)n >= sizeof(tx_prefix_hex) - tx_prefix_off)
+                    break;
+                tx_prefix_off += (size_t)n;
+            }
             prefix_hex[prefix_off] = '\0';
-            log_yellow("SSH handshake stream diagnostics: tx_bytes=%llu tx_eagain=%llu rx_bytes=%llu rx_eagain=%llu rx_eof=%u prebuffer_remaining=%zu first_rx_hex=%s",
+            tx_prefix_hex[tx_prefix_off] = '\0';
+            log_yellow("SSH handshake stream diagnostics: tx_bytes=%llu tx_eagain=%llu tx_first_hex=%s rx_bytes=%llu rx_eagain=%llu rx_eof=%u prebuffer_remaining=%zu first_rx_hex=%s",
                        (unsigned long long)uctx.handshake_tx_bytes,
                        (unsigned long long)uctx.handshake_tx_eagain,
+                       tx_prefix_hex[0] ? tx_prefix_hex : "none",
                        (unsigned long long)uctx.handshake_rx_bytes,
                        (unsigned long long)uctx.handshake_rx_eagain,
                        uctx.handshake_rx_eof,
