@@ -590,6 +590,24 @@ jobs:
           cp -a collected/. CORE/
           BUILD_COUNT="$(find CORE/openwrt -mindepth 2 -maxdepth 2 -type d | wc -l)"
           test "$BUILD_COUNT" -eq 18
+
+          # The new CORE tree must contain exactly the four expected binaries
+          # for every OpenWrt architecture. Legacy SlowDNS names must not survive.
+          for binary in badvpn-tun2socks udp-custom passwall-ssh-core slowdns; do
+            BINARY_COUNT="$(find CORE/openwrt -type f -path "*/usr/bin/$binary" | wc -l)"
+            if [[ "$BINARY_COUNT" -ne 18 ]]; then
+              echo "::error::Expected 18 $binary binaries, found $BINARY_COUNT"
+              exit 1
+            fi
+          done
+          for legacy in dnstt-client slowdns-c; do
+            LEGACY_PATH="$(find CORE/openwrt -type f -path "*/usr/bin/$legacy" -print -quit)"
+            if [[ -n "$LEGACY_PATH" ]]; then
+              echo "::error::Legacy binary must not be published: $LEGACY_PATH"
+              exit 1
+            fi
+          done
+
           (
             cd CORE/openwrt
             # The unversioned linker aliases (*.so) are ignored by the repository
