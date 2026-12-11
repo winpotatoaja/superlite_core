@@ -3208,7 +3208,7 @@ static ssize_t ssh_send_cb(libssh2_socket_t sock, const void *buffer, size_t len
     ssize_t r;
     do { r = send(sock, buffer, length, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
     if (r > 0) {
-        observe_handshake_tx(u, (size_t)r);
+        observe_handshake_tx(u, buffer, (size_t)r);
         u->last_activity_ms = now_ms();
         return r;
     }
