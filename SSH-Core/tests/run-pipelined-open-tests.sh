@@ -58,5 +58,6 @@ run_case() {
 run_case reverse reverse 22441
 run_case late late 22442
 run_case hold timeout 22443
+run_case pump pump 22444
 
 echo "PASS: all pipelined direct-tcpip OPEN integration tests"
