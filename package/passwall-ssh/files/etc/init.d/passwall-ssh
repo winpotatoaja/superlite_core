@@ -253,6 +253,13 @@ _stop() {
 }
 
 _start() {
+    # Recover persistent DNS state on the normal rc.common start path too.
+    # This covers boots where the init system invokes start rather than boot.
+    if [ -x "$DNSMASQ_HELPER" ]; then
+        "$DNSMASQ_HELPER" recover >/dev/null 2>&1 ||
+            logger -t passwall-ssh "WARNING: dnsmasq recovery failed; persistent backup was retained."
+    fi
+
     if [ -f /etc/config/passwall-ssh-slowdns ] && [ -x /usr/share/passwall-ssh/migrate-config.sh ]; then
         sh /usr/share/passwall-ssh/migrate-config.sh >/dev/null 2>&1 || true
     fi
