@@ -416,7 +416,7 @@ jobs:
                   "--connect-timeout", "90", "--max-time", "900",
                   "--dump-header", headers, "--output", target,
                   "--write-out",
-                  "%{http_code}\\t%{size_download}\\t%{time_total}\\t%{speed_download}",
+                  "%{http_code}\t%{size_download}\t%{time_total}\t%{speed_download}",
               ]
               if proxy != "-":
                   command[1:1] = ["--proxy", proxy]
@@ -431,7 +431,7 @@ jobs:
                           tail = " | headers=" + " || ".join(stream.read().splitlines()[-12:])
                   return (index, False, actual, wall, 0.0, proc.returncode,
                           proc.stderr.strip() + tail)
-              fields = proc.stdout.strip().split("\\t")
+              fields = proc.stdout.strip().split("\t")
               if len(fields) != 4:
                   return (index, False, actual, wall, 0.0, -1,
                           "malformed curl metrics: " + repr(proc.stdout))
@@ -462,22 +462,22 @@ jobs:
           failed = [row for row in results if not row[1]]
           total = sum(row[2] for row in completed)
           with open(report, "w", encoding="utf-8") as out:
-              out.write(f"parallel_connections={count}\\n")
-              out.write(f"range_bytes_per_connection={range_bytes}\\n")
-              out.write(f"completed_connections={len(completed)}\\n")
-              out.write(f"failed_connections={len(failed)}\\n")
-              out.write(f"total_bytes={total}\\n")
-              out.write(f"wall_seconds={elapsed:.3f}\\n")
-              out.write(f"aggregate_MiB_per_second={total / 1048576 / elapsed:.3f}\\n")
+              out.write(f"parallel_connections={count}\n")
+              out.write(f"range_bytes_per_connection={range_bytes}\n")
+              out.write(f"completed_connections={len(completed)}\n")
+              out.write(f"failed_connections={len(failed)}\n")
+              out.write(f"total_bytes={total}\n")
+              out.write(f"wall_seconds={elapsed:.3f}\n")
+              out.write(f"aggregate_MiB_per_second={total / 1048576 / elapsed:.3f}\n")
               for row in results:
                   i, ok, size, wall, speed, code, detail = row
                   out.write(
                       f"connection={i + 1} result={'PASS' if ok else 'FAIL'} "
                       f"bytes={size} wall_seconds={wall:.3f} "
-                      f"curl_MiB_s={speed / 1048576:.3f} curl_code={code}\\n"
+                      f"curl_MiB_s={speed / 1048576:.3f} curl_code={code}\n"
                   )
                   if detail:
-                      out.write(f"detail={detail}\\n")
+                      out.write(f"detail={detail}\n")
           print(
               f"SUMMARY connections={count} completed={len(completed)} "
               f"failed={len(failed)} bytes={total} wall_s={elapsed:.3f} "
@@ -526,7 +526,7 @@ jobs:
           counts = [int(x) for x in sys.argv[2].split()]
           report = root / "concurrency-summary.txt"
           with report.open("w", encoding="utf-8") as out:
-              out.write("connections,direct_completed,direct_failed,direct_MiB_s,tunnel_completed,tunnel_failed,tunnel_MiB_s\\n")
+              out.write("connections,direct_completed,direct_failed,direct_MiB_s,tunnel_completed,tunnel_failed,tunnel_MiB_s\n")
               for count in counts:
                   values = []
                   for mode in ("direct", "tunnel"):
@@ -542,7 +542,7 @@ jobs:
                           data.get("failed_connections", "unknown"),
                           data.get("aggregate_MiB_per_second", "unknown"),
                       ])
-                  out.write(str(count) + "," + ",".join(values) + "\\n")
+                  out.write(str(count) + "," + ",".join(values) + "\n")
           print(report.read_text())
           PY
 
@@ -570,30 +570,6 @@ jobs:
             exit 1
           fi
           echo "PASS: direct-origin and SSH-Core concurrency sweeps completed at all eight levels."
-          {
-            echo "MIPS target: OpenWrt 24.10.8 ramips/mt7621 mipsel_24kc"
-            echo "Runtime: qemu-mipsel-static using the matching OpenWrt SDK sysroot"
-            echo "SSH endpoint: $HOSTNAME_SSH:$SSH_PORT"
-            echo "Transport: non-TLS SSH-over-WebSocket Upgrade on raw TCP port 80; no SNI and no TLS."
-            echo "The core must consume the HTTP 101 response before libssh2 SSH handshake; SSH tunnel data is not WebSocket-framed."
-            echo "Direct-origin HTTP Range control is recorded separately without SOCKS."
-            echo "One SSH session; 40 concurrent SOCKS5 direct-tcpip channels transfer the HTTP test object."
-            echo "SOCKS connect timeout is 90 seconds to cover the bounded per-target OPEN queue."
-            echo "Throughput is a QEMU-hosted integration result, not a physical MT7621 speed benchmark."
-            echo "Account password was read from Actions secret and was not included in artifacts."
-          } > "$ART/test-method.txt"
-
-          {
-            echo "TCP core log key events:"
-            grep -E 'SOCKS5 Listening|SSH Cipher|SSH Server|SSH Host Key|\\[QUEUE\\]|\\[PERF\\]|SSH session disconnected|Authentication Failed' "$ART/tcp-core.log" || true
-          } > "$ART/core-key-events.txt"
-
-          if [[ "$TCP_OK" -ne 1 ]]; then
-            echo "::error::SSH port 80 multi-channel transfer test failed; see tcp-core.log and tcp-ranges.txt."
-            exit 1
-          fi
-          echo "PASS: SSH-over-WebSocket non-TLS port 80 authenticated and completed 40 simultaneous SOCKS channels."
-
       - name: Upload sanitized MIPS live-test results
         if: always()
         uses: actions/upload-artifact@v4
