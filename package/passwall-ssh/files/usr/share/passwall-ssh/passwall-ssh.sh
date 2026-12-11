@@ -19,8 +19,7 @@ SMARTDNS_CONF="/var/run/passwall-ssh-smartdns.conf"
 SMARTDNS_LOG="/var/run/passwall-ssh-smartdns.log"
 ROUTE_START_PID="/var/run/passwall-ssh-route-start.pid"
 RP_FILTER_BACKUP="/var/run/passwall-ssh-rp_filter.all"
-DNSMASQ_SERVERS_BAK="/var/run/pw_dnsmasq_servers.bak"
-DNSMASQ_NORESOLV_BAK="/var/run/pw_dnsmasq_noresolv.bak"
+DNSMASQ_HELPER="/usr/share/passwall-ssh/passwall-ssh-dnsmasq.sh"
 
 SELECTED="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
 MODE=""
@@ -379,47 +378,20 @@ setup_route() {
 }
 
 backup_and_set_dnsmasq() {
-    if [ ! -f "$DNSMASQ_SERVERS_BAK" ]; then
-        : > "$DNSMASQ_SERVERS_BAK"
-        for _srv in $(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null); do
-            [ "$_srv" = "127.0.0.1#5335" ] && continue
-            printf '%s\n' "$_srv" >> "$DNSMASQ_SERVERS_BAK"
-        done
-    fi
-    if [ ! -f "$DNSMASQ_NORESOLV_BAK" ]; then
-        uci -q get dhcp.@dnsmasq[0].noresolv 2>/dev/null > "$DNSMASQ_NORESOLV_BAK" || : > "$DNSMASQ_NORESOLV_BAK"
-    fi
-
-    uci -q delete dhcp.@dnsmasq[0].server
-    uci add_list dhcp.@dnsmasq[0].server='127.0.0.1#5335'
-    uci set dhcp.@dnsmasq[0].noresolv='1'
-    uci commit dhcp
-
-    /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    [ -x "$DNSMASQ_HELPER" ] || {
+        fatal "Persistent dnsmasq helper is missing: $DNSMASQ_HELPER"
+        return 1
+    }
+    "$DNSMASQ_HELPER" apply 5335 "$MODE" || {
+        fatal "Failed to configure dnsmasq to use SmartDNS."
+        return 1
+    }
     sleep 1
 }
 
 restore_dnsmasq() {
-    if [ -f "$DNSMASQ_SERVERS_BAK" ] || [ -f "$DNSMASQ_NORESOLV_BAK" ] ||
-       uci -q get dhcp.@dnsmasq[0].server 2>/dev/null | grep -q '127\.0\.0\.1#5335'; then
-        uci -q delete dhcp.@dnsmasq[0].server
-        if [ -s "$DNSMASQ_SERVERS_BAK" ]; then
-            while IFS= read -r _srv || [ -n "$_srv" ]; do
-                [ -n "$_srv" ] && uci add_list dhcp.@dnsmasq[0].server="$_srv"
-            done < "$DNSMASQ_SERVERS_BAK"
-        fi
-        rm -f "$DNSMASQ_SERVERS_BAK"
-
-        if [ -s "$DNSMASQ_NORESOLV_BAK" ]; then
-            _old_nr=$(cat "$DNSMASQ_NORESOLV_BAK" 2>/dev/null)
-            uci set dhcp.@dnsmasq[0].noresolv="$_old_nr"
-        else
-            uci -q delete dhcp.@dnsmasq[0].noresolv
-        fi
-        rm -f "$DNSMASQ_NORESOLV_BAK"
-
-        uci commit dhcp
-        /etc/init.d/dnsmasq restart >/dev/null 2>&1
+    if [ -x "$DNSMASQ_HELPER" ]; then
+        "$DNSMASQ_HELPER" restore >/dev/null 2>&1 ||             log "WARNING: dnsmasq settings could not be restored; persistent backup was retained."
     fi
 }
 
