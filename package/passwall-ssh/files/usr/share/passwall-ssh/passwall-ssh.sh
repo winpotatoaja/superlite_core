@@ -391,7 +391,9 @@ backup_and_set_dnsmasq() {
 
 restore_dnsmasq() {
     if [ -x "$DNSMASQ_HELPER" ]; then
-        "$DNSMASQ_HELPER" restore >/dev/null 2>&1 ||             log "WARNING: dnsmasq settings could not be restored; persistent backup was retained."
+        if ! "$DNSMASQ_HELPER" restore >/dev/null 2>&1; then
+            log "WARNING: dnsmasq settings could not be restored; persistent backup was retained."
+        fi
     fi
 }
 
@@ -554,7 +556,7 @@ start_smartdns() {
         return 1
     fi
 
-    backup_and_set_dnsmasq
+    backup_and_set_dnsmasq || return 1
 
     if [ "$MODE" = "udpcustom" ]; then
         if command -v curl >/dev/null 2>&1; then
