@@ -11,13 +11,14 @@ define Package/passwall-ssh
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Passwall-SSH LuCI application with SSH, SlowDNS and UDP Custom
-  DEPENDS:=+smartdns +libopenssl +libgnutls +zlib +ca-bundle +curl +resolveip +kmod-tun +ip-full +luci-compat +(mips||mipsel):libatomic
+  DEPENDS:=+hev-socks5-tunnel +smartdns +libopenssl +libgnutls +zlib +ca-bundle +curl +resolveip +kmod-tun +ip-full +luci-compat +(mips||mipsel):libatomic
 endef
 
 define Package/passwall-ssh/description
  LuCI application with SSH, SlowDNS and UDP Custom transport.
+ Uses the official OpenWrt HEV SOCKS5 Tunnel package for TCP-only SSH routing.
  Uses the official OpenWrt SmartDNS package for DNS forwarding.
- UDP Custom binaries and ngtcp2 GnuTLS libraries are bundled for supported
+ BadVPN remains used for UDP Custom mode. UDP Custom binaries and ngtcp2 GnuTLS libraries are bundled for supported
  OpenWrt 24.10 and 25.12 architectures. GnuTLS and OpenSSL remain normal
  OpenWrt runtime dependencies.
 endef

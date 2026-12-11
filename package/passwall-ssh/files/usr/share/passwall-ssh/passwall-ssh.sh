@@ -10,6 +10,9 @@ BYPASS_PREF="11520"
 ROUTE_PREF="11530"
 BADVPN_BIN="/usr/bin/badvpn-tun2socks"
 BADVPN_LOG="/var/run/passwall-ssh-udpcustom/badvpn.log"
+HEV_BIN="/usr/bin/hev-socks5-tunnel"
+HEV_CONF="/var/run/passwall-ssh-hev.yml"
+HEV_LOG="/var/run/passwall-ssh-hev.log"
 UDPCUSTOM_IPS_FILE="/var/run/passwall-ssh-udpcustom/server.ips"
 UDPCUSTOM_CORE_LOG="/var/run/passwall-ssh-udpcustom/udp-custom.log"
 TUN2SOCKS_PID="/var/run/passwall-ssh-tun2socks.pid"
@@ -192,7 +195,99 @@ create_tun() {
     relax_rp_filter
 }
 
-start_tun2socks() {
+write_hev_config() {
+    local TMP_CONF="${HEV_CONF}.tmp.$$"
+
+    mkdir -p /var/run || {
+        fatal "Failed to create the HEV runtime directory."
+        return 1
+    }
+
+    {
+        printf '%s\n' \
+            'tunnel:' \
+            '  name: tun0' \
+            '  mtu: 1500' \
+            '  multi-queue: false' \
+            '  ipv4: 172.25.0.1' \
+            "  icmp: 'off'" \
+            'socks5:' \
+            '  address: 127.0.0.1' \
+            '  port: 1080' \
+            "  udp: 'udp'" \
+            'misc:' \
+            '  log-file: stderr' \
+            '  log-level: warn' \
+            '  limit-nofile: 65535'
+    } > "$TMP_CONF" || {
+        rm -f "$TMP_CONF"
+        fatal "Failed to write HEV configuration."
+        return 1
+    }
+
+    chmod 600 "$TMP_CONF"
+    mv -f "$TMP_CONF" "$HEV_CONF" || {
+        rm -f "$TMP_CONF"
+        fatal "Failed to install HEV configuration."
+        return 1
+    }
+    return 0
+}
+
+start_hev() {
+    local _wait=0
+    local _pid=""
+
+    rm -f "$TUN2SOCKS_PID"
+
+    [ -x "$HEV_BIN" ] || {
+        fatal "HEV runtime not found at $HEV_BIN. Install the official hev-socks5-tunnel package."
+        return 1
+    }
+
+    write_hev_config || return 1
+
+    # Match the previous BadVPN lifecycle: discard only a stale tun0 left by
+    # an earlier Passwall-SSH start. HEV creates and configures tun0 itself.
+    if ip link show "$TUN_DEV" >/dev/null 2>&1; then
+        ip link del "$TUN_DEV" >/dev/null 2>&1 || {
+            fatal "Failed to remove stale $TUN_DEV before starting HEV."
+            return 1
+        }
+    fi
+
+    : > "$HEV_LOG"
+    "$HEV_BIN" "$HEV_CONF" >> "$HEV_LOG" 2>&1 </dev/null &
+    _pid=$!
+    printf '%s\n' "$_pid" > "$TUN2SOCKS_PID"
+
+    while [ "$_wait" -lt 10 ]; do
+        _pid=$(cat "$TUN2SOCKS_PID" 2>/dev/null)
+        if [ -z "$_pid" ] || ! pid_is_running "$_pid"; then
+            [ -s "$HEV_LOG" ] && tail -n 12 "$HEV_LOG" >> "$LOG"
+            fatal "HEV exited or failed to create its TUN interface."
+            return 1
+        fi
+
+        if ip link show "$TUN_DEV" 2>/dev/null | grep -q "UP"; then
+            relax_rp_filter
+            log "HEV is ready on $TUN_DEV (TCP-only, SOCKS5 127.0.0.1:1080)."
+            return 0
+        fi
+
+        sleep 1
+        _wait=$((_wait + 1))
+    done
+
+    [ -s "$HEV_LOG" ] && tail -n 12 "$HEV_LOG" >> "$LOG"
+    fatal "HEV did not bring $TUN_DEV UP within 10 seconds."
+    return 1
+}
+
+start_badvpn_udpcustom() {
+    local _wait=0
+    local _pid=""
+
     rm -f "$TUN2SOCKS_PID"
 
     if [ ! -x "$BADVPN_BIN" ]; then
@@ -200,60 +295,58 @@ start_tun2socks() {
         return 1
     fi
 
-    if [ "$MODE" = "udpcustom" ]; then
-        # Check the actual installed binary, not only the package version.
-        if ! "$BADVPN_BIN" --socks5-udp --help 2>&1 | grep -Fq -- "[--socks5-udp]"; then
-            fatal "Installed badvpn-tun2socks does not support --socks5-udp. Replace the binary with the updated CORE build."
-            return 1
-        fi
-
-        mkdir -p /var/run/passwall-ssh-udpcustom
-        : > "$BADVPN_LOG"
-
-        "$BADVPN_BIN" \
-            --tundev "$TUN_DEV" \
-            --netif-ipaddr 172.25.0.2 \
-            --netif-netmask 255.255.255.252 \
-            --socks-server-addr 127.0.0.1:1080 \
-            --socks5-udp \
-            --logger stdout \
-            --loglevel warning \
-            >> "$BADVPN_LOG" 2>&1 &
-    else
-        "$BADVPN_BIN" \
-            --tundev "$TUN_DEV" \
-            --netif-ipaddr 172.25.0.2 \
-            --netif-netmask 255.255.255.252 \
-            --socks-server-addr 127.0.0.1:1080 \
-            --udpgw-remote-server-addr "127.0.0.1:$UDPGW_PORT" \
-            >/dev/null 2>&1 &
+    # UDP Custom specifically requires the UDP-associate support in BadVPN.
+    if ! "$BADVPN_BIN" --socks5-udp --help 2>&1 | grep -Fq -- "[--socks5-udp]"; then
+        fatal "Installed badvpn-tun2socks does not support --socks5-udp. Replace the binary with the updated CORE build."
+        return 1
     fi
 
-    echo $! > "$TUN2SOCKS_PID"
+    mkdir -p /var/run/passwall-ssh-udpcustom
+    : > "$BADVPN_LOG"
 
-    local _wait=0
+    "$BADVPN_BIN" \
+        --tundev "$TUN_DEV" \
+        --netif-ipaddr 172.25.0.2 \
+        --netif-netmask 255.255.255.252 \
+        --socks-server-addr 127.0.0.1:1080 \
+        --socks5-udp \
+        --logger stdout \
+        --loglevel warning \
+        >> "$BADVPN_LOG" 2>&1 &
+
+    _pid=$!
+    printf '%s\n' "$_pid" > "$TUN2SOCKS_PID"
+
     while [ "$_wait" -lt 5 ]; do
-        PID=$(cat "$TUN2SOCKS_PID" 2>/dev/null)
-        if [ -z "$PID" ] || ! pid_is_running "$PID"; then
-            if [ "$MODE" = "udpcustom" ] && [ -s "$BADVPN_LOG" ]; then
-                tail -n 8 "$BADVPN_LOG" >> "$LOG"
-            fi
-            fatal "badvpn-tun2socks crashed or failed to start!"
+        _pid=$(cat "$TUN2SOCKS_PID" 2>/dev/null)
+        if [ -z "$_pid" ] || ! pid_is_running "$_pid"; then
+            [ -s "$BADVPN_LOG" ] && tail -n 8 "$BADVPN_LOG" >> "$LOG"
+            fatal "BadVPN UDP Custom tunnel crashed or failed to start."
             return 1
         fi
 
         if ip link show "$TUN_DEV" 2>/dev/null | grep -q "UP"; then
             return 0
         fi
+
         sleep 1
         _wait=$((_wait + 1))
     done
 
-    if [ "$MODE" = "udpcustom" ] && [ -s "$BADVPN_LOG" ]; then
-        tail -n 8 "$BADVPN_LOG" >> "$LOG"
-    fi
-    fatal "badvpn-tun2socks did not keep $TUN_DEV UP during startup!"
+    [ -s "$BADVPN_LOG" ] && tail -n 8 "$BADVPN_LOG" >> "$LOG"
+    fatal "BadVPN did not keep $TUN_DEV UP during UDP Custom startup."
     return 1
+}
+
+start_tun_engine() {
+    if [ "$MODE" = "udpcustom" ]; then
+        # UDP Custom still uses BadVPN's SOCKS5 UDP ASSOCIATE support.
+        create_tun || return 1
+        start_badvpn_udpcustom
+    else
+        # Regular SSH uses HEV. Its TUN device is created by HEV itself.
+        start_hev
+    fi
 }
 
 setup_nft() {
@@ -303,6 +396,17 @@ setup_nft() {
         add rule inet $NFT_TABLE output ip daddr $WAN_GW accept"
     fi
 
+    if [ "$MODE" != "udpcustom" ]; then
+        # HEV uses the SSH-Core SOCKS5 CONNECT endpoint: route TCP only.
+        # Keep LAN/gateway/DHCP exceptions above this block, but never leak UDP
+        # or IPv6 to the WAN during the TCP-only experiment.
+        RULES="$RULES
+        add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv4 meta l4proto udp drop
+        add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto udp drop
+        add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv6 drop
+        add rule inet $NFT_TABLE output meta nfproto ipv6 drop"
+    fi
+
     if [ -n "$NFT_IP_LIST" ]; then
         RULES="$RULES
         add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" ip daddr { $NFT_IP_LIST } accept
@@ -318,8 +422,8 @@ setup_nft() {
         add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set 1"
     else
         RULES="$RULES
-        add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta mark set 1
-        add rule inet $NFT_TABLE output meta l4proto { tcp, udp } meta mark set 1"
+        add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv4 meta l4proto tcp meta mark set 1
+        add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto tcp meta mark set 1"
     fi
 
     echo "$RULES" | nft -f - || { fatal "Failed to apply nftables rules"; return 1; }
@@ -574,16 +678,29 @@ start_smartdns() {
         fi
         return 0
     else
-        log "Checking UDP Support | Port : $UDPGW_PORT"
-        if nslookup github.com 1.1.1.1 >/dev/null 2>&1; then
-            echo "<font color=\"#00FFFF\">[$(date '+%Y-%m-%d %H:%M:%S')] NICE! Server supports UDP</font>" >> "$LOG"
-        else
-            log "WARNING: Server does not support UDP, or check the UDPGW port (default: 7300)."
-        fi
+        log "HEV TCP-only mode active: UDP and IPv6 are blocked; UDPGW is not used."
     fi
 }
 
+prepare_hev_tcp_mode() {
+    [ "$MODE" = "udpcustom" ] && return 0
+
+    case "$DNS_PROTO" in
+        UDP|udp)
+            DNS_PROTO="TCP"
+            log "HEV TCP-only mode: SmartDNS upstream UDP changed to TCP."
+            ;;
+        DoQ|DOQ|doq|DoH3|DOH3|doh3)
+            fatal "HEV TCP-only mode does not support DNS protocol $DNS_PROTO. Select TCP, DoT, or DoH."
+            return 1
+            ;;
+    esac
+    return 0
+}
+
 start() {
+    prepare_hev_tcp_mode || return 1
+
     LAN_IF=$(uci -q get network.lan.device)
     [ -z "$LAN_IF" ] && LAN_IF=$(uci -q get network.lan.ifname)
     [ -z "$LAN_IF" ] && LAN_IF="br-lan"
@@ -606,9 +723,8 @@ start() {
     fi
 
     resolve_server || return 1
-    create_tun || return 1
     log "Preparing VPN routes"
-    start_tun2socks || return 1
+    start_tun_engine || return 1
     setup_nft || return 1
     setup_route || return 1
     start_smartdns || return 1
@@ -628,7 +744,7 @@ stop() {
         fi
         rm -f "$TUN2SOCKS_PID"
     fi
-    rm -f "$BADVPN_LOG"
+    rm -f "$BADVPN_LOG" "$HEV_CONF" "$HEV_LOG"
 
     ip link del "$TUN_DEV" 2>/dev/null
     ip route flush table "$ROUTE_TABLE" 2>/dev/null

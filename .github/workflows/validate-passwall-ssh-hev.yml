@@ -1,0 +1,50 @@
+name: Validate Passwall-SSH HEV TCP mode
+
+on:
+  push:
+    branches:
+      - experiment/hev-tun-tcp-x86_64
+    paths:
+      - .github/workflows/validate-passwall-ssh-hev.yml
+      - package/passwall-ssh/Makefile
+      - package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
+      - package/passwall-ssh/files/usr/share/passwall-ssh/watchdog.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+
+      - name: Check shell syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          for file in \
+            package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh \
+            package/passwall-ssh/files/usr/share/passwall-ssh/watchdog.sh
+          do
+            echo "Checking $file"
+            sh -n "$file"
+          done
+
+      - name: Check HEV TCP-only wiring
+        shell: bash
+        run: |
+          set -euo pipefail
+          SSH=package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
+          MAKEFILE=package/passwall-ssh/Makefile
+          grep -Fq 'HEV_BIN="/usr/bin/hev-socks5-tunnel"' "$SSH"
+          grep -Fq '"$HEV_BIN" "$HEV_CONF"' "$SSH"
+          grep -Fq 'start_badvpn_udpcustom' "$SSH"
+          grep -Fq -- '--socks5-udp' "$SSH"
+          grep -Fq 'meta l4proto udp drop' "$SSH"
+          grep -Fq 'meta nfproto ipv6 drop' "$SSH"
+          grep -Fq 'DNS_PROTO="TCP"' "$SSH"
+          grep -Fq '+hev-socks5-tunnel' "$MAKEFILE"
+          ! grep -Fq -- '--udpgw-remote-server-addr' "$SSH"

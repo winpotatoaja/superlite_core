@@ -236,7 +236,7 @@ while true; do
     if [ -f "$TUN2SOCKS_PID" ]; then
         TUN_PID="$(cat "$TUN2SOCKS_PID" 2>/dev/null)"
         if ! pid_is_running "$TUN_PID"; then
-            trigger_restart "FATAL: badvpn-tun2socks crashed or died!"
+            trigger_restart "FATAL: HEV/BadVPN TUN engine crashed or died!"
         fi
     fi
 
