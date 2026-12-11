@@ -63,6 +63,23 @@ def wait_for_log_count(path, needle, count, process, timeout=12.0):
     )
 
 
+def wait_for_log_count(path, needle, count, process, timeout=12.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if file_text(path).count(needle) >= count:
+            return
+        if process.poll() is not None:
+            raise RuntimeError(
+                "process exited before log marker count " + repr(needle) +
+                " x" + str(count) + "\\n" + file_text(path)
+            )
+        time.sleep(0.05)
+    raise RuntimeError(
+        "timed out waiting for " + repr(needle) + " x" + str(count) +
+        "\\n" + file_text(path)
+    )
+
+
 def wait_for_port(port, process, log_path, timeout=15.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
