@@ -23,18 +23,25 @@ def section(source, start, end):
     return source[begin:finish]
 
 
-# 1. OPEN timeout states: transport-blocked requests restart the session;
-# sent requests fail only their SOCKS owner; abandoned SENT tokens are bounded.
+# 1. OPEN timeout states: only the actual send owner can pin the session;
+# queued-behind tokens are canceled locally; orphan recovery is capacity-based.
 require("g_pending_op == PENDING_OPEN &&\n                        g_pending_client == c" in core,
         "transport-blocked OPEN timeout is not scoped to the exact owner")
 require("libssh2_channel_direct_tcpip_open_is_sent(c->open_request)" in core,
         "remote-target timeout is not gated by SENT state")
 require("send_socks_err_and_close(epfd, c, 0x04)" in core,
         "remote target timeout does not fail only its SOCKS request")
-require("#define SSH_OPEN_ORPHAN_MAX_MS 150000LL" in core and
-        "orphan token exceeded" in core and
-        "orphan direct-tcpip OPEN exceeded lifetime" in core,
-        "orphan OPENs do not have a bounded session-recovery policy")
+require("SSH_OPEN_ORPHAN_MAX_MS" not in core and
+        "count_orphan_sent_direct_tcpip_opens()" in core and
+        "all direct-tcpip OPEN pipeline slots orphaned" in core and
+        "libssh2_session_pending_direct_tcpip_opens(session) >=" in core,
+        "orphan recovery is not gated by full pipeline exhaustion and queued demand")
+require("libssh2_channel_direct_tcpip_open_is_waiting_send_turn" in core and
+        "libssh2_channel_direct_tcpip_open_cancel_queued" in core and
+        "SSH_OPEN_SOFT_TO_MS" in core,
+        "accepted but unsent queued OPEN tokens lack safe local timeout/cancel")
+require("libssh2_channel_direct_tcpip_open_is_send_owner" in core,
+        "hard OPEN timeout is not scoped to the actual serialized send owner")
 require("SSH_CORE_DIRECT_TCPIP_OPEN_DNS_RESERVED 4U" in core and
         "c->target_port != 53U" in core,
         "DNS OPEN capacity is not reserved against web-target blackholes")
@@ -49,11 +56,25 @@ start_closing = section(core, "static void start_closing_client",
                         "static int client_read_epoll_allowed")
 require("release_client_admission_slot(c);" in start_closing,
         "OPEN orphan does not release local client admission capacity")
+require("libssh2_channel_direct_tcpip_open_cancel_queued" in start_closing,
+        "closing a queued-behind OPEN does not cancel its unsent token")
 require("client_slot_reserved" in core and
         "release_client_admission_slot(c);" in core,
         "global client admission slot can be released more than once")
 
-# 2. Live round-robin cursor: unlink repairs it before storage can be freed.
+# 2. Queued OPEN EAGAIN must not inherit a stale session OUTBOUND flag.
+opening = section(pump, "if (c->state == ST_SSH_OPENING)",
+                  "} else if (c->state == ST_RELAY)")
+require("libssh2_channel_direct_tcpip_open_is_waiting_send_turn" in opening and
+        opening.find("is_waiting_send_turn") <
+        opening.find("libssh2_session_block_directions(session)"),
+        "queued-behind OPEN EAGAIN can still become PENDING_OPEN from stale directions")
+require("libssh2_channel_direct_tcpip_open_is_waiting_send_turn" in patch23 and
+        "libssh2_channel_direct_tcpip_open_is_send_owner" in patch23 and
+        "libssh2_channel_direct_tcpip_open_cancel_queued" in patch23,
+        "libssh2 OPEN API lacks send-turn ownership and safe cancellation")
+
+# 3. Live round-robin cursor: unlink repairs it before storage can be freed.
 unlink = section(core, "static void unlink_client_from_active_list",
                  "static int free_client_storage")
 require("g_relay_rr_cursor == c" in unlink and
@@ -72,14 +93,14 @@ require("relay_rr_clients[" not in pump and
         "g_relay_rr_next_client_id" not in core,
         "stale pointer/old ID snapshot scheduler remains")
 
-# 3. No forced zero-timeout epoll spin while a serialized SSH operation waits.
+# 4. No forced zero-timeout epoll spin while a serialized SSH operation waits.
 force_block = section(core, "/* No zero-timeout epoll spin",
                       "uint32_t want_up = upstream_epoll_interest")
 require("if (g_pending_op == PENDING_NONE &&" in force_block and
         "force_next_tick = 1;" in force_block,
         "force-next-tick is not gated while a libssh2 operation is pending")
 
-# 4. S2C read quantum is computed once per scheduler pass and tracks S2C only.
+# 5. S2C read quantum is computed once per scheduler pass and tracks S2C only.
 require("long long      last_s2c_rx_ms;" in core and
         "#define S2C_ACTIVITY_WINDOW_MS 1000LL" in core,
         "S2C activity timestamp/window is missing")
@@ -93,12 +114,12 @@ require("size_t s2c_read_quantum = s2c_read_quantum_for_clients();" in pump and
 require("(c->s2c.used > 0U || recent_s2c_activity)" in core,
         "C2S-only traffic or generic activity still consumes S2C budget")
 
-# 5. Session pump preserves progress on both inbound EAGAIN and no-new-packet
+# 6. Session pump preserves progress on both inbound EAGAIN and no-new-packet
 # returns after earlier packets were consumed in the same call.
 require(patch22.count("return packets > 0U ? 1 : 0;") == 2,
         "session pump loses progress on one of its drained-input return paths")
 
-# 6. Pending direct-tcpip channel teardown removes queued DATA packets and
+# 7. Pending direct-tcpip channel teardown removes queued DATA packets and
 # rejects malformed OPEN confirmations with a zero remote packet size.
 release_channel = section(patch23, "static void direct_open_release_channel",
                           "static void direct_open_release_request")
@@ -113,7 +134,7 @@ require("remote_packet_size == 0U" in patch23 and
         "Invalid zero channel packet size" in patch23,
         "OPEN confirmation does not reject zero remote packet size")
 
-# 7. Pipeline bounds and packet window values agree between daemon and patches.
+# 8. Pipeline bounds and packet window values agree between daemon and patches.
 require("#define SSH_CORE_DIRECT_TCPIP_OPEN_MAX 16U" in core and
         "#define SSH_CORE_DIRECT_TCPIP_OPEN_PER_TARGET_MAX 8U" in core,
         "SSH-Core global/per-target OPEN limits are missing")
@@ -127,7 +148,7 @@ require("#define S2C_SSH_WINDOW_INITIAL_SIZE 16384U" in core and
         "#define S2C_SSH_READ_QUANTUM_MIN_BYTES 8192U" in core,
         "SSH-Core receive-window policy is not synchronized")
 
-# 8. Shutdown does not treat an ordinary ST_CLOSING channel as pinned caller
+# 9. Shutdown does not treat an ordinary ST_CLOSING channel as pinned caller
 # memory, and session_free does not wait on a stopped TLS notify fd.
 shutdown_guard = section(core, "static int has_pending_libssh2_work_for_shutdown",
                          "/* ============================================================")
@@ -154,4 +175,4 @@ require(all(pos >= 0 for pos in order) and order == sorted(order),
 require("Local close_notify is sent" in tls,
         "TLS shutdown still waits for peer close_notify")
 
-print("PASS: eight SSH-Core regression guard groups")
+print("PASS: nine SSH-Core regression guard groups")
