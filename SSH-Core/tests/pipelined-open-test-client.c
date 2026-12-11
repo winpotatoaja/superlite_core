@@ -362,9 +362,61 @@ static int run_reverse(unsigned int port)
     fprintf(stderr, "PASS: reversed confirmations mapped to the correct channel IDs (16/16)\n");
 
     /*
+     * Reproduce teardown with a live channel and a second direct-tcpip OPEN
+     * whose SSH packet is partially sent. The request owns packet.odata until
+     * session_free; freeing it without clearing the pending transport state
+     * makes the next channel_free see a pointer mismatch and return EAGAIN
+     * forever.
+     */
+    {
+        LIBSSH2_DIRECT_TCPIP_OPEN *partial_open = NULL;
+        LIBSSH2_CHANNEL *unused_channel = NULL;
+        long long send_deadline = monotonic_ms() + 3000LL;
+
+        libssh2_session_set_blocking(session, 0);
+        g_send_calls = 0U;
+        g_partial_calls = 0U;
+        g_forced_eagain = 0U;
+        g_fragment_sends = 1;
+        rc = libssh2_channel_direct_tcpip_open_start(
+            session, "127.0.0.1", BASE_PORT + TEST_COUNT + 20U,
+            "127.0.0.1", 50100, &partial_open);
+        if(!partial_open || (rc != 0 && rc != LIBSSH2_ERROR_EAGAIN)) {
+            fprintf(stderr, "CLIENT FAIL: teardown partial OPEN start rc=%d token=%p\\n",
+                    rc, (void *)partial_open);
+            cleanup_client(session, fd);
+            return 1;
+        }
+
+        while(g_forced_eagain == 0U && monotonic_ms() < send_deadline) {
+            rc = libssh2_channel_direct_tcpip_open_poll(
+                &partial_open, &unused_channel);
+            if(rc != LIBSSH2_ERROR_EAGAIN || unused_channel) {
+                fprintf(stderr, "CLIENT FAIL: teardown OPEN did not stay pending during partial send rc=%d\\n",
+                        rc);
+                cleanup_client(session, fd);
+                return 1;
+            }
+            wait_socket(fd, POLLOUT, 1);
+        }
+        if(g_forced_eagain == 0U || g_partial_calls == 0U ||
+           !libssh2_channel_direct_tcpip_open_is_send_owner(partial_open) ||
+           libssh2_channel_direct_tcpip_open_is_sent(partial_open) ||
+           libssh2_session_pending_direct_tcpip_opens(session) != 1U) {
+            fprintf(stderr, "CLIENT FAIL: failed to establish partial OPEN teardown state (partial=%u eagain=%u)\\n",
+                    g_partial_calls, g_forced_eagain);
+            cleanup_client(session, fd);
+            return 1;
+        }
+        g_fragment_sends = 0;
+        fprintf(stderr, "PASS: established active channels plus a partially sent OPEN before teardown\\n");
+    }
+
+    /*
      * Simulate the SSH-Core terminal callbacks after an upstream/modem loss.
-     * Leave all sixteen confirmed channels active; session_free must release
-     * their local channel state without waiting for peer CHANNEL_CLOSE replies.
+     * Leave sixteen confirmed channels active plus the partial OPEN above.
+     * session_free must discard the incomplete OPEN packet and release all
+     * local channel state without waiting for peer CHANNEL_CLOSE replies.
      */
     (void)shutdown(fd, SHUT_RDWR);
     close(fd);
@@ -378,10 +430,10 @@ static int run_reverse(unsigned int port)
     rc = libssh2_session_free(session);
     session = NULL;
     if(rc != 0) {
-        fprintf(stderr, "CLIENT FAIL: terminal session_free with 16 active channels returned %d\n", rc);
+        fprintf(stderr, "CLIENT FAIL: terminal session_free with active channels and partial OPEN returned %d\n", rc);
         return 1;
     }
-    fprintf(stderr, "PASS: terminal transport freed all sixteen active channels\n");
+    fprintf(stderr, "PASS: terminal transport freed active channels and partial OPEN state\n");
     return 0;
 }
 
