@@ -277,21 +277,44 @@ def phase_dns_reserve(server_bin, daemon_bin, hostkey, work_dir):
     try:
         daemon = start_daemon(daemon_bin, 22452, 1082, daemon_log, work_dir)
 
-        # Sixteen distinct non-DNS targets are intentionally left without
-        # OPEN confirmations. The daemon should send at most twelve of them,
-        # preserving four libssh2 pipeline slots for a subsequent DNS request.
-        for index in range(16):
+        # Nine concurrent OPENs to one target must produce only eight
+        # server-side requests; the ninth stays queued behind the per-target cap.
+        for _ in range(9):
+            pending_sockets.append(open_socks(1082, 50000, wait_open=False))
+
+        wait_for_log(server_log, "holding non-DNS OPEN #8", server, timeout=12.0)
+        time.sleep(0.2)
+        same_target = re.findall(
+            r"holding non-DNS OPEN #\\d+ port=50000", file_text(server_log)
+        )
+        if len(same_target) != 8:
+            raise RuntimeError(
+                "per-target OPEN cap was not eight; observed=" +
+                repr(same_target) + "\\n" + file_text(server_log)
+            )
+
+        # Four other unique non-DNS destinations fill the remaining four
+        # non-DNS slots (global ceiling 12); four more slots stay reserved for DNS.
+        for index in range(4):
             pending_sockets.append(
-                open_socks(1082, 50000 + index, wait_open=False)
+                open_socks(1082, 50001 + index, wait_open=False)
             )
 
         wait_for_log(server_log, "holding non-DNS OPEN #12", server, timeout=12.0)
-        time.sleep(0.5)
-        held = re.findall(r"holding non-DNS OPEN #(\d+)", file_text(server_log))
-        if not held or max(int(value) for value in held) != 12:
+        time.sleep(0.3)
+        held = re.findall(r"holding non-DNS OPEN #(\\d+)", file_text(server_log))
+        unique_target_counts = [
+            len(re.findall(r"holding non-DNS OPEN #\\d+ port=" + str(port),
+                           file_text(server_log)))
+            for port in range(50001, 50005)
+        ]
+        if (not held or max(int(value) for value in held) != 12 or
+                len(same_target) != 8 or unique_target_counts != [1, 1, 1, 1]):
             raise RuntimeError(
-                "non-DNS OPENs consumed reserved DNS capacity; held count=" +
-                repr(held) + "\n" + file_text(server_log)
+                "per-target/global non-DNS OPEN limits were violated; held=" +
+                repr(held) + " same_target=" + repr(same_target) +
+                " unique_targets=" + repr(unique_target_counts) +
+                "\\n" + file_text(server_log)
             )
 
         try:
