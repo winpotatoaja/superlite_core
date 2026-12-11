@@ -142,6 +142,19 @@ require(pump_start >= 0 and pump_end > pump_start and
         "if(rc > 0)" not in patch22[pump_start:pump_end],
         "session pump still ignores zero-return packets consumed by transport_read")
 
+# The session-free path must discard an incomplete OPEN transport packet
+# before freeing its borrowed request buffer, and close remaining channels
+# locally instead of retrying a mismatched partial packet forever.
+session_free_patch = section(patch23, "def patch_session_free",
+                             "def patch_public_header")
+require("session->direct_open_send_pending" in session_free_patch and
+        "session->packet.olen = 0;" in session_free_patch and
+        "session->packet.odata = NULL;" in session_free_patch and
+        "session->packet.osent = 0;" in session_free_patch and
+        "session->packet.ototal_num = 0;" in session_free_patch and
+        "session->socket_state = LIBSSH2_SOCKET_DISCONNECTED;" in session_free_patch,
+        "session-free does not discard a pending OPEN transport buffer before token cleanup")
+
 # 7. Pending direct-tcpip channel teardown removes queued DATA packets and
 # rejects malformed OPEN confirmations with a zero remote packet size.
 release_channel = section(patch23, "static void direct_open_release_channel",
