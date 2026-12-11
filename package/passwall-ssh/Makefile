@@ -11,7 +11,7 @@ define Package/passwall-ssh
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Passwall-SSH LuCI application with SSH, SlowDNS and UDP Custom
-  DEPENDS:=+libopenssl +libgnutls +zlib +ca-bundle +curl +resolveip +kmod-tun +dnsproxy +ip-full +luci-compat +(mips||mipsel):libatomic
+  DEPENDS:=+libopenssl +libgnutls +zlib +ca-bundle +curl +resolveip +kmod-tun +smartdns +ip-full +luci-compat +(mips||mipsel):libatomic
 endef
 
 define Package/passwall-ssh/description
