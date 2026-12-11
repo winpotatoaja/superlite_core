@@ -670,12 +670,14 @@ jobs:
 
           root = Path(sys.argv[1])
           counts = [int(x) for x in sys.argv[2].split()]
+          openssh_counts = {int(x) for x in sys.argv[3].split()}
           report = root / "concurrency-summary.txt"
+          modes = ("direct", "tunnel", "openssh")
           with report.open("w", encoding="utf-8") as out:
-              out.write("connections,direct_completed,direct_failed,direct_MiB_s,tunnel_completed,tunnel_failed,tunnel_MiB_s\n")
+              out.write("connections,direct_completed,direct_failed,direct_MiB_s,tunnel_completed,tunnel_failed,tunnel_MiB_s,openssh_completed,openssh_failed,openssh_MiB_s\\n")
               for count in counts:
                   values = []
-                  for mode in ("direct", "tunnel"):
+                  for mode in modes:
                       path = root / f"{mode}-{count}.txt"
                       data = {}
                       if path.exists():
@@ -683,12 +685,14 @@ jobs:
                               if "=" in line:
                                   key, value = line.split("=", 1)
                                   data[key] = value
+                      elif mode == "openssh" and count not in openssh_counts:
+                          data = {"completed_connections": "-", "failed_connections": "-", "aggregate_MiB_per_second": "-"}
                       values.extend([
                           data.get("completed_connections", "0"),
                           data.get("failed_connections", "unknown"),
                           data.get("aggregate_MiB_per_second", "unknown"),
                       ])
-                  out.write(str(count) + "," + ",".join(values) + "\n")
+                  out.write(str(count) + "," + ",".join(values) + "\\n")
           print(report.read_text())
           PY
 
@@ -700,8 +704,9 @@ jobs:
             echo "One authenticated SSH session is kept active for the entire sweep."
             echo "Concurrency levels: 1, 2, 4, 8, 16, 24, 32, 40."
             echo "At each level, direct-origin and SSH-Core SOCKS5 tests request identical 2.5 MB ranges per connection."
-            echo "Direct-origin tests run first; tunnel tests run second to reduce simultaneous load on the account."
-            echo "Reports: direct-N.txt, tunnel-N.txt, and concurrency-summary.txt."
+            echo "OpenSSH standard client is tested at 8, 16, 32, and 40 using the HTTP 101 ProxyCommand and SOCKS port 1081."
+            echo "All SSH tests use the same account and endpoint; OpenSSH and SSH-Core sessions run sequentially."
+            echo "Reports: direct-N.txt, tunnel-N.txt, openssh-N.txt, and concurrency-summary.txt."
             echo "Throughput is a QEMU-hosted integration result, not physical MT7621 hardware performance."
             echo "Account password was read from Actions secret and is not included in artifacts."
           } > "$ART/test-method.txt"
@@ -709,6 +714,9 @@ jobs:
           {
             echo "TCP core log key events:"
             grep -E 'SOCKS5 Listening|SSH Cipher|SSH Server|SSH Host Key|\\[QUEUE\\]|\\[PERF\\]|SSH session disconnected|SSH remote EOF|Authentication Failed' "$ART/tcp-core.log" || true
+            echo
+            echo "OpenSSH comparator events:"
+            grep -E 'Authenticated to|Local forwarding listening|remote software version|WS-PROXY|Connection closed|Disconnected' "$ART/openssh-client.log" || true
           } > "$ART/core-key-events.txt"
 
           if [[ "$SWEEP_OK" -ne 1 ]]; then
