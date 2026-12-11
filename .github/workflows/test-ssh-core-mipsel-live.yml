@@ -358,7 +358,7 @@ jobs:
 
           echo "No HTTP request or WebSocket upgrade is sent by this test."
           
-          echo "Starting direct SSH TCP account endpoint (port $TCP_SSH_PORT)."
+          echo "Starting direct SSH TCP account endpoint (port $SSH_PORT)."
           start_core tcp "$WORK_DIR/tcp.env"
           TCP_OK=1
           if ! python3 - "$TEST_URL" "$WORK_DIR/tcp-ranges" "$ART/tcp-ranges.txt" 40 0 <<'PY'
@@ -511,9 +511,9 @@ jobs:
           fi
           TCP_BYTES="$(awk -F= '$1=="total_bytes"{print $2}' "$ART/tcp-ranges.txt" 2>/dev/null || echo 0)"
           if [[ "$TCP_OK" -eq 1 ]]; then
-            echo "PASS: direct SSH TCP port $TCP_SSH_PORT transferred and reassembled $TCP_BYTES bytes using 40 channels."
+            echo "PASS: direct SSH TCP port $SSH_PORT transferred and reassembled $TCP_BYTES bytes using 40 channels."
           else
-            echo "FAIL: direct SSH TCP port $TCP_SSH_PORT completed only $TCP_BYTES bytes; see tcp-ranges.txt."
+            echo "FAIL: direct SSH TCP port $SSH_PORT completed only $TCP_BYTES bytes; see tcp-ranges.txt."
           fi
           stop_core
 
