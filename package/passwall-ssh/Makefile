@@ -11,14 +11,12 @@ define Package/passwall-ssh
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Passwall-SSH LuCI application with SSH, SlowDNS and UDP Custom
-  DEPENDS:=+libopenssl +libgnutls +zlib +ca-bundle +curl +resolveip +kmod-tun +ip-full +luci-compat +(mips||mipsel):libatomic
+  DEPENDS:=+smartdns +libopenssl +libgnutls +zlib +ca-bundle +curl +resolveip +kmod-tun +ip-full +luci-compat +(mips||mipsel):libatomic
 endef
-
-# SmartDNS is a separately built runtime; it is intentionally not a package dependency.
 
 define Package/passwall-ssh/description
  LuCI application with SSH, SlowDNS and UDP Custom transport.
- SmartDNS is provided separately and must be installed as a standalone runtime.
+ Uses the official OpenWrt SmartDNS package for DNS forwarding.
  UDP Custom binaries and ngtcp2 GnuTLS libraries are bundled for supported
  OpenWrt 24.10 and 25.12 architectures. GnuTLS and OpenSSL remain normal
  OpenWrt runtime dependencies.
