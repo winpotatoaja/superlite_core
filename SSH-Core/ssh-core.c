@@ -3681,6 +3681,12 @@ static void start_closing_client(int epfd, client_conn_t *c) {
     if (c->open_request) {
         c->abort_on_open = 1;
         c->cleanup_deadline_ms = 0;
+        if (g_log_backpressure) {
+            log_yellow("[SSH OPEN] local SOCKS owner closed; retaining libssh2 OPEN token (client=%llu; target=%s:%u; sent=%d)",
+                       (unsigned long long)c->client_id, c->target_host,
+                       (unsigned)c->target_port,
+                       libssh2_channel_direct_tcpip_open_is_sent(c->open_request));
+        }
         detach_client_fd(epfd, c);
         release_client_admission_slot(c);
         return;
