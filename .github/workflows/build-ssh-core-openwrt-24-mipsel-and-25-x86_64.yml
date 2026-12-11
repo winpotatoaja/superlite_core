@@ -44,14 +44,14 @@ jobs:
       EXPECTED_ELF_CLASS: ${{ matrix.expected_elf_class }}
       EXPECTED_ELF_DATA: ${{ matrix.expected_elf_data }}
       EXPECTED_ELF_MACHINE: ${{ matrix.expected_elf_machine }}
-      SOURCE_REF: fix/slow-dns-audit
+      SOURCE_REF: ${{ github.ref_name }}
       CORE_PACKAGE_VERSION: "1.0.1-r6"
 
     steps:
       - name: Checkout requested SSH-Core source branch
         uses: actions/checkout@v4
         with:
-          ref: fix/slow-dns-audit
+          ref: ${{ github.ref }}
           fetch-depth: 1
 
       - name: Validate SSH-Core source and package release
