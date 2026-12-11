@@ -1,4 +1,4 @@
-name: Live SSH-Core test - OpenWrt 24.10.8 mipsel_24kc
+name: Live direct SSH-Core test - OpenWrt 24.10.8 mipsel_24kc
 
 on:
   workflow_dispatch:
@@ -14,11 +14,11 @@ permissions:
 
 concurrency:
   group: ssh-core-mipsel-live-account-test
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   live-test:
-    name: MIPS runtime + live SSH + 40 SOCKS channels
+    name: MIPS runtime + direct SSH TCP/TLS + 40 SOCKS channels
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     env:
@@ -27,6 +27,7 @@ jobs:
       SUBTARGET: mt7621
       PACKAGE_ARCH: mipsel_24kc
       HOSTNAME_SSH: sg-public1.sshws.net
+      TLS_SSH_PORT: "443"
       SSH_USERNAME: fastssh.com-testssh
       TEST_URL: http://sgp.download.datapacket.com/100mb.bin
 
@@ -233,7 +234,7 @@ jobs:
           echo "MIPS interpreter: $STAGING/lib/ld-musl-mipsel-sf.so.1"
           readelf -d "$BIN" | grep 'NEEDED'
           qemu-mipsel-static -L "$STAGING" "$BIN" --help | tee dist/QEMU-HELP.txt
-          grep -F -- '-payload-file FILE' dist/QEMU-HELP.txt
+          grep -F -- '-socks 127.0.0.1:1080' dist/QEMU-HELP.txt
           echo "PASS: MIPS ELF and OpenWrt target shared-library runtime execute under QEMU."
           {
             cat sdk-info.txt
@@ -266,9 +267,6 @@ jobs:
           mkdir -p "$WORK_DIR" "$ART"
           ulimit -n 8192
 
-          PAYLOAD="$WORK_DIR/payload.txt"
-          printf '%s' 'GET / HTTP/1.1[crlf]Host: sg-public1.sshws.net[crlf]Upgrade: websocket[crlf][crlf]' > "$PAYLOAD"
-
           write_env() {
             local path="$1"
             local transport="$2"
@@ -296,8 +294,46 @@ jobs:
             chmod 600 "$path"
           }
 
-          write_env "$WORK_DIR/tcp.env" TCP 80
-          write_env "$WORK_DIR/tls.env" TLS 443
+          echo "Probing direct SSH services without HTTP/WebSocket payload."
+          TCP_SSH_PORT="$(python3 - "$HOSTNAME_SSH" <<'PY'
+          import socket
+          import sys
+
+          host = sys.argv[1]
+          selected = None
+          for port in (109, 143):
+              try:
+                  with socket.create_connection((host, port), timeout=8) as sock:
+                      sock.settimeout(8)
+                      data = bytearray()
+                      while b"\n" not in data and len(data) < 512:
+                          block = sock.recv(256)
+                          if not block:
+                              break
+                          data.extend(block)
+                  banner = bytes(data).split(b"\n", 1)[0].rstrip(b"\r")
+                  if banner.startswith(b"SSH-"):
+                      print(f"PASS: raw SSH banner on {host}:{port}: " +
+                            banner.decode("ascii", "replace"))
+                      selected = port
+                      break
+                  print(f"PROBE: {host}:{port} did not return an SSH banner")
+              except Exception as exc:
+                  print(f"PROBE: {host}:{port} unavailable: " +
+                        f"{type(exc).__name__}: {str(exc)[:120]}")
+          if selected is None:
+              raise SystemExit("No raw SSH banner found on ports 109 or 143.")
+          print(f"SSH_PORT_SELECTED={selected}")
+          PY
+          )"
+          TCP_SSH_PORT="$(printf '%s\\n' "$TCP_SSH_PORT" | sed -n 's/^SSH_PORT_SELECTED=//p' | tail -n 1)"
+          if [[ -z "$TCP_SSH_PORT" ]]; then
+            echo "::error::No direct SSH port was selected."
+            exit 1
+          fi
+          echo "Selected direct SSH TCP port: $TCP_SSH_PORT"
+          write_env "$WORK_DIR/tcp.env" TCP "$TCP_SSH_PORT"
+          write_env "$WORK_DIR/tls.env" TLS "$TLS_SSH_PORT"
           unset SSH_TEST_PASSWORD
 
           CORE_PID=""
@@ -307,7 +343,7 @@ jobs:
               kill -TERM "$CORE_PID" 2>/dev/null
               wait "$CORE_PID" 2>/dev/null
             fi
-            rm -f "$WORK_DIR"/*.env "$WORK_DIR"/*.pin "$PAYLOAD"
+            rm -f "$WORK_DIR"/*.env "$WORK_DIR"/*.pin
           }
           trap cleanup EXIT
 
@@ -322,7 +358,6 @@ jobs:
             fi
             qemu-mipsel-static -L "$STAGING" "$BIN" \
               -env "$envfile" \
-              -payload-file "$PAYLOAD" \
               -socks 127.0.0.1:1080 \
               -max-clients 128 \
               -tls-diag 1 \
@@ -361,70 +396,9 @@ jobs:
             done
           }
 
-          echo "Running independent TCP/WebSocket-to-SSH banner probe (no credentials)."
-          python3 - "$HOSTNAME_SSH" <<'PY'
-          import socket
-          import sys
-          import time
-
-          host = sys.argv[1]
-          request = (
-              b"GET / HTTP/1.1\r\n"
-              + b"Host: " + host.encode("ascii") + b"\r\n"
-              + b"Upgrade: websocket\r\n\r\n"
-          )
-          received = bytearray()
-          try:
-              with socket.create_connection((host, 80), timeout=10) as sock:
-                  sock.settimeout(10)
-                  sock.sendall(request)
-                  deadline = time.monotonic() + 10
-                  while b"\r\n\r\n" not in received and time.monotonic() < deadline:
-                      chunk = sock.recv(4096)
-                      if not chunk:
-                          break
-                      received.extend(chunk)
-                  marker = received.find(b"\r\n\r\n")
-                  if marker < 0:
-                      print("PROBE: no complete HTTP response headers")
-                      print("PROBE: received_bytes=", len(received))
-                      print("PROBE: response_prefix_hex=", bytes(received[:96]).hex())
-                  else:
-                      header = bytes(received[:marker]).decode("latin1", "replace")
-                      tail = bytes(received[marker + 4:])
-                      print("PROBE: HTTP status =", header.splitlines()[0] if header else "(empty)")
-                      print("PROBE: response_headers:")
-                      for line in header.splitlines()[1:]:
-                          if line.lower().startswith(("upgrade:", "connection:", "sec-websocket-")):
-                              print("  " + line[:180])
-                      if header.startswith("HTTP/1.1 101") or header.startswith("HTTP/1.0 101"):
-                          sock.sendall(b"SSH-2.0-OpenSSH_9.6\r\n")
-                          ssh_data = bytearray(tail)
-                          deadline = time.monotonic() + 6
-                          while b"\n" not in ssh_data and time.monotonic() < deadline:
-                              sock.settimeout(max(0.1, deadline - time.monotonic()))
-                              try:
-                                  chunk = sock.recv(4096)
-                              except socket.timeout:
-                                  break
-                              if not chunk:
-                                  break
-                              ssh_data.extend(chunk)
-                          print("PROBE: bytes_after_client_identification =", len(ssh_data))
-                          if ssh_data:
-                              first_line = bytes(ssh_data).split(b"\n", 1)[0][:160]
-                              print("PROBE: first_server_data_hex =", bytes(ssh_data[:96]).hex())
-                              if first_line.startswith(b"SSH-"):
-                                  print("PROBE: server_ssh_banner =", first_line.decode("ascii", "replace").rstrip("\r"))
-                              else:
-                                  print("PROBE: server_data_is_not_plain_ssh_banner")
-                      else:
-                          print("PROBE: upgrade was not accepted; no SSH banner test")
-          except Exception as exc:
-              print("PROBE: socket diagnostic failed:", type(exc).__name__, str(exc)[:200])
-          PY
-
-          echo "Starting TCP/WebSocket account endpoint (port 80)."
+          echo "No HTTP request or WebSocket upgrade is sent by this test."
+          
+          echo "Starting direct SSH TCP account endpoint (port $TCP_SSH_PORT)."
           start_core tcp "$WORK_DIR/tcp.env"
           TCP_OK=1
           if ! python3 - "$TEST_URL" "$WORK_DIR/tcp-ranges" "$ART/tcp-ranges.txt" 40 0 <<'PY'
@@ -577,13 +551,13 @@ jobs:
           fi
           TCP_BYTES="$(awk -F= '$1=="total_bytes"{print $2}' "$ART/tcp-ranges.txt" 2>/dev/null || echo 0)"
           if [[ "$TCP_OK" -eq 1 ]]; then
-            echo "PASS: TCP/WebSocket port 80 downloaded and reassembled $TCP_BYTES bytes using 40 channels."
+            echo "PASS: direct SSH TCP port $TCP_SSH_PORT transferred and reassembled $TCP_BYTES bytes using 40 channels."
           else
-            echo "FAIL: TCP/WebSocket port 80 completed only $TCP_BYTES bytes; see tcp-ranges.txt."
+            echo "FAIL: direct SSH TCP port $TCP_SSH_PORT completed only $TCP_BYTES bytes; see tcp-ranges.txt."
           fi
           stop_core
 
-          echo "Starting TLS/WebSocket account endpoint (port 443)."
+          echo "Starting direct TLS-wrapped SSH account endpoint (port $TLS_SSH_PORT; no HTTP payload)."
           start_core tls "$WORK_DIR/tls.env"
           TLS_OK=1
           if ! python3 - "$TEST_URL" "$WORK_DIR/tls-ranges" "$ART/tls-ranges.txt" 40 262144 <<'PY'
@@ -705,18 +679,18 @@ jobs:
           fi
           TLS_BYTES="$(awk -F= '$1=="total_bytes"{print $2}' "$ART/tls-ranges.txt" 2>/dev/null || echo 0)"
           if [[ "$TLS_OK" -eq 1 ]]; then
-            echo "PASS: TLS/WebSocket port 443 completed 40 simultaneous Range requests: $TLS_BYTES bytes."
+            echo "PASS: direct TLS SSH port $TLS_SSH_PORT completed 40 simultaneous Range requests: $TLS_BYTES bytes."
           else
-            echo "FAIL: TLS/WebSocket port 443 completed only $TLS_BYTES bytes; see tls-ranges.txt."
+            echo "FAIL: direct TLS SSH port $TLS_SSH_PORT completed only $TLS_BYTES bytes; see tls-ranges.txt."
           fi
           stop_core
 
           {
             echo "MIPS target: OpenWrt 24.10.8 ramips/mt7621 mipsel_24kc"
             echo "Runtime: qemu-mipsel-static using the matching OpenWrt SDK sysroot"
-            echo "TCP test: complete HTTP 100 MB object split into 40 simultaneous Range requests; success=$TCP_OK bytes=$TCP_BYTES"
-            echo "TLS test: 40 simultaneous 256 KiB HTTP Range requests; success=$TLS_OK bytes=$TLS_BYTES"
-            echo "One SSH session per transport; each concurrent transfer is a SOCKS5 direct-tcpip channel."
+            echo "TCP test: direct raw SSH on port $TCP_SSH_PORT, no HTTP/WebSocket payload; complete HTTP 100 MB object split into 40 simultaneous Range requests; success=$TCP_OK bytes=$TCP_BYTES"
+            echo "TLS test: raw TLS-wrapped SSH on port $TLS_SSH_PORT, no HTTP/WebSocket payload; 40 simultaneous 256 KiB HTTP Range requests; success=$TLS_OK bytes=$TLS_BYTES"
+            echo "One SSH session per transport; each concurrent transfer is a SOCKS5 direct-tcpip channel. No HTTP payload file or -payload-file argument is used."
             echo "Throughput is a QEMU-hosted integration result, not a physical MT7621 speed benchmark."
             echo "Account password was read from Actions secret and was not included in artifacts."
           } > "$ART/test-method.txt"
