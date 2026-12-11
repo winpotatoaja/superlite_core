@@ -576,7 +576,95 @@ jobs:
 
           stop_core
 
-          python3 - "$ART" "${SWEEP_COUNTS[*]}" <<'PY'
+          # OpenSSH uses the same raw TCP endpoint and HTTP Upgrade. The small
+          # ProxyCommand consumes only HTTP 101 headers, then relays SSH bytes.
+          cat > "$WORK_DIR/ws_proxy.py" <<'PY'
+          import select
+          import socket
+          import sys
+          import os
+
+          host, port = sys.argv[1], int(sys.argv[2])
+          sock = socket.create_connection((host, port), timeout=30)
+          request = (
+              f"GET / HTTP/1.1\\r\\n"
+              f"Host: {host}\\r\\n"
+              "Upgrade: websocket\\r\\n"
+              "Connection: Upgrade\\r\\n"
+              "\\r\\n"
+          ).encode("ascii")
+          sock.sendall(request)
+
+          response = bytearray()
+          while not response.endswith(b"\\r\\n\\r\\n"):
+              chunk = sock.recv(1)
+              if not chunk:
+                  raise RuntimeError("remote closed before HTTP Upgrade headers completed")
+              response.extend(chunk)
+              if len(response) > 16384:
+                  raise RuntimeError("HTTP Upgrade response headers exceeded 16 KiB")
+
+          status = bytes(response).split(b"\\r\\n", 1)[0]
+          if b" 101 " not in status:
+              raise RuntimeError("HTTP Upgrade rejected: " + status.decode("latin1", "replace"))
+          os.write(2, b"[WS-PROXY] " + status + b"\\n")
+
+          def write_all(fd, data):
+              view = memoryview(data)
+              while view:
+                  written = os.write(fd, view)
+                  view = view[written:]
+
+          stdin_open = True
+          try:
+              while True:
+                  readers = [sock]
+                  if stdin_open:
+                      readers.append(0)
+                  readable, _, _ = select.select(readers, [], [], 60)
+                  if not readable:
+                      continue
+                  for source in readable:
+                      if source is sock:
+                          data = sock.recv(65536)
+                          if not data:
+                              raise SystemExit(0)
+                          write_all(1, data)
+                      else:
+                          data = os.read(0, 65536)
+                          if not data:
+                              stdin_open = False
+                              try:
+                                  sock.shutdown(socket.SHUT_WR)
+                              except OSError:
+                                  pass
+                          else:
+                              sock.sendall(data)
+          finally:
+              sock.close()
+          PY
+
+          OPENSSH_COUNTS=(8 16 32 40)
+          if start_openssh; then
+            for count in "${OPENSSH_COUNTS[@]}"; do
+              echo "::group::OpenSSH SOCKS5 concurrency=${count}"
+              OPENSSH_DIR="$WORK_DIR/openssh-${count}"
+              OPENSSH_REPORT="$ART/openssh-${count}.txt"
+              if python3 "$SWEEP_SCRIPT" "$TEST_URL" "socks5h://127.0.0.1:1081" "$count" "$RANGE_BYTES" "$OPENSSH_DIR" "$OPENSSH_REPORT"; then
+                echo "OPENSSH PASS concurrency=${count}"
+              else
+                SWEEP_OK=0
+                echo "::warning::OpenSSH standard client failed at concurrency=${count}; continuing comparator sweep."
+              fi
+              echo "::endgroup::"
+            done
+          else
+            SWEEP_OK=0
+            echo "::error::OpenSSH comparator could not establish an authenticated WebSocket SSH session."
+          fi
+          stop_openssh
+
+          python3 - "$ART" "${SWEEP_COUNTS[*]}" "${OPENSSH_COUNTS[*]}" <<'PY'
           from pathlib import Path
           import sys
 
