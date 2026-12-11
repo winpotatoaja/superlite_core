@@ -69,7 +69,7 @@ static void authenticate(ssh_session session)
     fprintf(stderr, "SERVER: test client authenticated\n");
 }
 
-static int run_echo_server(ssh_session session, int hold_non_dns)
+static int run_echo_server(ssh_session session, int hold_non_dns, int hold_all)
 {
     ssh_message held[TEST_COUNT] = {0};
     ssh_channel channels[ECHO_CHANNEL_MAX] = {0};
@@ -86,12 +86,17 @@ static int run_echo_server(ssh_session session, int hold_non_dns)
                subtype == SSH_CHANNEL_DIRECT_TCPIP) {
                 int destination_port =
                     ssh_message_channel_request_open_destination_port(msg);
-                if(hold_non_dns && destination_port != 53 &&
+                if((hold_all || (hold_non_dns && destination_port != 53)) &&
                    held_count < TEST_COUNT) {
                     held[held_count++] = msg;
                     msg = NULL;
-                    fprintf(stderr, "SERVER: holding non-DNS OPEN #%u port=%d\n",
-                            held_count, destination_port);
+                    if(hold_all) {
+                        fprintf(stderr, "SERVER: holding OPEN #%u port=%d\n",
+                                held_count, destination_port);
+                    } else {
+                        fprintf(stderr, "SERVER: holding non-DNS OPEN #%u port=%d\n",
+                                held_count, destination_port);
+                    }
                 }
                 else if(channel_count < ECHO_CHANNEL_MAX) {
                     channels[channel_count] =
@@ -138,7 +143,7 @@ static int run_echo_server(ssh_session session, int hold_non_dns)
                 }
                 ssh_set_blocking(session, 0);
                 if(failed) {
-                    fprintf(stderr, "SERVER: echo write failed for channel %u\\n", i);
+                    fprintf(stderr, "SERVER: echo write failed for channel %u\n", i);
                     break;
                 }
             }
@@ -181,7 +186,8 @@ int main(int argc, char **argv)
     if(port == 0U || port > 65535U ||
        (strcmp(mode, "reverse") != 0 && strcmp(mode, "late") != 0 &&
         strcmp(mode, "hold") != 0 && strcmp(mode, "echo") != 0 &&
-        strcmp(mode, "dns-reserve") != 0))
+        strcmp(mode, "dns-reserve") != 0 &&
+        strcmp(mode, "orphan-hold") != 0))
         return 2;
 
     if(ssh_init() != SSH_OK)
@@ -204,8 +210,11 @@ int main(int argc, char **argv)
         fail("key exchange", session);
     authenticate(session);
 
-    if(strcmp(mode, "echo") == 0 || strcmp(mode, "dns-reserve") == 0) {
-        rc = run_echo_server(session, strcmp(mode, "dns-reserve") == 0);
+    if(strcmp(mode, "echo") == 0 || strcmp(mode, "dns-reserve") == 0 ||
+       strcmp(mode, "orphan-hold") == 0) {
+        rc = run_echo_server(session,
+                             strcmp(mode, "dns-reserve") == 0,
+                             strcmp(mode, "orphan-hold") == 0);
         goto cleanup;
     }
 
