@@ -8,7 +8,7 @@ LEGACY_SERVERS_BACKUP="/var/run/pw_dnsmasq_servers.bak"
 LEGACY_NORESOLV_BACKUP="/var/run/pw_dnsmasq_noresolv.bak"
 
 log() {
-    logger -t passwall-ssh-dnsmasq -- "$*" 2>/dev/null || true
+    logger -t passwall-ssh-dnsmasq "$*" 2>/dev/null || true
 }
 
 dnsmasq_configured() {
