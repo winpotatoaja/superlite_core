@@ -326,7 +326,7 @@ jobs:
           print(f"SSH_PORT_SELECTED={selected}")
           PY
           )"
-          TCP_SSH_PORT="$(printf '%s\\n' "$TCP_SSH_PORT" | sed -n 's/^SSH_PORT_SELECTED=//p' | tail -n 1)"
+          TCP_SSH_PORT="$(awk -F= '/^SSH_PORT_SELECTED=/{print $2}' <<< "$TCP_SSH_PORT")"
           if [[ -z "$TCP_SSH_PORT" ]]; then
             echo "::error::No direct SSH port was selected."
             exit 1
@@ -547,7 +547,7 @@ jobs:
           PY
           then
             TCP_OK=0
-            echo "::warning::TCP/WebSocket 40-range test failed; continuing to TLS diagnostics."
+            echo "::warning::Direct SSH TCP 40-range test failed; continuing to TLS diagnostics."
           fi
           TCP_BYTES="$(awk -F= '$1=="total_bytes"{print $2}' "$ART/tcp-ranges.txt" 2>/dev/null || echo 0)"
           if [[ "$TCP_OK" -eq 1 ]]; then
@@ -675,7 +675,7 @@ jobs:
           PY
           then
             TLS_OK=0
-            echo "::warning::TLS/WebSocket 40-range test failed."
+            echo "::warning::Direct TLS SSH 40-range test failed."
           fi
           TLS_BYTES="$(awk -F= '$1=="total_bytes"{print $2}' "$ART/tls-ranges.txt" 2>/dev/null || echo 0)"
           if [[ "$TLS_OK" -eq 1 ]]; then
