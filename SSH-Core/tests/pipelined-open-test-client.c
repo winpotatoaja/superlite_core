@@ -382,7 +382,7 @@ static int run_reverse(unsigned int port)
             session, "127.0.0.1", BASE_PORT + TEST_COUNT + 20U,
             "127.0.0.1", 50100, &partial_open);
         if(!partial_open || (rc != 0 && rc != LIBSSH2_ERROR_EAGAIN)) {
-            fprintf(stderr, "CLIENT FAIL: teardown partial OPEN start rc=%d token=%p\\n",
+            fprintf(stderr, "CLIENT FAIL: teardown partial OPEN start rc=%d token=%p\n",
                     rc, (void *)partial_open);
             cleanup_client(session, fd);
             return 1;
@@ -392,7 +392,7 @@ static int run_reverse(unsigned int port)
             rc = libssh2_channel_direct_tcpip_open_poll(
                 &partial_open, &unused_channel);
             if(rc != LIBSSH2_ERROR_EAGAIN || unused_channel) {
-                fprintf(stderr, "CLIENT FAIL: teardown OPEN did not stay pending during partial send rc=%d\\n",
+                fprintf(stderr, "CLIENT FAIL: teardown OPEN did not stay pending during partial send rc=%d\n",
                         rc);
                 cleanup_client(session, fd);
                 return 1;
@@ -403,13 +403,13 @@ static int run_reverse(unsigned int port)
            !libssh2_channel_direct_tcpip_open_is_send_owner(partial_open) ||
            libssh2_channel_direct_tcpip_open_is_sent(partial_open) ||
            libssh2_session_pending_direct_tcpip_opens(session) != 1U) {
-            fprintf(stderr, "CLIENT FAIL: failed to establish partial OPEN teardown state (partial=%u eagain=%u)\\n",
+            fprintf(stderr, "CLIENT FAIL: failed to establish partial OPEN teardown state (partial=%u eagain=%u)\n",
                     g_partial_calls, g_forced_eagain);
             cleanup_client(session, fd);
             return 1;
         }
         g_fragment_sends = 0;
-        fprintf(stderr, "PASS: established active channels plus a partially sent OPEN before teardown\\n");
+        fprintf(stderr, "PASS: established active channels plus a partially sent OPEN before teardown\n");
     }
 
     /*
