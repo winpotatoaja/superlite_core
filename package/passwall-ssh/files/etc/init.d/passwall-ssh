@@ -1,0 +1,407 @@
+#!/bin/sh /etc/rc.common
+
+#update
+START=90
+STOP=10
+
+LOG="/tmp/etc/passwall-ssh.log"
+STATE_FILE="/tmp/etc/passwall-ssh.state"
+ENV_FILE="/usr/share/passwall-ssh/passwall-ssh.env"
+PAYLOAD_FILE="/usr/share/passwall-ssh/passwall-ssh.payload"
+CORE_PID_FILE="/var/run/passwall-ssh-core.pid"
+UDPCUSTOM_PID_FILE="/var/run/passwall-ssh-udpcustom/udp-custom.pid"
+UDPCUSTOM_SUPERVISOR_PID="/var/run/passwall-ssh-udpcustom-supervisor.pid"
+HOSTKEY_PIN_FILE="/tmp/etc/passwall-ssh.hostkey"
+WATCHDOG_PID_FILE="/var/run/passwall-ssh-watchdog.pid"
+ROUTE_START_PID_FILE="/var/run/passwall-ssh-route-start.pid"
+SLOWDNS_SUPERVISOR_PID="/var/run/passwall-ssh-slowdns.pid"
+UDPCUSTOM_SCRIPT="/usr/share/passwall-ssh/passwall-ssh-udpcustom.sh"
+LOCK="/var/run/passwall-ssh.control.lock"
+LOCK_PID_FILE="$LOCK/pid"
+
+acquire_lock() {
+    local count=0
+    local owner=""
+
+    while ! mkdir "$LOCK" 2>/dev/null; do
+        owner="$(cat "$LOCK_PID_FILE" 2>/dev/null)"
+
+        case "$owner" in
+            ""|*[!0-9]*)
+                # A new lock briefly exists before its owner PID is written.
+                # Reclaim only an empty lock after several checks.
+                count=$((count+1))
+                if [ "$count" -ge 5 ] && [ ! -s "$LOCK_PID_FILE" ]; then
+                    rmdir "$LOCK" 2>/dev/null || true
+                    count=0
+                fi
+                ;;
+            *)
+                # Never remove a live owner's lock. Reclaim only stale PIDs.
+                if ! kill -0 "$owner" 2>/dev/null; then
+                    rm -f "$LOCK_PID_FILE"
+                    rmdir "$LOCK" 2>/dev/null || true
+                    count=0
+                fi
+                ;;
+        esac
+
+        sleep 1
+        count=$((count+1))
+        if [ "$count" -ge 30 ]; then
+            return 1
+        fi
+    done
+
+    if ! printf '%s\n' "$$" > "$LOCK_PID_FILE"; then
+        rmdir "$LOCK" 2>/dev/null || true
+        return 1
+    fi
+
+    trap 'release_lock' EXIT
+    return 0
+}
+
+release_lock() {
+    local owner=""
+    owner="$(cat "$LOCK_PID_FILE" 2>/dev/null)"
+    if [ "$owner" = "$$" ]; then
+        rm -f "$LOCK_PID_FILE"
+        rmdir "$LOCK" 2>/dev/null || true
+    fi
+    trap - EXIT
+}
+
+write_log() {
+    mkdir -p /tmp/etc
+    printf '<span color="#3C86AB">[%s] %s</span>\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"
+}
+
+stop_pid_file() {
+    local file="$1"
+    local pid=""
+    local tries=0
+    [ -f "$file" ] || return 0
+    pid="$(cat "$file" 2>/dev/null)"
+    case "$pid" in
+        ""|*[!0-9]*) ;;
+        *)
+            kill -TERM "$pid" >/dev/null 2>&1 || true
+            while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 8 ]; do
+                sleep 1
+                tries=$((tries+1))
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -KILL "$pid" >/dev/null 2>&1 || true
+            fi
+            ;;
+    esac
+    rm -f "$file"
+}
+
+stop_slowdns_supervisor() {
+    [ -f "$SLOWDNS_SUPERVISOR_PID" ] || return 0
+    local pid=""
+    local tries=0
+    pid="$(cat "$SLOWDNS_SUPERVISOR_PID" 2>/dev/null)"
+    case "$pid" in
+        ""|*[!0-9]*) ;;
+        *)
+            kill -TERM "$pid" >/dev/null 2>&1 || true
+            while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 20 ]; do
+                sleep 1
+                tries=$((tries+1))
+            done
+            if kill -0 "$pid" 2>/dev/null; then
+                kill -KILL "$pid" >/dev/null 2>&1 || true
+            fi
+            ;;
+    esac
+    rm -f "$SLOWDNS_SUPERVISOR_PID"
+}
+
+stop_udpcustom() {
+    UDPCUSTOM_CLEANED=0
+    if [ -f "$UDPCUSTOM_SUPERVISOR_PID" ]; then
+        local pid=""
+        local tries=0
+        pid="$(cat "$UDPCUSTOM_SUPERVISOR_PID" 2>/dev/null)"
+        case "$pid" in
+            ""|*[!0-9]*) ;;
+            *)
+                kill -TERM "$pid" >/dev/null 2>&1 || true
+                while kill -0 "$pid" 2>/dev/null && [ "$tries" -lt 15 ]; do
+                    sleep 1
+                    tries=$((tries+1))
+                done
+                if kill -0 "$pid" 2>/dev/null; then
+                    kill -KILL "$pid" >/dev/null 2>&1 || true
+                fi
+                ;;
+        esac
+        rm -f "$UDPCUSTOM_SUPERVISOR_PID"
+        UDPCUSTOM_CLEANED=1
+    fi
+
+    if [ -f "$UDPCUSTOM_PID_FILE" ]; then
+        if [ -f "$UDPCUSTOM_SCRIPT" ]; then
+            sh "$UDPCUSTOM_SCRIPT" stop >/dev/null 2>&1 || true
+        fi
+        stop_pid_file "$UDPCUSTOM_PID_FILE"
+        UDPCUSTOM_CLEANED=1
+    fi
+}
+
+stop_legacy_processes() {
+    for pid in $(ps w | awk '
+        /[p]asswall-ssh-http[.]lua/ ||
+        /[p]asswall-ssh-client[.]sh/ ||
+        /[s]tunnel \/usr\/share\/passwall-ssh\/stunnel[.]conf/ ||
+        /[s]shpass -e ssh -v -N -D 1080/ ||
+        /[n]c 127[.]0[.]0[.]1 8080/ ||
+        /[s]h \/usr\/share\/passwall-ssh\/watchdog[.]sh/ { print $1 }
+    '); do
+        kill -TERM "$pid" >/dev/null 2>&1 || true
+    done
+    rm -f /var/run/passwall-http.pid /var/run/passwall-stunnel.pid
+    rm -f /var/run/passwall-ssh-client.pid /var/run/passwall-client.pid
+}
+
+_stop() {
+    local FORCE_CLEANUP="$1"
+    local SLOWDNS_ACTIVE=0
+    local SELECTED_PROFILE=""
+    local SELECTED_MODE=""
+
+    SELECTED_PROFILE="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
+    if [ -n "$SELECTED_PROFILE" ]; then
+        SELECTED_MODE="$(uci -q get "passwall-ssh.$SELECTED_PROFILE.type" 2>/dev/null)"
+    fi
+
+    # Remember SlowDNS ownership before stop_slowdns_supervisor removes its PID file.
+    if [ "$SELECTED_MODE" = "slowdns" ] ||
+       [ -f "$SLOWDNS_SUPERVISOR_PID" ] ||
+       [ -f /var/run/passwall-ssh-slowdns/routing.resources ] ||
+       [ -f /etc/passwall-ssh-slowdns.dnsmasq.bak ]; then
+        SLOWDNS_ACTIVE=1
+    fi
+
+    echo "STOPPING" > "$STATE_FILE"
+
+    UDPCUSTOM_CLEANED=0
+    stop_slowdns_supervisor
+    stop_udpcustom
+    stop_pid_file "$WATCHDOG_PID_FILE"
+
+    local ROUTE_START_ACTIVE=0
+    if [ -f "$ROUTE_START_PID_FILE" ]; then
+        ROUTE_START_ACTIVE=1
+        stop_pid_file "$ROUTE_START_PID_FILE"
+    fi
+
+    if [ -f /tmp/state/passwall-ssh/current_rx ]; then
+        mkdir -p /usr/share/passwall-ssh
+        mv /tmp/state/passwall-ssh/current_rx /usr/share/passwall-ssh/last_rx 2>/dev/null || true
+        mv /tmp/state/passwall-ssh/current_tx /usr/share/passwall-ssh/last_tx 2>/dev/null || true
+        mv /tmp/state/passwall-ssh/current_conn /usr/share/passwall-ssh/last_conn 2>/dev/null || true
+    fi
+
+    # SlowDNS owns its tun0, routing, DNSProxy, and restoration lifecycle.
+    # Do not run the generic SSH cleanup over the same tunnel a second time.
+    local LEGACY_SSH_CLEANUP=0
+    if [ "$SLOWDNS_ACTIVE" = "1" ]; then
+        # During a profile switch, still clean independently-owned resources
+        # left by the regular SSH engine. tun0 alone is not a safe marker here.
+        if [ "$ROUTE_START_ACTIVE" = "1" ] ||
+           [ -f /var/run/passwall-ssh-tun2socks.pid ] ||
+           [ -f /var/run/passwall-ssh-smartdns.pid ] ||
+           [ -f /var/run/passwall-ssh-rp_filter.all ] ||
+           [ -f /var/run/pw_dnsmasq_servers.bak ] ||
+           [ -f /var/run/pw_dnsmasq_noresolv.bak ] ||
+           nft list table inet tunfw >/dev/null 2>&1; then
+            LEGACY_SSH_CLEANUP=1
+        fi
+    elif { [ "$FORCE_CLEANUP" = "1" ] && [ "$UDPCUSTOM_CLEANED" != "1" ]; } ||
+         [ "$ROUTE_START_ACTIVE" = "1" ] ||
+         [ -f /var/run/passwall-ssh-tun2socks.pid ] ||
+         [ -f /var/run/passwall-ssh-smartdns.pid ] ||
+         [ -f "$UDPCUSTOM_PID_FILE" ] ||
+         ip link show tun0 >/dev/null 2>&1; then
+        LEGACY_SSH_CLEANUP=1
+    fi
+
+    if [ "$LEGACY_SSH_CLEANUP" = "1" ]; then
+        sh /usr/share/passwall-ssh/passwall-ssh.sh stop >/dev/null 2>&1 || true
+    fi
+
+    stop_pid_file "$CORE_PID_FILE"
+    stop_pid_file "$UDPCUSTOM_PID_FILE"
+    for pid in $(pidof passwall-ssh-core 2>/dev/null); do
+        kill -TERM "$pid" >/dev/null 2>&1 || true
+    done
+    stop_legacy_processes
+
+    echo "STOPPED" > "$STATE_FILE"
+}
+
+_start() {
+    if [ -f /etc/config/passwall-ssh-slowdns ] && [ -x /usr/share/passwall-ssh/migrate-config.sh ]; then
+        sh /usr/share/passwall-ssh/migrate-config.sh >/dev/null 2>&1 || true
+    fi
+
+    local FORCE_CLEANUP="${1:-0}"
+    ENABLE="$(uci -q get passwall-ssh.main.enabled 2>/dev/null)"
+
+    if [ "$ENABLE" != "1" ]; then
+        _stop "$FORCE_CLEANUP"
+        rm -f "$HOSTKEY_PIN_FILE"
+        return 0
+    fi
+
+    SELECTED="$(uci -q get passwall-ssh.main.selected_profile 2>/dev/null)"
+    MODE=""
+    if [ -n "$SELECTED" ]; then
+        MODE="$(uci -q get "passwall-ssh.$SELECTED.type" 2>/dev/null)"
+    fi
+    [ -n "$MODE" ] || MODE="ssh"
+
+    HOSTKEY_PIN_ENABLED="$(uci -q get passwall-ssh.main.hostkey_pin 2>/dev/null)"
+    [ "$HOSTKEY_PIN_ENABLED" = "1" ] || rm -f "$HOSTKEY_PIN_FILE"
+
+    _stop "$FORCE_CLEANUP"
+    mkdir -p /tmp/etc
+    touch "$LOG"
+    echo "STARTING" > "$STATE_FILE"
+    rm -f /tmp/etc/passwall-ssh.auth_failed
+    rm -f /tmp/etc/passwall-ssh.kex_failed
+    rm -f /tmp/etc/passwall-ssh.need_restart
+
+    if [ -f /tmp/etc/passwall-ssh.is_retry ]; then
+        rm -f /tmp/etc/passwall-ssh.is_retry
+    else
+        rm -f /tmp/etc/passwall-ssh.retry
+    fi
+
+    if [ -z "$SELECTED" ] || ! uci -q show "passwall-ssh.$SELECTED" >/dev/null 2>&1; then
+        write_log "FAILED: no valid profile selected."
+        echo "ERROR" > "$STATE_FILE"
+        return 1
+    fi
+
+    PROFILE_NAME="$(uci -q get "passwall-ssh.$SELECTED.alias" 2>/dev/null)"
+    [ -n "$PROFILE_NAME" ] || PROFILE_NAME="$SELECTED"
+
+    if [ "$MODE" = "udpcustom" ]; then
+        UPS_IP="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="via"){print $(i+1); exit}}')"
+        UPS_IF="$(ip -4 route show default 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="dev"){print $(i+1); exit}}')"
+        echo "<font color=\"#00FF00\">[$(date '+%Y-%m-%d %H:%M:%S')] ── Starting Service ──</font>" >> "$LOG"
+        write_log "Using Mode : UDP Custom"
+        write_log "Using Profile : $PROFILE_NAME"
+        write_log "Upstream Interface: $UPS_IF ($UPS_IP)"
+
+        if [ ! -f "$UDPCUSTOM_SCRIPT" ] || ! sh "$UDPCUSTOM_SCRIPT" validate; then
+            write_log "UDP Custom failed to start. Check profile '$PROFILE_NAME'."
+            echo "ERROR" > "$STATE_FILE"
+            return 1
+        fi
+
+        sh "$UDPCUSTOM_SCRIPT" supervise &
+        UC_SUP_PID=$!
+        echo "$UC_SUP_PID" > "$UDPCUSTOM_SUPERVISOR_PID"
+        sleep 1
+        if ! kill -0 "$UC_SUP_PID" 2>/dev/null; then
+            rm -f "$UDPCUSTOM_SUPERVISOR_PID"
+            write_log "FAILED: UDP Custom supervisor exited during startup."
+            echo "ERROR" > "$STATE_FILE"
+            return 1
+        fi
+        return 0
+    fi
+
+    if [ "$MODE" = "slowdns" ]; then
+        if ! sh /usr/share/passwall-ssh/passwall-ssh-slowdns-apply.sh; then
+            write_log "SlowDNS configuration invalid. Check profile '$PROFILE_NAME'."
+            echo "ERROR" > "$STATE_FILE"
+            return 1
+        fi
+
+        /usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh &
+        echo $! > "$SLOWDNS_SUPERVISOR_PID"
+        return 0
+    fi
+
+    if ! sh /usr/share/passwall-ssh/passwall-ssh-apply.sh; then
+        write_log "FAILED: invalid SSH configuration."
+        echo "ERROR" > "$STATE_FILE"
+        return 1
+    fi
+
+    UPS_IP="$(ip route 2>/dev/null | awk '/default/ {print $3; exit}')"
+    UPS_IF="$(ip route 2>/dev/null | awk '/default/ {print $5; exit}')"
+
+    echo "<font color=\"#00FF00\">[$(date '+%Y-%m-%d %H:%M:%S')] ── Starting Service ──</font>" >> "$LOG"
+    write_log "Using Profile : $PROFILE_NAME"
+    write_log "Upstream Interface: $UPS_IF ($UPS_IP)"
+    write_log "Connecting to server"
+
+    /usr/share/passwall-ssh/watchdog.sh &
+    WATCHDOG_PID=$!
+    echo "$WATCHDOG_PID" > "$WATCHDOG_PID_FILE"
+    sleep 1
+    if ! kill -0 "$WATCHDOG_PID" 2>/dev/null; then
+        rm -f "$WATCHDOG_PID_FILE"
+        write_log "FAILED: watchdog exited during startup."
+        echo "ERROR" > "$STATE_FILE"
+        return 1
+    fi
+}
+
+start() {
+    acquire_lock || {
+        write_log "FAILED: another Passwall-SSH control operation is still running."
+        return 1
+    }
+    _start
+    release_lock
+}
+
+stop() {
+    acquire_lock || {
+        write_log "FAILED: another Passwall-SSH control operation is still running."
+        return 1
+    }
+    _stop 1
+    rm -f "$HOSTKEY_PIN_FILE" /tmp/etc/passwall-ssh.retry /tmp/etc/passwall-ssh.is_retry
+    release_lock
+}
+
+restart() {
+    acquire_lock || {
+        write_log "FAILED: another Passwall-SSH control operation is still running."
+        return 1
+    }
+    if [ ! -f /tmp/etc/passwall-ssh.is_retry ]; then
+        rm -f "$HOSTKEY_PIN_FILE"
+    fi
+    _start 1
+    local start_rc=$?
+    release_lock
+    return "$start_rc"
+}
+
+reload() {
+    restart
+}
+
+boot() {
+    if [ -f /etc/config/passwall-ssh-slowdns ] && [ -x /usr/share/passwall-ssh/migrate-config.sh ]; then
+        sh /usr/share/passwall-ssh/migrate-config.sh >/dev/null 2>&1 || true
+    fi
+
+    ENABLE="$(uci -q get passwall-ssh.main.enabled 2>/dev/null)"
+    if [ "$ENABLE" = "1" ]; then
+        start
+    else
+        echo "STOPPED" > "$STATE_FILE"
+    fi
+}

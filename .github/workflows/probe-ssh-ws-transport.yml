@@ -1,0 +1,132 @@
+name: Probe SSH-WS port 80 transport
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fix/slow-dns-audit
+    paths:
+      - .github/workflows/probe-ssh-ws-transport.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ssh-ws-transport-probe
+  cancel-in-progress: true
+
+jobs:
+  probe:
+    name: Raw TCP + HTTP Upgrade + SSH banner probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    env:
+      HOSTNAME_SSH: sg-public1.sshws.net
+      SSH_PORT: "80"
+    steps:
+      - name: Probe the endpoint without SSH-Core
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p probe-results
+          python3 - <<'PY'
+          import os
+          import socket
+          import sys
+          import time
+          from pathlib import Path
+
+          host = os.environ["HOSTNAME_SSH"]
+          port = int(os.environ["SSH_PORT"])
+          result_dir = Path("probe-results")
+          client_banner = b"SSH-2.0-OpenSSH_9.6\r\n"
+          request = (
+              f"GET / HTTP/1.1\r\n"
+              f"Host: {host}\r\n"
+              "Upgrade: websocket\r\n"
+              "Connection: Upgrade\r\n"
+              "\r\n"
+          ).encode("ascii")
+
+          print(f"Target: {host}:{port}")
+          print("Probe: plain TCP -> same HTTP Upgrade headers as SSH-Core -> SSH client identification")
+          print(f"Client SSH identification length: {len(client_banner)} bytes")
+
+          try:
+              with socket.create_connection((host, port), timeout=12) as sock:
+                  print(f"TCP_CONNECTED peer={sock.getpeername()}")
+                  sock.settimeout(8)
+                  sock.sendall(request)
+                  print(f"HTTP_UPGRADE_SENT bytes={len(request)}")
+
+                  response = bytearray()
+                  while not response.endswith(b"\r\n\r\n"):
+                      part = sock.recv(1)
+                      if not part:
+                          raise RuntimeError("remote closed before the HTTP response headers completed")
+                      response.extend(part)
+                      if len(response) > 16384:
+                          raise RuntimeError("HTTP response headers exceeded 16 KiB")
+
+                  response_bytes = bytes(response)
+                  (result_dir / "http-response.bin").write_bytes(response_bytes)
+                  response_text = response_bytes.decode("iso-8859-1", errors="replace")
+                  print("HTTP_RESPONSE_BEGIN")
+                  print(response_text.rstrip())
+                  print("HTTP_RESPONSE_END")
+
+                  status_line = response_text.splitlines()[0] if response_text else ""
+                  if " 101 " not in status_line:
+                      raise RuntimeError(f"expected HTTP 101, received: {status_line!r}")
+
+                  sock.sendall(client_banner)
+                  print(f"SSH_CLIENT_IDENTIFICATION_SENT bytes={len(client_banner)}")
+
+                  received = bytearray()
+                  deadline = time.monotonic() + 8.0
+                  peer_eof = False
+                  while time.monotonic() < deadline:
+                      sock.settimeout(max(0.1, deadline - time.monotonic()))
+                      try:
+                          chunk = sock.recv(4096)
+                      except socket.timeout:
+                          break
+                      if not chunk:
+                          peer_eof = True
+                          break
+                      received.extend(chunk)
+                      if b"\n" in received:
+                          break
+
+                  received_bytes = bytes(received)
+                  (result_dir / "post-upgrade-received.bin").write_bytes(received_bytes)
+                  print(f"POST_UPGRADE_RX_BYTES={len(received_bytes)}")
+                  print(f"POST_UPGRADE_PEER_EOF={int(peer_eof)}")
+                  if received_bytes:
+                      first_line = received_bytes.split(b"\n", 1)[0].rstrip(b"\\r")
+                      print(f"POST_UPGRADE_FIRST_LINE={first_line.decode('ascii', errors='backslashreplace')}")
+                      print(f"POST_UPGRADE_FIRST_BYTES_HEX={received_bytes[:64].hex()}")
+                  else:
+                      print("POST_UPGRADE_FIRST_LINE=<none>")
+                      print("POST_UPGRADE_FIRST_BYTES_HEX=<none>")
+
+                  if received_bytes.startswith(b"SSH-2.0-"):
+                      print("RESULT=PASS: server supplied an SSH-2.0 banner after HTTP 101")
+                  else:
+                      reason = "remote closed the socket" if peer_eof else "no SSH banner arrived within 8 seconds"
+                      print(f"RESULT=FAIL: {reason}")
+                      sys.exit(1)
+
+          except Exception as exc:
+              print(f"RESULT=FAIL: {type(exc).__name__}: {exc}")
+              sys.exit(1)
+          PY
+
+      - name: Upload raw probe evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-ws-transport-probe
+          path: probe-results/
+          if-no-files-found: warn
+          retention-days: 7

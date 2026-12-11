@@ -68,7 +68,7 @@ jobs:
             SSH-Core/libssh2_diag.h SSH-Core/spsc_rb.h \
             SSH-Core/tls_engine.c SSH-Core/tls_engine.h \
             SSH-Core/openwrt/Makefile \
-            SSH-Core/tools/prepare-libssh2.sh \\
+            SSH-Core/tools/prepare-libssh2.sh \
             SSH-Core/tools/libssh2/patches/23-pipelined-direct-tcpip-open.py; do
             test -s "$source"
           done

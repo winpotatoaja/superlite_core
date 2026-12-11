@@ -1,0 +1,433 @@
+name: SlowDNS NS Baseline A-B-A Validation
+
+on:
+  workflow_dispatch:
+
+# Keep one benchmark active: duplicate triggers must not share the same tunnel account.
+concurrency:
+  group: slowdns-ns-baseline-aba
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ns-baseline-a-b-a:
+    name: Baseline / post-revert / baseline on one runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      SLOWDNS_DOMAIN: ns-ten.duduls.my.id
+      SLOWDNS_RESOLVER: 8.8.8.8
+      SLOWDNS_USERNAME: yah
+      SLOWDNS_PUBKEY: ${{ secrets.SLOWDNS_PUBKEY }}
+      SLOWDNS_PASSWORD: ${{ secrets.SLOWDNS_PASSWORD }}
+
+    steps:
+      - name: Checkout pre-patch baseline
+        uses: actions/checkout@v4
+        with:
+          ref: 5e5e0c189aa6caaa2504f67412599d1d66746161
+          path: baseline
+
+      - name: Checkout post-revert client
+        uses: actions/checkout@v4
+        with:
+          ref: c22c234fa9f346edc7dd624dde44e7d992fb6426
+          path: reverted
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.4"
+          cache: true
+          cache-dependency-path: |
+            baseline/Slow-Dns/go.sum
+            reverted/Slow-Dns/go.sum
+
+      - name: Install packet and SSH test tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
+            tcpdump tshark sshpass
+
+      - name: Build baseline and post-revert clients
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          (
+            cd baseline/Slow-Dns
+            go mod download
+            go build -trimpath -o /tmp/slowdns-baseline ./slowdns
+          )
+          (
+            cd reverted/Slow-Dns
+            go mod download
+            go build -trimpath -o /tmp/slowdns-post-revert ./slowdns
+          )
+          sha256sum /tmp/slowdns-baseline /tmp/slowdns-post-revert \
+            | tee artifacts-binary-sha256.txt
+
+      - name: Run serial baseline A-B-A transfer and DNS capture
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p artifacts
+
+          if [[ -z "$SLOWDNS_PUBKEY" || ! "$SLOWDNS_PUBKEY" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "::error::SLOWDNS_PUBKEY must be a 64-character hexadecimal Actions Secret."
+            exit 1
+          fi
+          if [[ -z "$SLOWDNS_PASSWORD" ]]; then
+            echo "::error::SLOWDNS_PASSWORD is empty or unavailable."
+            exit 1
+          fi
+
+          RESOLVER_IFACE="$(ip -4 route get "$SLOWDNS_RESOLVER" | awk '{for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}')"
+          if [[ -z "$RESOLVER_IFACE" ]]; then
+            echo "::error::Could not determine the route interface for resolver."
+            ip -4 route get "$SLOWDNS_RESOLVER" || true
+            exit 1
+          fi
+          {
+            echo "resolver_interface=$RESOLVER_IFACE"
+            ip -4 route get "$SLOWDNS_RESOLVER"
+            echo "baseline_ref=5e5e0c189aa6caaa2504f67412599d1d66746161"
+            echo "post_revert_ref=c22c234fa9f346edc7dd624dde44e7d992fb6426"
+            echo "trial_order=baseline,post_revert,baseline"
+            echo "qtype=ns"
+            echo "kcp_profile=native"
+            echo "kcp_ack_no_delay=true"
+            echo "kcp_window=512"
+          } > artifacts/benchmark-info.txt
+          cat artifacts-binary-sha256.txt >> artifacts/benchmark-info.txt
+
+          TCPDUMP_PID=""
+          SLOWDNS_PID=""
+          SSH_PID=""
+
+          stop_trial_processes() {
+            set +e
+            if [[ -n "$SSH_PID" ]]; then
+              kill "$SSH_PID" 2>/dev/null
+              wait "$SSH_PID" 2>/dev/null
+              SSH_PID=""
+            fi
+            if [[ -n "$SLOWDNS_PID" ]]; then
+              kill "$SLOWDNS_PID" 2>/dev/null
+              wait "$SLOWDNS_PID" 2>/dev/null
+              SLOWDNS_PID=""
+            fi
+            if [[ -n "$TCPDUMP_PID" ]]; then
+              sudo kill -INT "$TCPDUMP_PID" 2>/dev/null
+              wait "$TCPDUMP_PID" 2>/dev/null
+              TCPDUMP_PID=""
+            fi
+            set -e
+          }
+          trap stop_trial_processes EXIT
+
+          capture_failed_trial_dns() {
+            local dir="$1" queries responses
+            tshark -r "$dir/dns.pcap" -Y "dns && udp.port == 53" \
+              -T fields -e dns.flags.response \
+              > "$dir/dns-response-flags.txt" 2> "$dir/tshark-failure.log" || true
+            queries="$(awk 'tolower($1) == "false" || $1 == "0" {n++} END {print n+0}' "$dir/dns-response-flags.txt")"
+            queries="${queries:-0}"
+            responses="$(awk 'tolower($1) == "true" || $1 == "1" {n++} END {print n+0}' "$dir/dns-response-flags.txt")"
+            responses="${responses:-0}"
+            {
+              echo "dns_queries_captured=$queries"
+              echo "dns_responses_captured=$responses"
+              if [[ "$queries" -gt 0 && "$responses" -eq 0 ]]; then
+                echo "diagnosis=outbound_dns_queries_without_captured_responses"
+              elif [[ "$queries" -eq 0 ]]; then
+                echo "diagnosis=no_decoded_dns_queries_captured"
+              else
+                echo "diagnosis=dns_responses_captured"
+              fi
+            } | tee "$dir/dns-capture-diagnostic.txt"
+          }
+
+          run_trial() {
+            local trial_id="$1"
+            local binary="$2"
+            local dir="artifacts/$trial_id"
+            mkdir -p "$dir"
+
+            echo "::group::Trial $trial_id"
+            echo "binary=$binary" | tee "$dir/trial-info.txt"
+            sha256sum "$binary" >> "$dir/trial-info.txt"
+
+            sudo tcpdump -i "$RESOLVER_IFACE" -nn -s 0 -U -w "$dir/dns.pcap" \
+              "udp and host $SLOWDNS_RESOLVER and port 53" \
+              2> "$dir/tcpdump.log" &
+            TCPDUMP_PID=$!
+            sleep 2
+            if ! kill -0 "$TCPDUMP_PID" 2>/dev/null; then
+              echo "::error::tcpdump failed to start for $trial_id."
+              cat "$dir/tcpdump.log" || true
+              return 1
+            fi
+
+            "$binary" \
+              -verbose \
+              -noise-timeout 75s \
+              -qtype ns \
+              -kcp-profile native \
+              -kcp-ack-no-delay true \
+              -kcp-window 512 \
+              -udp "$SLOWDNS_RESOLVER:53" \
+              -pubkey "$SLOWDNS_PUBKEY" \
+              "$SLOWDNS_DOMAIN" 127.0.0.1:2222 \
+              > "$dir/slowdns.log" 2>&1 &
+            SLOWDNS_PID=$!
+
+            local listener_ready=0
+            for _ in $(seq 1 90); do
+              if grep -Fq "local TCP listener ready at 127.0.0.1:2222" "$dir/slowdns.log"; then
+                listener_ready=1
+                break
+              fi
+              if ! kill -0 "$SLOWDNS_PID" 2>/dev/null; then
+                echo "::error::SlowDNS exited before listener readiness ($trial_id)."
+                tail -n 160 "$dir/slowdns.log" || true
+                return 1
+              fi
+              sleep 1
+            done
+            if [[ "$listener_ready" != "1" ]]; then
+              echo "::error::Noise handshake/listener timeout ($trial_id)."
+              tail -n 160 "$dir/slowdns.log" || true
+              return 1
+            fi
+
+            export SSHPASS="$SLOWDNS_PASSWORD"
+            sshpass -e ssh \
+              -l "$SLOWDNS_USERNAME" \
+              -p 2222 \
+              -vv -E "$dir/ssh.log" \
+              -N -D 127.0.0.1:1080 \
+              -o ConnectTimeout=15 \
+              -o ExitOnForwardFailure=yes \
+              -o ServerAliveInterval=15 \
+              -o ServerAliveCountMax=3 \
+              -o Compression=no \
+              -o NumberOfPasswordPrompts=1 \
+              -o PubkeyAuthentication=no \
+              -o PreferredAuthentications=password \
+              -o UserKnownHostsFile=/dev/null \
+              -o StrictHostKeyChecking=no \
+              127.0.0.1 \
+              > "$dir/ssh-output.log" 2>&1 &
+            SSH_PID=$!
+            unset SSHPASS
+
+            local ssh_ready=0
+            for _ in $(seq 1 30); do
+              if grep -Fq "Authenticated to" "$dir/ssh.log" 2>/dev/null &&
+                 kill -0 "$SSH_PID" 2>/dev/null; then
+                ssh_ready=1
+                break
+              fi
+              if ! kill -0 "$SSH_PID" 2>/dev/null; then
+                echo "::error::SSH authentication failed ($trial_id)."
+                tail -n 160 "$dir/ssh.log" || true
+                cat "$dir/ssh-output.log" || true
+                return 1
+              fi
+              sleep 1
+            done
+            if [[ "$ssh_ready" != "1" ]]; then
+              echo "::error::SSH/SOCKS5 did not become ready ($trial_id)."
+              tail -n 160 "$dir/ssh.log" || true
+              return 1
+            fi
+
+            local curl_start curl_end curl_rc
+            curl_start="$(date -u +%s.%N)"
+            printf 'curl_start_epoch=%s\n' "$curl_start" > "$dir/curl-interval.txt"
+            set +e
+            curl --ipv4 --silent --show-error --location \
+              --socks5-hostname 127.0.0.1:1080 \
+              --connect-timeout 20 --max-time 60 \
+              --output /dev/null \
+              --write-out $'http_code=%{http_code}\nbytes_downloaded=%{size_download}\naverage_bytes_per_second=%{speed_download}\ntotal_seconds=%{time_total}\nremote_ip=%{remote_ip}\n' \
+              http://sgp.download.datapacket.com/100mb.bin \
+              > "$dir/curl-result.txt" 2> "$dir/curl-error.log"
+            curl_rc=$?
+            curl_end="$(date -u +%s.%N)"
+            set -e
+            printf 'curl_end_epoch=%s\n' "$curl_end" >> "$dir/curl-interval.txt"
+            printf 'curl_exit_code=%s\n' "$curl_rc" | tee -a "$dir/curl-result.txt"
+            cat "$dir/curl-result.txt"
+            if [[ "$curl_rc" != "0" && "$curl_rc" != "28" ]]; then
+              echo "::error::curl failed unexpectedly ($trial_id)."
+              cat "$dir/curl-error.log" || true
+              return 1
+            fi
+
+            stop_trial_processes
+
+            tshark -r "$dir/dns.pcap" -Y "dns && udp.port == 53" \
+              -T fields -E separator=$'\t' -E occurrence=f \
+              -e frame.time_epoch -e ip.src -e ip.dst \
+              -e udp.srcport -e udp.dstport -e dns.id \
+              -e dns.flags.response -e dns.flags.rcode -e dns.flags.truncated \
+              -e dns.qry.type -e dns.qry.name -e dns.count.answers -e frame.len \
+              > "$dir/dns-fields.tsv" 2> "$dir/tshark.log" || true
+
+            python3 - "$dir" <<'PY' > "$dir/dns-stats.txt"
+          import collections
+          import math
+          import pathlib
+          import statistics
+          import sys
+
+          directory = pathlib.Path(sys.argv[1])
+          interval = {}
+          for line in (directory / "curl-interval.txt").read_text().splitlines():
+              key, value = line.split("=", 1)
+              interval[key] = float(value)
+          start = interval["curl_start_epoch"]
+          end = interval["curl_end_epoch"]
+
+          rows = []
+          for line in (directory / "dns-fields.tsv").read_text().splitlines():
+              p = line.split("\t")
+              if len(p) < 13 or not p[0]:
+                  continue
+              try:
+                  t = float(p[0])
+                  if not start <= t <= end:
+                      continue
+                  rows.append({
+                      "t": t, "src": p[1], "dst": p[2],
+                      "sport": p[3], "dport": p[4], "id": p[5],
+                      "response": p[6].strip().lower() in ("1", "true", "yes"),
+                      "rcode": int(p[7] or 0),
+                      "tc": p[8].strip().lower() in ("1", "true", "yes"),
+                      "qtype": p[9], "qname": p[10].strip().lower().rstrip("."),
+                  })
+              except (ValueError, IndexError):
+                  pass
+
+          queries = [r for r in rows if not r["response"]]
+          responses = [r for r in rows if r["response"]]
+          pending = collections.defaultdict(collections.deque)
+          rtts = []
+          unmatched_responses = 0
+          for row in sorted(rows, key=lambda x: x["t"]):
+              if not row["response"]:
+                  key = (row["src"], row["dst"], row["sport"], row["dport"],
+                         row["id"], row["qname"], row["qtype"])
+                  pending[key].append(row["t"])
+              else:
+                  key = (row["dst"], row["src"], row["dport"], row["sport"],
+                         row["id"], row["qname"], row["qtype"])
+                  queue = pending.get(key)
+                  if queue:
+                      sent = queue.popleft()
+                      rtts.append((row["t"] - sent) * 1000)
+                      if not queue:
+                          pending.pop(key, None)
+                  else:
+                      unmatched_responses += 1
+
+          qtypes = collections.Counter(r["qtype"] for r in queries)
+          rcodes = collections.Counter(r["rcode"] for r in responses)
+          print(f"curl_interval_seconds={end-start:.6f}")
+          print(f"dns_queries_in_curl_interval={len(queries)}")
+          print(f"dns_responses_in_curl_interval={len(responses)}")
+          print(f"dns_query_rate_per_second={len(queries)/(end-start):.3f}" if end > start else "dns_query_rate_per_second=n/a")
+          print(f"matched_dns_transactions={len(rtts)}")
+          print(f"unmatched_queries_at_interval_end={sum(len(q) for q in pending.values())}")
+          print(f"unmatched_responses={unmatched_responses}")
+          print(f"matched_rtt_p50_ms={statistics.median(rtts):.3f}" if rtts else "matched_rtt_p50_ms=n/a")
+          if rtts:
+              sr = sorted(rtts)
+              print(f"matched_rtt_p95_ms={sr[min(len(sr)-1, math.ceil(.95*len(sr))-1)]:.3f}")
+          print(f"truncated_responses={sum(r['tc'] for r in responses)}")
+          print(f"query_qtypes={dict(qtypes)}")
+          print(f"response_rcodes={dict(rcodes)}")
+          PY
+            cat "$dir/dns-stats.txt"
+            grep "HTTPCustom poll stats" "$dir/slowdns.log" | tail -n 1 \
+              | tee "$dir/poll-stats-last-snapshot.txt" || true
+
+            stop_trial_processes
+            echo "::endgroup::"
+            sleep 5
+          }
+
+          echo "Cooling down the DNS endpoint for 600 seconds before the first baseline NS trial"
+          sleep 600
+
+          if run_trial "A1-baseline-first" /tmp/slowdns-baseline; then
+            echo 'status=success' > artifacts/A1-baseline-first/trial-status.txt
+          else
+            echo 'status=failed' > artifacts/A1-baseline-first/trial-status.txt
+            stop_trial_processes
+            echo "::endgroup::"
+            capture_failed_trial_dns "artifacts/A1-baseline-first"
+            echo "::warning::First baseline NS trial failed; preserving its PCAP and continuing."
+          fi
+
+          echo "Cooling down the DNS endpoint for 600 seconds before post-revert trial B"
+          sleep 600
+
+          if run_trial "B-post-revert-middle" /tmp/slowdns-post-revert; then
+            echo 'status=success' > artifacts/B-post-revert-middle/trial-status.txt
+          else
+            echo 'status=failed' > artifacts/B-post-revert-middle/trial-status.txt
+            stop_trial_processes
+            echo "::endgroup::"
+            capture_failed_trial_dns "artifacts/B-post-revert-middle"
+            echo "::warning::Post-revert NS trial failed; preserving its PCAP and continuing."
+          fi
+
+          echo "Cooling down the DNS endpoint for 600 seconds before baseline repeat A2"
+          sleep 600
+
+          if run_trial "A2-baseline-repeat" /tmp/slowdns-baseline; then
+            echo 'status=success' > artifacts/A2-baseline-repeat/trial-status.txt
+          else
+            echo 'status=failed' > artifacts/A2-baseline-repeat/trial-status.txt
+            stop_trial_processes
+            echo "::endgroup::"
+            capture_failed_trial_dns "artifacts/A2-baseline-repeat"
+            echo "::warning::Final baseline NS trial failed; preserving its PCAP."
+          fi
+
+          {
+            echo "trial,curl_bytes,curl_bytes_per_second,http_code,status"
+            for trial in A1-baseline-first B-post-revert-middle A2-baseline-repeat; do
+              result="artifacts/$trial/curl-result.txt"
+              status_file="artifacts/$trial/trial-status.txt"
+              status="not_run"
+              if [[ -f "$status_file" ]]; then
+                status="$(awk -F= '$1=="status"{print $2}' "$status_file")"
+              fi
+              if [[ -f "$result" ]]; then
+                bytes="$(awk -F= '$1=="bytes_downloaded"{print $2}' "$result")"
+                speed="$(awk -F= '$1=="average_bytes_per_second"{print $2}' "$result")"
+                code="$(awk -F= '$1=="http_code"{print $2}' "$result")"
+              else
+                bytes=""
+                speed=""
+                code=""
+              fi
+              echo "$trial,$bytes,$speed,$code,$status"
+            done
+          } | tee artifacts/summary.csv
+
+      - name: Upload baseline A-B-A logs and packet captures
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slowdns-ns-baseline-aba-${{ github.run_id }}
+          path: |
+            artifacts/
+            artifacts-binary-sha256.txt
+          if-no-files-found: warn
+          retention-days: 7

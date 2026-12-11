@@ -1,0 +1,241 @@
+package main
+
+import (
+	"encoding/binary"
+	"io"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/xtaci/smux"
+	"www.bamsoftware.com/git/dnstt.git/dns"
+)
+
+func makeTestKCPPush(conv, sn, ts uint32, payload []byte) []byte {
+	packet := make([]byte, 24+len(payload))
+	binary.LittleEndian.PutUint32(packet[0:4], conv)
+	packet[4] = 81 // KCP PUSH
+	binary.LittleEndian.PutUint32(packet[8:12], ts)
+	binary.LittleEndian.PutUint32(packet[12:16], sn)
+	binary.LittleEndian.PutUint32(packet[20:24], uint32(len(payload)))
+	copy(packet[24:], payload)
+	return packet
+}
+
+func TestHTTPcustomKCPPushKeyIgnoresRetransmissionTimestamp(t *testing.T) {
+	const conv = uint32(0x12345678)
+	payload := []byte("handshake")
+	first := makeTestKCPPush(conv, 7, 100, payload)
+	retransmission := makeTestKCPPush(conv, 7, 900, payload)
+
+	firstKey, ok := httpCustomKCPPushKey(first, conv)
+	if !ok {
+		t.Fatal("first packet was not recognized as KCP PUSH")
+	}
+	retryKey, ok := httpCustomKCPPushKey(retransmission, conv)
+	if !ok {
+		t.Fatal("retransmission was not recognized as KCP PUSH")
+	}
+	if firstKey != retryKey {
+		t.Fatalf("retransmission key changed with timestamp: %q != %q", firstKey, retryKey)
+	}
+
+	differentSequence := makeTestKCPPush(conv, 8, 900, payload)
+	differentKey, ok := httpCustomKCPPushKey(differentSequence, conv)
+	if !ok {
+		t.Fatal("different sequence packet was not recognized as KCP PUSH")
+	}
+	if firstKey == differentKey {
+		t.Fatal("different KCP sequence numbers must have different keys")
+	}
+}
+
+func TestHTTPcustomNameCarrierRejectsNamePastRData(t *testing.T) {
+	domain, err := dns.ParseName("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := make([]byte, 64)
+	rdata := []byte{5, 'x'} // Claims a 5-byte label but RDLENGTH is only 2.
+	copy(wire[12:], rdata)
+	rr := dns.RR{Data: rdata, RDataOffset: 12}
+
+	if _, err := decodeHTTPcustomNameCarrier(wire, rr, httpCustomQTypeNS, domain); err == nil {
+		t.Fatal("expected an error when the encoded name crosses the RDATA boundary")
+	}
+}
+
+func TestHTTPcustomNameCarrierRejectsUnexpectedDomainSuffix(t *testing.T) {
+	domain, err := dns.ParseName("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rdata := []byte{
+		8, 'M', 'F', 'R', 'G', 'G', 'Z', 'D', 'F',
+		5, 'o', 't', 'h', 'e', 'r',
+		3, 'n', 'e', 't',
+		0,
+	}
+	wire := make([]byte, 12+len(rdata))
+	copy(wire[12:], rdata)
+	rr := dns.RR{Data: rdata, RDataOffset: 12}
+
+	if _, err := decodeHTTPcustomNameCarrier(wire, rr, httpCustomQTypeNS, domain); err == nil {
+		t.Fatal("expected an error for a target outside the configured domain")
+	}
+}
+
+func TestHTTPcustomNameCarrierAllowsCompressedNameWithinRDataBounds(t *testing.T) {
+	domain, err := dns.ParseName("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wire := make([]byte, 64)
+	// Encode a preceding question name so the compression pointer follows
+	// a real earlier DNS name rather than arbitrary bytes.
+	wire[5] = 1 // QDCOUNT
+	questionName := []byte{
+		8, 'M', 'F', 'R', 'G', 'G', 'Z', 'D', 'F',
+		7, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+		3, 'c', 'o', 'm',
+		0,
+	}
+	copy(wire[12:], questionName)
+	rdataOffset := 12 + len(questionName) + 4 // QTYPE + QCLASS
+	wire[rdataOffset] = 0xc0
+	wire[rdataOffset+1] = 12
+	rr := dns.RR{Data: []byte{0xc0, 12}, RDataOffset: rdataOffset}
+
+	decoded, err := decodeHTTPcustomNameCarrier(wire, rr, httpCustomQTypeNS, domain)
+	if err != nil {
+		t.Fatalf("valid compressed name was rejected: %v", err)
+	}
+	if string(decoded) != "abcde" {
+		t.Fatalf("decoded payload = %q, want %q", decoded, "abcde")
+	}
+}
+
+func TestHandlePreservesResponseAfterLocalHalfClose(t *testing.T) {
+	listener, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	app, err := net.DialTCP("tcp", nil, listener.Addr().(*net.TCPAddr))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Close()
+
+	local, err := listener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+
+	clientTransport, serverTransport := net.Pipe()
+	clientConfig := smux.DefaultConfig()
+	clientConfig.Version = 2
+	serverConfig := smux.DefaultConfig()
+	serverConfig.Version = 2
+
+	clientSession, err := smux.Client(clientTransport, clientConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer clientSession.Close()
+
+	serverSession, err := smux.Server(serverTransport, serverConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer serverSession.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	if err := app.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+
+	handleDone := make(chan error, 1)
+	go func() {
+		handleDone <- handle(local, clientSession, 0x12345678)
+	}()
+
+	remoteStream, err := serverSession.AcceptStream()
+	if err != nil {
+		t.Fatalf("accept remote stream: %v", err)
+	}
+	defer remoteStream.Close()
+	if err := remoteStream.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := app.Write([]byte("request")); err != nil {
+		t.Fatalf("write request: %v", err)
+	}
+	if err := app.CloseWrite(); err != nil {
+		t.Fatalf("half-close local TCP write side: %v", err)
+	}
+
+	request, err := io.ReadAll(remoteStream)
+	if err != nil {
+		t.Fatalf("read request until stream EOF: %v", err)
+	}
+	if string(request) != "request" {
+		t.Fatalf("remote request = %q, want %q", request, "request")
+	}
+
+	if _, err := remoteStream.Write([]byte("response")); err != nil {
+		t.Fatalf("write remote response after receiving EOF: %v", err)
+	}
+	if err := remoteStream.CloseWrite(); err != nil {
+		t.Fatalf("half-close remote stream write side: %v", err)
+	}
+
+	response, err := io.ReadAll(app)
+	if err != nil {
+		t.Fatalf("read local response after half-close: %v", err)
+	}
+	if string(response) != "response" {
+		t.Fatalf("local response = %q, want %q", response, "response")
+	}
+
+	select {
+	case err := <-handleDone:
+		if err != nil {
+			t.Fatalf("handle: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("handle did not finish after both TCP directions closed")
+	}
+}
+
+
+
+
+func TestHTTPcustomNameCarrierAcceptsDNSTTInvalidSuffix(t *testing.T) {
+	domain, err := dns.ParseName("example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first label is Base32("abcde"); dnstt.invalid is a framing
+	// suffix emitted by some NS responders, not encoded payload.
+	rdata := []byte{
+		8, 'M', 'F', 'R', 'G', 'G', 'Z', 'D', 'F',
+		5, 'd', 'n', 's', 't', 't',
+		7, 'i', 'n', 'v', 'a', 'l', 'i', 'd',
+		0,
+	}
+	wire := make([]byte, 12+len(rdata))
+	copy(wire[12:], rdata)
+	rr := dns.RR{Data: rdata, RDataOffset: 12}
+
+	decoded, err := decodeHTTPcustomNameCarrier(wire, rr, httpCustomQTypeNS, domain)
+	if err != nil {
+		t.Fatalf("valid dnstt.invalid carrier was rejected: %v", err)
+	}
+	if string(decoded) != "abcde" {
+		t.Fatalf("decoded payload = %q, want %q", decoded, "abcde")
+	}
+}

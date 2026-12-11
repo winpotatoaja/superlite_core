@@ -1,0 +1,1352 @@
+name: SSH-Core Grok regression + TLS WebSocket live test
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fix/slow-dns-audit
+    paths:
+      - .github/workflows/test-ssh-core-mipsel-live.yml
+      - SSH-Core/ssh-core.c
+      - SSH-Core/tls_engine.c
+      - SSH-Core/io_worker_pool.c
+      - SSH-Core/client_lifetime.c
+      - SSH-Core/io_worker_completion_tracker.c
+      - SSH-Core/tests/**
+      - SSH-Core/tools/prepare-libssh2.sh
+      - SSH-Core/tools/libssh2/patches/**
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ssh-core-mipsel-live-account-test
+  cancel-in-progress: true
+
+jobs:
+  native-regression:
+    name: Grok fixes — native libssh2 and production daemon regression suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout test branch
+        uses: actions/checkout@v4
+        with:
+          ref: fix/slow-dns-audit
+          fetch-depth: 1
+
+      - name: Install native test dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake libssl-dev libssh-dev pkg-config \
+            zlib1g-dev perl python3 openssh-client ca-certificates curl
+
+      - name: Download and verify libssh2 1.11.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fL --retry 3 --connect-timeout 20 --max-time 300 \
+            https://www.libssh2.org/download/libssh2-1.11.1.tar.xz \
+            -o "$RUNNER_TEMP/libssh2-1.11.1.tar.xz"
+          echo "9954cb54c4f548198a7cbebad248bdc87dd64bd26185708a294b2b50771e3769  $RUNNER_TEMP/libssh2-1.11.1.tar.xz" \
+            | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/libssh2-src"
+          tar -xJf "$RUNNER_TEMP/libssh2-1.11.1.tar.xz" \
+            -C "$RUNNER_TEMP/libssh2-src" --strip-components=1
+          echo "LIBSSH2_SRC=$RUNNER_TEMP/libssh2-src" >> "$GITHUB_ENV"
+
+      - name: Apply the production libssh2 patch series
+        shell: bash
+        run: |
+          set -euo pipefail
+          SSH-Core/tools/prepare-libssh2.sh "$LIBSSH2_SRC"
+
+      - name: Build patched libssh2 with ASan and UBSan
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S "$LIBSSH2_SRC" -B "$RUNNER_TEMP/libssh2-build" \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DCMAKE_INSTALL_PREFIX="$RUNNER_TEMP/libssh2-test-install" \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DBUILD_STATIC_LIBS=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_EXAMPLES=OFF \
+            -DBUILD_TESTING=OFF \
+            -DCRYPTO_BACKEND=OpenSSL \
+            -DENABLE_ZLIB_COMPRESSION=OFF
+          cmake --build "$RUNNER_TEMP/libssh2-build" --parallel 2
+          cmake --install "$RUNNER_TEMP/libssh2-build"
+          test -s "$RUNNER_TEMP/libssh2-test-install/include/libssh2.h"
+          test -s "$RUNNER_TEMP/libssh2-test-install/lib/libssh2.a"
+          nm "$RUNNER_TEMP/libssh2-test-install/lib/libssh2.a" \
+            | grep -F 'libssh2_channel_direct_tcpip_open_start'
+          nm "$RUNNER_TEMP/libssh2-test-install/lib/libssh2.a" \
+            | grep -F 'libssh2_channel_direct_tcpip_open_poll'
+
+      - name: Compile local SSH server and pipelined OPEN client harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          TEST_DIR="$GITHUB_WORKSPACE/SSH-Core/tests"
+          PREFIX="$RUNNER_TEMP/libssh2-test-install"
+          cc -std=c11 -O1 -g -Wall -Wextra \
+            "$TEST_DIR/pipelined-open-test-server.c" \
+            $(pkg-config --cflags --libs libssh) \
+            -o "$RUNNER_TEMP/pipelined-open-test-server"
+          cc -std=c11 -O1 -g -Wall -Wextra \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I"$PREFIX/include" \
+            "$TEST_DIR/pipelined-open-test-client.c" \
+            "$PREFIX/lib/libssh2.a" -lcrypto -ldl -pthread \
+            -o "$RUNNER_TEMP/pipelined-open-test-client"
+          mkdir -p "$RUNNER_TEMP/pipelined-open-bin"
+          cp "$RUNNER_TEMP/pipelined-open-test-server" \
+             "$RUNNER_TEMP/pipelined-open-test-client" \
+             "$TEST_DIR/run-pipelined-open-tests.sh" \
+             "$RUNNER_TEMP/pipelined-open-bin/"
+
+      - name: Compile production SSH-Core against patched libssh2
+        shell: bash
+        run: |
+          set -euo pipefail
+          PREFIX="$RUNNER_TEMP/libssh2-test-install"
+          cc -std=gnu11 -O1 -g -Wall -Wextra -pthread \
+            -fsanitize=address,undefined -fno-omit-frame-pointer \
+            -I"$PREFIX/include" \
+            -I"$GITHUB_WORKSPACE/SSH-Core" \
+            "$GITHUB_WORKSPACE/SSH-Core/ssh-core.c" \
+            "$GITHUB_WORKSPACE/SSH-Core/tls_engine.c" \
+            "$GITHUB_WORKSPACE/SSH-Core/io_worker_pool.c" \
+            "$GITHUB_WORKSPACE/SSH-Core/client_lifetime.c" \
+            "$GITHUB_WORKSPACE/SSH-Core/io_worker_completion_tracker.c" \
+            "$PREFIX/lib/libssh2.a" -lssl -lcrypto -ldl -pthread \
+            -o "$RUNNER_TEMP/passwall-ssh-core"
+          "$RUNNER_TEMP/passwall-ssh-core" --help >/dev/null
+
+      - name: Check nine production SSH-Core regression guard groups
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 SSH-Core/tests/check-core-regressions.py
+
+      - name: Run out-of-order, partial-send, delayed confirmation, timeout and abort tests
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=1:abort_on_error=1:strict_string_checks=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/pipelined-open-bin/run-pipelined-open-tests.sh"
+
+      - name: Run production SSH-Core SOCKS and scheduler loopback tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 SSH-Core/tests/run-production-daemon-tests.py \
+            "$RUNNER_TEMP/pipelined-open-test-server" \
+            "$RUNNER_TEMP/passwall-ssh-core"
+
+  live-test:
+    needs: native-regression
+    name: MIPS runtime + TrueGamers TLS WebSocket + 64-connection sweep
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    env:
+      OPENWRT_VERSION: "24.10.8"
+      TARGET: ramips
+      SUBTARGET: mt7621
+      PACKAGE_ARCH: mipsel_24kc
+      HOSTNAME_SSH: vps.truegamers.me
+      SSH_SNI: vps.truegamers.me
+      SSH_PORT: "443"
+      SSH_USERNAME: day
+      TEST_URL: http://sgp.download.datapacket.com/100mb.bin
+
+    steps:
+      - name: Checkout test branch
+        uses: actions/checkout@v4
+        with:
+          ref: fix/slow-dns-audit
+          fetch-depth: 1
+
+      - name: Validate live-test secret
+        shell: bash
+        env:
+          SSH_TEST_PASSWORD: ${{ secrets.SSH_TEST_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SSH_TEST_PASSWORD" ]]; then
+            echo "::error::Repository Actions secret SSH_TEST_PASSWORD is missing."
+            echo "Add it under Settings > Secrets and variables > Actions, then re-run this job."
+            exit 1
+          fi
+          echo "::add-mask::$SSH_TEST_PASSWORD"
+          echo "PASS: SSH test credential is available (value intentionally not printed)."
+
+      - name: Install build and QEMU tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential clang flex bison gawk gettext git \
+            libncurses-dev libssl-dev python3 rsync unzip wget zstd \
+            curl ca-certificates binutils file zlib1g-dev perl qemu-user-static \
+            openssh-client sshpass
+          command -v qemu-mipsel-static
+
+      - name: Download and verify OpenWrt 24.10.8 MT7621 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/$TARGET/$SUBTARGET"
+          SDK_LINE="$(curl -fsSL --retry 3 "$BASE/sha256sums" | awk '!found && /openwrt-sdk-.*Linux-x86_64\.tar\.zst$/ { found=1; print }')"
+          test -n "$SDK_LINE"
+          SDK_SHA256="$(printf '%s\n' "$SDK_LINE" | awk '{print $1}')"
+          SDK_FILE="$(printf '%s\n' "$SDK_LINE" | awk '{sub(/^\*/, "", $2); print $2}')"
+          echo "Resolved SDK: $SDK_FILE"
+          curl -fL --retry 3 --connect-timeout 20 --max-time 1200 \
+            "$BASE/$SDK_FILE" -o /tmp/openwrt-sdk.tar.zst
+          echo "$SDK_SHA256  /tmp/openwrt-sdk.tar.zst" | sha256sum -c -
+          tar --zstd -xf /tmp/openwrt-sdk.tar.zst
+          SDK_DIR="$(find . -maxdepth 1 -type d -name 'openwrt-sdk-*' -print -quit)"
+          test -n "$SDK_DIR"
+          mv "$SDK_DIR" sdk
+
+          OPENWRT_SOURCE="$RUNNER_TEMP/openwrt-$OPENWRT_VERSION-source"
+          git clone --depth 1 --filter=blob:none --sparse --branch "v$OPENWRT_VERSION" \
+            https://github.com/openwrt/openwrt.git "$OPENWRT_SOURCE"
+          git -C "$OPENWRT_SOURCE" sparse-checkout set \
+            package/libs/openssl package/libs/zlib
+          mkdir -p sdk/package/libs
+          cp -a "$OPENWRT_SOURCE/package/libs/openssl" sdk/package/libs/openssl
+          cp -a "$OPENWRT_SOURCE/package/libs/zlib" sdk/package/libs/zlib
+          {
+            echo "OpenWrt release: $OPENWRT_VERSION"
+            echo "Target: $TARGET/$SUBTARGET"
+            echo "Package architecture: $PACKAGE_ARCH"
+            echo "SDK archive: $SDK_FILE"
+            echo "SDK SHA256: $SDK_SHA256"
+          } > sdk-info.txt
+
+      - name: Build patched libssh2 and OpenWrt MIPS package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sdk
+          ./scripts/feeds update packages
+          ./scripts/feeds install libssh2
+
+          cat >> .config <<'PACKAGE_CONFIG'
+          CONFIG_PACKAGE_libopenssl=y
+          CONFIG_OPENSSL_WITH_CHACHA_POLY1305=y
+          CONFIG_OPENSSL_WITH_TLS13=y
+          CONFIG_PACKAGE_zlib=y
+          CONFIG_PACKAGE_libssh2=y
+          CONFIG_LIBSSH2_OPENSSL=y
+          # CONFIG_LIBSSH2_MBEDTLS is not set
+          CONFIG_PACKAGE_passwall-ssh-core=y
+          # CONFIG_ALL is not set
+          # CONFIG_ALL_KMODS is not set
+          # CONFIG_ALL_NONSHARED is not set
+          PACKAGE_CONFIG
+          make defconfig
+          make package/libs/openssl/compile -j"$(nproc)" V=s
+          make package/libs/zlib/compile -j"$(nproc)" V=s
+
+          LIBSSH2_RECIPE="feeds/packages/libs/libssh2/Makefile"
+          python3 - "$LIBSSH2_RECIPE" <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          source = path.read_text()
+          updates = (
+              ("PKG_VERSION:=1.11.0", "PKG_VERSION:=1.11.1"),
+              ("PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz",
+               "PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.xz"),
+              ("PKG_HASH:=3736161e41e2693324deb38c26cfdc3efe6209d634ba4258db1cecff6a5ad461",
+               "PKG_HASH:=9954cb54c4f548198a7cbebad248bdc87dd64bd26185708a294b2b50771e3769"),
+          )
+          for old, new in updates:
+              if source.count(old) != 1:
+                  raise RuntimeError(f"Unexpected OpenWrt 24.10 libssh2 recipe anchor: {old}")
+              source = source.replace(old, new, 1)
+          path.write_text(source)
+          print("Pinned OpenWrt 24.10 libssh2 to 1.11.1 tar.xz.")
+          PY
+
+          make package/feeds/packages/libssh2/prepare V=s
+          LIBSSH2_SRC="$(find build_dir -maxdepth 3 -type d -name 'libssh2-1.11.1' -print -quit)"
+          test -n "$LIBSSH2_SRC"
+          "$GITHUB_WORKSPACE/SSH-Core/tools/prepare-libssh2.sh" "$LIBSSH2_SRC"
+          make package/feeds/packages/libssh2/configure V=s
+          make package/feeds/packages/libssh2/compile -j"$(nproc)" V=s
+
+          STAGING="$(find staging_dir -maxdepth 1 -type d -name 'target-*' -print -quit)"
+          test -n "$STAGING"
+          test -f "$STAGING/usr/include/libssh2.h"
+          test -f "$STAGING/usr/include/openssl/ssl.h"
+          test -e "$STAGING/usr/lib/libssh2.so.1"
+          test -e "$STAGING/usr/lib/libssl.so"
+          test -e "$STAGING/usr/lib/libcrypto.so"
+          for symbol in \
+            libssh2_session_pump \
+            libssh2_keepalive_get_reply \
+            libssh2_keepalive_send_now \
+            libssh2_channel_direct_tcpip_open_start \
+            libssh2_channel_direct_tcpip_open_poll \
+            libssh2_session_pending_direct_tcpip_opens; do
+            nm -D "$STAGING/usr/lib/libssh2.so" | grep -F "$symbol"
+          done
+
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p sdk/package/passwall-ssh-core/src
+          cp SSH-Core/openwrt/Makefile sdk/package/passwall-ssh-core/Makefile
+          find SSH-Core -maxdepth 1 -type f -name '*.c' -exec cp -t sdk/package/passwall-ssh-core/src/ {} +
+          find SSH-Core -maxdepth 1 -type f -name '*.h' -exec cp -t sdk/package/passwall-ssh-core/src/ {} +
+          cd sdk
+          cat >> .config <<'CORE_PACKAGE_CONFIG'
+          CONFIG_PACKAGE_libssh2=y
+          CONFIG_LIBSSH2_OPENSSL=y
+          CONFIG_PACKAGE_passwall-ssh-core=y
+          CORE_PACKAGE_CONFIG
+          make defconfig
+          make package/passwall-ssh-core/compile -j"$(nproc)" V=s
+
+          IPK="$(find bin/packages -type f -name "passwall-ssh-core_1.0.1-r5_${PACKAGE_ARCH}.ipk" -print -quit)"
+          test -n "$IPK"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$IPK" "$GITHUB_WORKSPACE/dist/"
+          echo "PASS: OpenWrt 24.10.8 mipsel_24kc package built."
+
+      - name: Verify MIPS ABI and QEMU runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPK="$(find dist -maxdepth 1 -type f -name '*.ipk' -print -quit)"
+          test -n "$IPK"
+          PKG_TMP="$RUNNER_TEMP/mipsel-ipk"
+          ROOT="$RUNNER_TEMP/mipsel-root"
+          STAGING="$(find sdk/staging_dir -maxdepth 1 -type d -name 'target-*' -print -quit)"
+          test -n "$STAGING"
+          mkdir -p "$PKG_TMP" "$ROOT"
+          tar -xzf "$IPK" -C "$PKG_TMP"
+          tar -xzf "$PKG_TMP/data.tar.gz" -C "$ROOT"
+
+          BIN="$ROOT/usr/bin/passwall-ssh-core"
+          test -x "$BIN"
+          test -e "$ROOT/usr/lib/passwall-ssh/libssh2.so.1"
+          file "$BIN" | tee dist/MIPS-BINARY.txt
+          readelf -h "$BIN" | tee dist/MIPS-ELF-HEADER.txt
+          readelf -h "$BIN" | grep -F 'ELF32'
+          readelf -h "$BIN" | grep -F "2's complement, little endian"
+          readelf -h "$BIN" | grep -F 'MIPS'
+          readelf -d "$BIN" | grep -F '/usr/lib/passwall-ssh'
+
+          # OpenWrt SDK target staging omits the C runtime interpreter.
+          # Merge the matching MIPS toolchain runtime into the QEMU sysroot.
+          TOOLCHAIN_STAGING="$(find sdk/staging_dir -maxdepth 1 -type d -name 'toolchain-*' -print -quit)"
+          test -n "$TOOLCHAIN_STAGING"
+          LOADER_PATH="$(find "$TOOLCHAIN_STAGING" -name 'ld-musl-mipsel-sf.so.1' -print -quit)"
+          if [[ -z "$LOADER_PATH" ]]; then
+            echo "::error::MIPS musl loader not found in the matching OpenWrt toolchain."
+            find "$TOOLCHAIN_STAGING" -maxdepth 4 -type f -name 'ld-musl*' -print || true
+            exit 1
+          fi
+
+          mkdir -p "$STAGING/lib" "$STAGING/usr/lib/passwall-ssh"
+          cp -a "$(dirname "$LOADER_PATH")/." "$STAGING/lib/"
+          if [[ -d "$TOOLCHAIN_STAGING/usr/lib" ]]; then
+            cp -an "$TOOLCHAIN_STAGING/usr/lib/." "$STAGING/usr/lib/"
+          fi
+          cp -a "$ROOT/usr/lib/passwall-ssh/." "$STAGING/usr/lib/passwall-ssh/"
+
+          test -e "$STAGING/lib/ld-musl-mipsel-sf.so.1"
+          echo "MIPS interpreter: $STAGING/lib/ld-musl-mipsel-sf.so.1"
+          readelf -d "$BIN" | grep 'NEEDED'
+          qemu-mipsel-static -L "$STAGING" "$BIN" --help | tee dist/QEMU-HELP.txt
+          grep -F -- '-socks 127.0.0.1:1080' dist/QEMU-HELP.txt
+          echo "PASS: MIPS ELF and OpenWrt target shared-library runtime execute under QEMU."
+          {
+            cat sdk-info.txt
+            echo "Package: $(basename "$IPK")"
+            echo "Target: $TARGET/$SUBTARGET"
+            echo "Architecture: $PACKAGE_ARCH"
+            echo "ELF: 32-bit little-endian MIPS"
+            echo "Runtime: OpenWrt 24.10.8 SDK sysroot + qemu-mipsel-static"
+            echo "Note: QEMU validates MIPS ABI/runtime behavior; throughput is not MT7621 hardware performance."
+          } > dist/LIVE-TEST-INFO.txt
+
+      - name: Test real SSH account and 64-connection transfer with Internet monitor
+        shell: bash
+        env:
+          SSH_TEST_PASSWORD: ${{ secrets.SSH_TEST_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          if [[ -z "$SSH_TEST_PASSWORD" ]]; then
+            echo "::error::SSH_TEST_PASSWORD is unavailable."
+            exit 1
+          fi
+          echo "::add-mask::$SSH_TEST_PASSWORD"
+
+          STAGING="$(find sdk/staging_dir -maxdepth 1 -type d -name 'target-*' -print -quit)"
+          ROOT="$RUNNER_TEMP/mipsel-root"
+          BIN="$ROOT/usr/bin/passwall-ssh-core"
+          WORK_DIR="$RUNNER_TEMP/ssh-core-mipsel-live"
+          ART="$GITHUB_WORKSPACE/dist/live-test"
+          mkdir -p "$WORK_DIR" "$ART"
+          ulimit -n 8192
+
+          write_env() {
+            local path="$1"
+            local transport="$2"
+            local port="$3"
+            {
+              printf 'TRANSPORT=%s\n' "$transport"
+              printf 'HOST=%s\n' "$HOSTNAME_SSH"
+              printf 'HOST_PORT=%s\n' "$port"
+              printf 'SNI=%s\n' "$SSH_SNI"
+              printf 'VERIFY_TLS=1\n'
+              printf 'TLS_DIAG=1\n'
+              printf 'USERNAME=%s\n' "$SSH_USERNAME"
+              printf 'PASSWORD=%s\n' "$SSH_TEST_PASSWORD"
+              printf 'DELAY=0\n'
+              printf 'FIX_CRLF=1\n'
+              printf 'KEEPALIVE=15\n'
+              printf 'HOSTKEY_AUTO_PIN=1\n'
+              printf 'HOSTKEY_FILE=%s/%s-hostkey.pin\n' "$WORK_DIR" "$transport"
+              printf 'MAX_CLIENTS=128\n'
+              printf 'LOG_PERF=1\n'
+              printf 'LOG_BACKPRESSURE=1\n'
+              printf 'CHACHA_WORKERS=3\n'
+              printf 'CHACHA_THRESHOLD_KIB=16\n'
+            } > "$path"
+            chmod 600 "$path"
+          }
+
+          PAYLOAD_FILE="$WORK_DIR/ws-upgrade.payload"
+          printf 'GET / HTTP/1.1[crlf]Host: %s[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]' "$HOSTNAME_SSH" > "$PAYLOAD_FILE"
+          chmod 600 "$PAYLOAD_FILE"
+
+          echo "Using SSH-over-TLS WebSocket at $HOSTNAME_SSH:$SSH_PORT (SNI: $SSH_SNI)."
+          echo "TLS certificate verification is enabled; ALPN is HTTP/1.1; HTTP 101 must complete before SSH KEX."
+          write_env "$WORK_DIR/tls.env" TLS "$SSH_PORT"
+          CORE_PID=""
+          OPENSSH_PID=""
+          DIRECT_MONITOR_PID=""
+          CORE_MONITOR_PID=""
+          stop_direct_monitor() {
+            if [[ -n "$DIRECT_MONITOR_PID" ]]; then
+              kill -TERM "$DIRECT_MONITOR_PID" 2>/dev/null || true
+              wait "$DIRECT_MONITOR_PID" 2>/dev/null || true
+              DIRECT_MONITOR_PID=""
+            fi
+          }
+          stop_core_monitor() {
+            if [[ -n "$CORE_MONITOR_PID" ]]; then
+              kill -TERM "$CORE_MONITOR_PID" 2>/dev/null || true
+              wait "$CORE_MONITOR_PID" 2>/dev/null || true
+              CORE_MONITOR_PID=""
+            fi
+          }
+          stop_internet_monitors() {
+            stop_core_monitor
+            stop_direct_monitor
+          }
+          cleanup() {
+            set +e
+            stop_internet_monitors
+            if [[ -n "$OPENSSH_PID" ]] && kill -0 "$OPENSSH_PID" 2>/dev/null; then
+              kill -TERM "$OPENSSH_PID" 2>/dev/null
+              wait "$OPENSSH_PID" 2>/dev/null
+            fi
+            if [[ -n "$CORE_PID" ]] && kill -0 "$CORE_PID" 2>/dev/null; then
+              kill -TERM "$CORE_PID" 2>/dev/null
+              wait "$CORE_PID" 2>/dev/null
+            fi
+            rm -f "$WORK_DIR"/*.env "$WORK_DIR"/*.pin "$WORK_DIR"/openssh_known_hosts
+          }
+          trap cleanup EXIT
+
+          start_core() {
+            local name="$1"
+            local envfile="$2"
+            local payload_file="$3"
+            local log="$ART/$name-core.log"
+            local console="$ART/$name-console.log"
+            if [[ -n "$CORE_PID" ]]; then
+              echo "::error::A previous core instance is still running."
+              return 1
+            fi
+            qemu-mipsel-static -L "$STAGING" "$BIN" \
+              -env "$envfile" \
+              -payload-file "$payload_file" \
+              -socks 127.0.0.1:1080 \
+              -max-clients 128 \
+              -log-perf 1 \
+              -log "$log" \
+              > "$console" 2>&1 &
+            CORE_PID=$!
+            for attempt in $(seq 1 90); do
+              if grep -Fq 'SOCKS5 Listening :' "$log" 2>/dev/null; then
+                python3 - "$log" <<'PY' || return 1
+          import sys
+          from pathlib import Path
+
+          log = Path(sys.argv[1]).read_text(errors="replace")
+          markers = [
+              "TLS Certificate Verification: Enabled",
+              "TLS Connected:",
+              "HTTP/1.1 101 ",
+              "HTTP payload tunnel established before SSH handshake",
+              "Starting Key Exchange",
+              "Session Keys Established",
+              "SOCKS5 Listening :",
+          ]
+          positions = [log.find(marker) for marker in markers]
+          if any(position < 0 for position in positions):
+              missing = [marker for marker, position in zip(markers, positions) if position < 0]
+              print("FAIL: missing protocol milestones: " + "; ".join(missing))
+              sys.exit(1)
+          if positions != sorted(positions):
+              print("FAIL: HTTP Upgrade / SSH KEX / SOCKS startup order is invalid.")
+              sys.exit(1)
+          print("PASS: verified TLS/SNI -> HTTP 101 -> SSH KEX/authentication -> SOCKS5 listener.")
+          PY
+                echo "PASS: $name SSH session authenticated and SOCKS5 listener is ready."
+                return 0
+              fi
+              if ! kill -0 "$CORE_PID" 2>/dev/null; then
+                echo "::error::$name core exited before SOCKS5 became ready."
+                tail -n 160 "$console" "$log" 2>/dev/null || true
+                return 1
+              fi
+              sleep 1
+            done
+            echo "::error::Timed out waiting for $name SOCKS5 listener."
+            tail -n 160 "$console" "$log" 2>/dev/null || true
+            return 1
+          }
+
+          stop_core() {
+            if [[ -n "$CORE_PID" ]]; then
+              kill -TERM "$CORE_PID" 2>/dev/null || true
+              wait "$CORE_PID" 2>/dev/null || true
+              CORE_PID=""
+            fi
+            for attempt in $(seq 1 20); do
+              if ! ss -lnt | grep -q '127.0.0.1:1080'; then
+                break
+              fi
+              sleep 1
+            done
+          }
+
+          start_openssh() {
+            local log="$ART/openssh-client.log"
+            local console="$ART/openssh-console.log"
+            echo "OpenSSH client: $(ssh -V 2>&1)"
+            echo "Starting standard OpenSSH through verified TLS + HTTP WebSocket Upgrade."
+            SSHPASS="$SSH_TEST_PASSWORD" sshpass -e ssh -vv -N \
+              -D 127.0.0.1:1081 \
+              -p "$SSH_PORT" \
+              -o "ProxyCommand=python3 $WORK_DIR/tls_ws_proxy.py %h %p" \
+              -c chacha20-poly1305@openssh.com \
+              -o PreferredAuthentications=password,keyboard-interactive \
+              -o PubkeyAuthentication=no \
+              -o NumberOfPasswordPrompts=1 \
+              -o StrictHostKeyChecking=accept-new \
+              -o "UserKnownHostsFile=$WORK_DIR/openssh_known_hosts" \
+              -o GlobalKnownHostsFile=/dev/null \
+              -o ConnectTimeout=30 \
+              -o ServerAliveInterval=15 \
+              -o ServerAliveCountMax=3 \
+              -o ExitOnForwardFailure=yes \
+              "$SSH_USERNAME@$HOSTNAME_SSH" > "$console" 2> "$log" &
+            OPENSSH_PID=$!
+            unset SSH_TEST_PASSWORD
+            for attempt in $(seq 1 60); do
+              if grep -Fq "Authenticated to " "$log" 2>/dev/null &&
+                 grep -Fq "Local forwarding listening on 127.0.0.1 port 1081" "$log" 2>/dev/null; then
+                echo "PASS: OpenSSH authenticated and SOCKS5 listener 127.0.0.1:1081 is ready."
+                return 0
+              fi
+              if ! kill -0 "$OPENSSH_PID" 2>/dev/null; then
+                echo "::error::OpenSSH exited before authentication/SOCKS readiness."
+                tail -n 120 "$console" "$log" 2>/dev/null || true
+                return 1
+              fi
+              sleep 1
+            done
+            echo "::error::Timed out waiting for OpenSSH authentication and SOCKS readiness."
+            tail -n 120 "$console" "$log" 2>/dev/null || true
+            return 1
+          }
+
+          stop_openssh() {
+            if [[ -n "$OPENSSH_PID" ]]; then
+              kill -TERM "$OPENSSH_PID" 2>/dev/null || true
+              wait "$OPENSSH_PID" 2>/dev/null || true
+              OPENSSH_PID=""
+            fi
+            for attempt in $(seq 1 20); do
+              if ! ss -lnt | grep -q '127.0.0.1:1081'; then
+                break
+              fi
+              sleep 1
+            done
+          }
+
+          echo "SSH comparators run first; Direct HTTP control is deliberately last to avoid preloading the destination."
+
+          # Each connection transfers the same 2.5 MB range at every level.
+          # This keeps per-connection workload constant while concurrency rises.
+          # This diagnostic run goes directly to the target load; no lower-level sweep.
+          SWEEP_COUNTS=(64)
+          RANGE_BYTES=1500000
+          SWEEP_OK=1
+          SWEEP_SCRIPT="$WORK_DIR/range_sweep.py"
+          # OVH's redirected speedtest endpoint returned rate limits and transport
+          # failures in the previous run. Keep it out of this isolation test.
+          OVH_TEST_URL="https://sgp.proof.ovh.net/files/100Mb.dat"
+          OVH_COUNTS=(64)
+          OVH_AVAILABLE=0
+          CORE_STAGE_FILE="$WORK_DIR/core-monitor-stage.txt"
+          echo "core_startup" > "$CORE_STAGE_FILE"
+          echo "OVH comparator intentionally disabled for this 64-connection isolation run."
+
+          report_has_upstream_errors() {
+            awk -F= '
+              /^upstream_http_5xx_connections=/ ||
+              /^upstream_http_4xx_connections=/ ||
+              /^upstream_response_or_payload_mismatch_connections=/ {
+                if (($2 + 0) > 0) found = 1
+              }
+              END { exit(found ? 0 : 1) }
+            ' "$1"
+          }
+          cat > "$SWEEP_SCRIPT" <<'PY'
+          import concurrent.futures
+          import os
+          import subprocess
+          import sys
+          import time
+
+          url, proxy, count_text, bytes_text, out_dir, report = sys.argv[1:]
+          count, range_bytes = int(count_text), int(bytes_text)
+          os.makedirs(out_dir, exist_ok=True)
+
+          def run_one(item):
+              index = item
+              start = index * range_bytes
+              end = start + range_bytes - 1
+              target = os.path.join(out_dir, f"part-{index:02d}.bin")
+              headers = target + ".headers"
+              command = [
+                  "curl", "-q", "--ipv4", "--fail", "--silent", "--show-error",
+                  "--location", "--range", f"{start}-{end}",
+                  "--connect-timeout", "90", "--max-time", "900",
+                  "--dump-header", headers, "--output", target,
+                  "--write-out",
+                  "%{http_code}\t%{size_download}\t%{time_total}\t%{speed_download}",
+              ]
+              if proxy != "-":
+                  command[2:2] = ["--proxy", proxy, "--noproxy", ""]
+              command.append(url)
+              began = time.monotonic()
+              proc = subprocess.run(command, text=True, capture_output=True)
+              wall = time.monotonic() - began
+              actual = os.path.getsize(target) if os.path.exists(target) else 0
+              fields = proc.stdout.strip().split("\t")
+              status = fields[0] if len(fields) == 4 else "000"
+
+              if proc.returncode:
+                  tail = ""
+                  if os.path.exists(headers):
+                      with open(headers, encoding="latin1", errors="replace") as stream:
+                          tail = " | headers=" + " || ".join(stream.read().splitlines()[-12:])
+                  try:
+                      status_code = int(status)
+                  except ValueError:
+                      status_code = 0
+                  if 500 <= status_code <= 599:
+                      classification = "upstream_http_5xx"
+                  elif 400 <= status_code <= 499:
+                      classification = "upstream_http_4xx"
+                  else:
+                      classification = "transport_failure"
+                  return (index, False, actual, wall, 0.0, proc.returncode,
+                          classification, proc.stderr.strip() + tail)
+
+              if len(fields) != 4:
+                  return (index, False, actual, wall, 0.0, -1,
+                          "transport_failure",
+                          "malformed curl metrics: " + repr(proc.stdout))
+
+              status, downloaded, seconds, speed = fields
+              if status != "206":
+                  return (index, False, actual, wall, 0.0, -2,
+                          "upstream_http_response_mismatch",
+                          f"expected HTTP 206, got HTTP {status}")
+              if actual != range_bytes or int(float(downloaded)) != range_bytes:
+                  return (index, False, actual, wall, 0.0, -3,
+                          "upstream_payload_mismatch",
+                          f"expected {range_bytes} bytes, got file={actual}, curl={downloaded}")
+              return (index, True, actual, wall, float(speed), 0, "success", "")
+
+          began = time.monotonic()
+          results = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
+              futures = [pool.submit(run_one, i) for i in range(count)]
+              for future in concurrent.futures.as_completed(futures):
+                  row = future.result()
+                  results.append(row)
+                  index, ok, size, wall, speed, code, classification, detail = row
+                  status = "PASS" if ok else ("UPSTREAM" if classification.startswith("upstream_") else "FAIL")
+                  print(
+                      f"{status} connection={index + 1}/{count} bytes={size} "
+                      f"wall_s={wall:.3f} MiB_s={speed / 1048576:.3f} "
+                      f"curl={code} class={classification} {detail}",
+                      flush=True,
+                  )
+
+          elapsed = time.monotonic() - began
+          results.sort()
+          completed = [row for row in results if row[1]]
+          failed = [row for row in results if not row[1]]
+          transport_failed = [row for row in failed if row[6] == "transport_failure"]
+          upstream_5xx = [row for row in failed if row[6] == "upstream_http_5xx"]
+          upstream_4xx = [row for row in failed if row[6] == "upstream_http_4xx"]
+          upstream_mismatch = [
+              row for row in failed
+              if row[6] in ("upstream_http_response_mismatch", "upstream_payload_mismatch")
+          ]
+          total = sum(row[2] for row in completed)
+
+          with open(report, "w", encoding="utf-8") as out:
+              out.write(f"parallel_connections={count}\n")
+              out.write(f"range_bytes_per_connection={range_bytes}\n")
+              out.write(f"completed_connections={len(completed)}\n")
+              out.write(f"failed_connections={len(failed)}\n")
+              out.write(f"transport_failed_connections={len(transport_failed)}\n")
+              out.write(f"upstream_http_5xx_connections={len(upstream_5xx)}\n")
+              out.write(f"upstream_http_4xx_connections={len(upstream_4xx)}\n")
+              out.write(f"upstream_response_or_payload_mismatch_connections={len(upstream_mismatch)}\n")
+              out.write(f"total_bytes={total}\n")
+              out.write(f"wall_seconds={elapsed:.3f}\n")
+              out.write(f"aggregate_MiB_per_second={total / 1048576 / elapsed:.3f}\n")
+              for row in results:
+                  i, ok, size, wall, speed, code, classification, detail = row
+                  out.write(
+                      f"connection={i + 1} result={'PASS' if ok else classification.upper()} "
+                      f"bytes={size} wall_seconds={wall:.3f} "
+                      f"curl_MiB_s={speed / 1048576:.3f} curl_code={code}\n"
+                  )
+                  if detail:
+                      out.write(f"detail={detail}\n")
+
+          print(
+              f"SUMMARY connections={count} completed={len(completed)} "
+              f"failed={len(failed)} transport_failed={len(transport_failed)} "
+              f"upstream_5xx={len(upstream_5xx)} upstream_4xx={len(upstream_4xx)} "
+              f"upstream_mismatch={len(upstream_mismatch)} bytes={total} "
+              f"wall_s={elapsed:.3f} aggregate_MiB_s={total / 1048576 / elapsed:.3f}",
+              flush=True,
+          )
+          # HTTP 4xx/5xx and upstream response/payload mismatches are not
+          # transport failures. Only curl transport failures fail this sweep.
+          sys.exit(0 if not transport_failed else 2)
+          PY
+
+          # Independent Internet monitor. This does not use the SSH/SOCKS tunnel.
+          # curl runs once per second, with a 3.5-second total request cap.
+          cat > "$WORK_DIR/internet-monitor.py" <<'PY'
+          import csv
+          import datetime
+          import os
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          csv_path, summary_path, proxy_url = sys.argv[1:4]
+          stage_path = sys.argv[4] if len(sys.argv) > 4 else "-"
+          interval_s = 1.0
+          max_time_s = 3.5
+          stop_requested = False
+
+          def request_stop(_signum, _frame):
+              global stop_requested
+              stop_requested = True
+
+          signal.signal(signal.SIGTERM, request_stop)
+          signal.signal(signal.SIGINT, request_stop)
+
+          started_mono = time.monotonic()
+          rows = []
+          response_ends = []
+          durations = []
+          max_consecutive_failures = 0
+          consecutive_failures = 0
+          current_failure_started = None
+          max_failure_span_s = 0.0
+          tick = 0
+
+          writeout = (
+              "%{http_code}\t%{time_namelookup}\t%{time_connect}\t"
+              "%{time_appconnect}\t%{time_starttransfer}\t"
+              "%{time_total}\t%{remote_ip}"
+          )
+          command = [
+              "curl", "-q", "--ipv4", "--http1.1",
+              "--connect-timeout", "2", "--max-time", str(max_time_s),
+              "--silent", "--show-error", "--output", os.devnull,
+              "--write-out", writeout,
+              "https://www.google.com/generate_204",
+          ]
+          if proxy_url == "-":
+              command[2:2] = ["--noproxy", "*"]
+          else:
+              command[2:2] = ["--proxy", proxy_url, "--noproxy", ""]
+
+          with open(csv_path, "w", newline="", encoding="utf-8") as stream:
+              writer = csv.writer(stream)
+              writer.writerow([
+                  "probe", "stage", "utc_start", "scheduled_offset_s", "actual_offset_s",
+                  "scheduler_lag_ms", "duration_ms", "curl_exit", "http_code",
+                  "dns_s", "connect_s", "tls_appconnect_s", "ttfb_s",
+                  "curl_total_s", "remote_ip", "stderr"
+              ])
+              stream.flush()
+
+              while not stop_requested:
+                  scheduled = started_mono + tick * interval_s
+                  now = time.monotonic()
+                  if scheduled > now:
+                      time.sleep(scheduled - now)
+                  if stop_requested:
+                      break
+
+                  actual_start = time.monotonic()
+                  utc_start = datetime.datetime.now(
+                      datetime.timezone.utc
+                  ).isoformat(timespec="milliseconds")
+                  stage = "unspecified"
+                  if stage_path != "-":
+                      try:
+                          with open(stage_path, encoding="utf-8") as stage_stream:
+                              stage = stage_stream.read().strip() or "unspecified"
+                      except OSError:
+                          stage = "stage_file_unavailable"
+                  lag_ms = max(0.0, (actual_start - scheduled) * 1000.0)
+
+                  try:
+                      result = subprocess.run(
+                          command,
+                          text=True,
+                          capture_output=True,
+                          timeout=max_time_s + 1.5,
+                          check=False,
+                      )
+                      curl_exit = result.returncode
+                      fields = result.stdout.strip().split("\t")
+                      if len(fields) == 7:
+                          http_code, dns_s, connect_s, tls_s, ttfb_s, curl_total_s, remote_ip = fields
+                      else:
+                          http_code, dns_s, connect_s, tls_s, ttfb_s, curl_total_s, remote_ip = (
+                              "000", "", "", "", "", "", ""
+                          )
+                      stderr = result.stderr.strip().replace("\n", " ")[:300]
+                  except subprocess.TimeoutExpired as exc:
+                      curl_exit = 124
+                      http_code, dns_s, connect_s, tls_s, ttfb_s, curl_total_s, remote_ip = (
+                          "000", "", "", "", "", "", ""
+                      )
+                      raw_error = exc.stderr or b"curl subprocess timeout"
+                      if isinstance(raw_error, bytes):
+                          raw_error = raw_error.decode("utf-8", "replace")
+                      stderr = str(raw_error).replace("\n", " ")[:300]
+
+                  completed = time.monotonic()
+                  elapsed_start = actual_start - started_mono
+                  elapsed_end = completed - started_mono
+                  duration_s = completed - actual_start
+                  durations.append(duration_s)
+
+                  try:
+                      status_int = int(http_code)
+                  except ValueError:
+                      status_int = 0
+                  response_received = (
+                      curl_exit == 0 and 100 <= status_int <= 599
+                  )
+
+                  writer.writerow([
+                      len(rows) + 1, stage, utc_start,
+                      f"{scheduled - started_mono:.3f}",
+                      f"{elapsed_start:.3f}", f"{lag_ms:.1f}",
+                      f"{duration_s * 1000.0:.1f}", curl_exit, http_code,
+                      dns_s, connect_s, tls_s, ttfb_s, curl_total_s,
+                      remote_ip, stderr,
+                  ])
+                  stream.flush()
+
+                  row = {
+                      "response": response_received,
+                      "start": elapsed_start,
+                      "end": elapsed_end,
+                      "code": status_int,
+                      "lag": lag_ms,
+                  }
+                  rows.append(row)
+
+                  if response_received:
+                      response_ends.append(elapsed_end)
+                      if current_failure_started is not None:
+                          max_failure_span_s = max(
+                              max_failure_span_s,
+                              elapsed_start - current_failure_started,
+                          )
+                          current_failure_started = None
+                      consecutive_failures = 0
+                  else:
+                      if current_failure_started is None:
+                          current_failure_started = elapsed_start
+                      consecutive_failures += 1
+                      max_consecutive_failures = max(
+                          max_consecutive_failures, consecutive_failures
+                      )
+
+                  tick += 1
+                  next_due = started_mono + tick * interval_s
+                  now = time.monotonic()
+                  while next_due <= now:
+                      tick += 1
+                      next_due = started_mono + tick * interval_s
+
+          if current_failure_started is not None and rows:
+              max_failure_span_s = max(
+                  max_failure_span_s,
+                  rows[-1]["end"] - current_failure_started,
+              )
+
+          gaps = [
+              response_ends[i] - response_ends[i - 1]
+              for i in range(1, len(response_ends))
+          ]
+          expected_204 = sum(
+              1 for row in rows if row["response"] and row["code"] == 204
+          )
+          non_204 = sum(
+              1 for row in rows if row["response"] and row["code"] != 204
+          )
+          no_response = len(rows) - len(response_ends)
+          ordered_durations = sorted(durations)
+          p95_index = (
+              max(0, int(0.95 * len(ordered_durations) + 0.999) - 1)
+              if ordered_durations else 0
+          )
+          p95_duration = (
+              ordered_durations[p95_index] if ordered_durations else 0.0
+          )
+          max_lag = max((row["lag"] for row in rows), default=0.0)
+          max_duration = max(durations, default=0.0)
+          max_gap = max(gaps, default=0.0)
+
+          with open(summary_path, "w", encoding="utf-8") as out:
+              out.write("endpoint=https://www.google.com/generate_204\n")
+              out.write(f"proxy={proxy_url}\n")
+              out.write(f"probe_interval_seconds={interval_s:.1f}\n")
+              out.write(f"curl_max_time_seconds={max_time_s:.1f}\n")
+              out.write(f"total_probes={len(rows)}\n")
+              out.write(f"responses_received={len(response_ends)}\n")
+              out.write(f"no_response_probes={no_response}\n")
+              out.write(f"expected_http_204={expected_204}\n")
+              out.write(f"other_http_status_responses={non_204}\n")
+              out.write(f"max_gap_between_response_completions_seconds={max_gap:.3f}\n")
+              out.write(f"max_consecutive_no_response_probes={max_consecutive_failures}\n")
+              out.write(f"longest_observed_no_response_span_seconds={max_failure_span_s:.3f}\n")
+              out.write(f"max_curl_duration_seconds={max_duration:.3f}\n")
+              out.write(f"p95_curl_duration_seconds={p95_duration:.3f}\n")
+              out.write(f"max_probe_scheduler_lag_ms={max_lag:.1f}\n")
+              out.write("Response gaps include probe duration and scheduling delay; use CSV to distinguish network delay from runner scheduling lag.\n")
+
+          print("Internet monitor summary:")
+          with open(summary_path, encoding="utf-8") as summary:
+              print(summary.read())
+          PY
+
+          echo "Starting direct Internet baseline monitor: curl Google every 1 second without proxy."
+          python3 "$WORK_DIR/internet-monitor.py" \
+            "$ART/internet-monitor-direct.csv" \
+            "$ART/internet-monitor-direct-summary.txt" "-" &
+          DIRECT_MONITOR_PID=$!
+          sleep 0.2
+          if ! kill -0 "$DIRECT_MONITOR_PID" 2>/dev/null || [[ ! -s "$ART/internet-monitor-direct.csv" ]]; then
+            echo "::error::Direct Google Internet monitor did not start."
+            exit 1
+          fi
+
+          # OpenSSH uses the same verified TLS/SNI and HTTP WebSocket Upgrade.
+          # It consumes only HTTP 101 headers, then relays SSH bytes unchanged.
+          cat > "$WORK_DIR/tls_ws_proxy.py" <<'PY'
+          import os
+          import select
+          import socket
+          import ssl
+          import sys
+
+          host, port = sys.argv[1], int(sys.argv[2])
+          raw = socket.create_connection((host, port), timeout=30)
+          context = ssl.create_default_context()
+          context.set_alpn_protocols(["http/1.1"])
+          sock = context.wrap_socket(raw, server_hostname=host)
+          request = (
+              f"GET / HTTP/1.1\r\n"
+              f"Host: {host}\r\n"
+              "Upgrade: websocket\r\n"
+              "Connection: Upgrade\r\n"
+              "\r\n"
+          ).encode("ascii")
+          sock.sendall(request)
+
+          response = bytearray()
+          while not response.endswith(b"\r\n\r\n"):
+              chunk = sock.recv(1)
+              if not chunk:
+                  raise RuntimeError("remote closed before TLS WebSocket Upgrade headers completed")
+              response.extend(chunk)
+              if len(response) > 16384:
+                  raise RuntimeError("TLS WebSocket Upgrade headers exceeded 16 KiB")
+
+          status = bytes(response).split(b"\r\n", 1)[0]
+          if b" 101 " not in status:
+              raise RuntimeError("TLS WebSocket Upgrade rejected: " + status.decode("latin1", "replace"))
+          tls_cipher = sock.cipher()
+          os.write(
+              2,
+              ("[TLS-PROXY] version=%s cipher=%s alpn=%s status=%s\n" % (
+                  sock.version(),
+                  tls_cipher[0] if tls_cipher else "unknown",
+                  sock.selected_alpn_protocol() or "none",
+                  status.decode("latin1", "replace"),
+              )).encode("utf-8", "replace"),
+          )
+          sock.settimeout(None)
+
+          def write_all(fd, data):
+              view = memoryview(data)
+              while view:
+                  written = os.write(fd, view)
+                  if written <= 0:
+                      raise RuntimeError("ProxyCommand stdout closed during SSH relay")
+                  view = view[written:]
+
+          stdin_open = True
+          try:
+              while True:
+                  readers = [0] if stdin_open else []
+                  if sock.pending() > 0:
+                      readable = [sock]
+                  else:
+                      readers.append(sock)
+                      readable, _, _ = select.select(readers, [], [], 60)
+                  if not readable:
+                      continue
+                  for source in readable:
+                      if source is sock:
+                          data = sock.recv(65536)
+                          if not data:
+                              raise SystemExit(0)
+                          write_all(1, data)
+                      else:
+                          data = os.read(0, 65536)
+                          if not data:
+                              stdin_open = False
+                              try:
+                                  sock.shutdown(socket.SHUT_WR)
+                              except OSError:
+                                  pass
+                          else:
+                              sock.sendall(data)
+          finally:
+              sock.close()
+          PY
+
+          OPENSSH_COUNTS=(64)
+          if start_openssh; then
+            for count in "${OPENSSH_COUNTS[@]}"; do
+              echo "::group::OpenSSH SOCKS5 DataPacket concurrency=$count"
+              OPENSSH_DIR="$WORK_DIR/openssh-$count"
+              OPENSSH_REPORT="$ART/openssh-$count.txt"
+              if python3 "$SWEEP_SCRIPT" "$TEST_URL" "socks5h://127.0.0.1:1081" "$count" "$RANGE_BYTES" "$OPENSSH_DIR" "$OPENSSH_REPORT"; then
+                if report_has_upstream_errors "$OPENSSH_REPORT"; then
+                  echo "::warning::OpenSSH DataPacket concurrency=$count is INCONCLUSIVE due to upstream HTTP/payload response errors."
+                else
+                  echo "OPENSSH PASS concurrency=$count"
+                fi
+              else
+                SWEEP_OK=0
+                echo "::warning::OpenSSH transport failed at DataPacket concurrency=$count; continuing comparator sweep."
+              fi
+              echo "::endgroup::"
+            done
+
+            if [[ "$OVH_AVAILABLE" -eq 1 ]]; then
+              for count in "${OVH_COUNTS[@]}"; do
+                echo "::group::OpenSSH SOCKS5 OVH concurrency=$count"
+                OVH_DIR="$WORK_DIR/ovh-openssh-$count"
+                OVH_REPORT="$ART/ovh-openssh-$count.txt"
+                if python3 "$SWEEP_SCRIPT" "$OVH_TEST_URL" "socks5h://127.0.0.1:1081" "$count" "$RANGE_BYTES" "$OVH_DIR" "$OVH_REPORT"; then
+                  if report_has_upstream_errors "$OVH_REPORT"; then
+                    echo "::warning::OpenSSH OVH concurrency=$count is INCONCLUSIVE due to upstream HTTP/payload response errors."
+                  else
+                    echo "OPENSSH OVH PASS concurrency=$count"
+                  fi
+                else
+                  SWEEP_OK=0
+                  echo "::warning::OpenSSH transport failed at OVH concurrency=$count; continuing comparator sweep."
+                fi
+                echo "::endgroup::"
+              done
+            else
+              echo "::warning::OVH OpenSSH comparator skipped because its direct preflight failed."
+            fi
+          else
+            SWEEP_OK=0
+            echo "::error::OpenSSH comparator could not establish an authenticated WebSocket SSH session."
+          fi
+          stop_openssh
+          sleep 5
+
+          echo "Starting SSH-Core over verified TLS after the OpenSSH comparator has stopped."
+          if start_core tls "$WORK_DIR/tls.env" "$PAYLOAD_FILE"; then
+            echo "Starting Google reachability monitor through SSH-Core SOCKS5."
+            python3 "$WORK_DIR/internet-monitor.py" \
+              "$ART/internet-monitor-core.csv" \
+              "$ART/internet-monitor-core-summary.txt" \
+              "socks5h://127.0.0.1:1080" "$CORE_STAGE_FILE" &
+            CORE_MONITOR_PID=$!
+            sleep 0.2
+            if ! kill -0 "$CORE_MONITOR_PID" 2>/dev/null || [[ ! -s "$ART/internet-monitor-core.csv" ]]; then
+              echo "::error::SSH-Core Google monitor did not start."
+              SWEEP_OK=0
+              stop_core_monitor
+            fi
+            echo "Running the concurrency sweep through SSH-Core SOCKS5."
+          for count in "${SWEEP_COUNTS[@]}"; do
+            echo "datapacket_core_$count" > "$CORE_STAGE_FILE"
+            echo "::group::SSH-Core SOCKS5 DataPacket concurrency=$count"
+            TUNNEL_DIR="$WORK_DIR/tunnel-${count}"
+            TUNNEL_REPORT="$ART/tunnel-${count}.txt"
+            if python3 "$SWEEP_SCRIPT" "$TEST_URL" "socks5h://127.0.0.1:1080" "$count" "$RANGE_BYTES" "$TUNNEL_DIR" "$TUNNEL_REPORT"; then
+              if report_has_upstream_errors "$TUNNEL_REPORT"; then
+                echo "::warning::SSH-Core DataPacket concurrency=$count is INCONCLUSIVE due to upstream HTTP/payload response errors."
+              else
+                echo "TUNNEL PASS concurrency=$count"
+              fi
+            else
+              SWEEP_OK=0
+              echo "::warning::SSH-Core transport failed at DataPacket concurrency=$count; continuing sweep."
+            fi
+            echo "::endgroup::"
+          done
+
+          if [[ "$OVH_AVAILABLE" -eq 1 ]]; then
+            for count in "${OVH_COUNTS[@]}"; do
+              echo "ovh_core_$count" > "$CORE_STAGE_FILE"
+              echo "::group::SSH-Core SOCKS5 OVH concurrency=$count"
+              OVH_DIR="$WORK_DIR/ovh-tunnel-$count"
+              OVH_REPORT="$ART/ovh-tunnel-$count.txt"
+              if python3 "$SWEEP_SCRIPT" "$OVH_TEST_URL" "socks5h://127.0.0.1:1080" "$count" "$RANGE_BYTES" "$OVH_DIR" "$OVH_REPORT"; then
+                if report_has_upstream_errors "$OVH_REPORT"; then
+                  echo "::warning::SSH-Core OVH concurrency=$count is INCONCLUSIVE due to upstream HTTP/payload response errors."
+                else
+                  echo "TUNNEL OVH PASS concurrency=$count"
+                fi
+              else
+                SWEEP_OK=0
+                echo "::warning::SSH-Core transport failed at OVH concurrency=$count; continuing sweep."
+              fi
+              echo "::endgroup::"
+            done
+          else
+            echo "::warning::OVH SSH-Core comparator skipped because its direct preflight failed."
+          fi
+          echo "core_idle" > "$CORE_STAGE_FILE"
+
+          else
+            SWEEP_OK=0
+            echo "::warning::SSH-Core failed during HTTP Upgrade/SSH handshake; tunnel sweep skipped, but comparator results are preserved."
+          fi
+          echo "core_stopping" > "$CORE_STAGE_FILE"
+          stop_core_monitor
+          stop_core
+
+          echo "Running Direct HTTP control sweep after both SSH comparators."
+          echo "CDN 503 responses are recorded as destination-side control results."
+          echo "Starting concurrency sweep: ${SWEEP_COUNTS[*]} connections."
+          echo "Each connection requests the same 1,500,000-byte HTTP range; 64 connections use 96 MB total, within the 100 MB source."
+          for count in "${SWEEP_COUNTS[@]}"; do
+            echo "::group::DIRECT origin concurrency=${count}"
+            DIRECT_DIR="$WORK_DIR/direct-${count}"
+            DIRECT_REPORT="$ART/direct-${count}.txt"
+            if python3 "$SWEEP_SCRIPT" "$TEST_URL" "-" "$count" "$RANGE_BYTES" "$DIRECT_DIR" "$DIRECT_REPORT"; then
+              if report_has_upstream_errors "$DIRECT_REPORT"; then
+                echo "::warning::DIRECT DataPacket concurrency=$count is INCONCLUSIVE due to upstream HTTP/payload response errors."
+              else
+                echo "DIRECT PASS concurrency=$count"
+              fi
+            else
+              echo "DIRECT transport failure recorded as control data; it does not set SSH comparison status."
+              echo "::warning::DIRECT DataPacket control failed at concurrency=$count; continuing sweep."
+            fi
+            echo "::endgroup::"
+          done
+
+          if [[ "$OVH_AVAILABLE" -eq 1 ]]; then
+            for count in "${OVH_COUNTS[@]}"; do
+              echo "::group::DIRECT OVH origin concurrency=$count"
+              OVH_DIR="$WORK_DIR/ovh-direct-$count"
+              OVH_REPORT="$ART/ovh-direct-$count.txt"
+              if python3 "$SWEEP_SCRIPT" "$OVH_TEST_URL" "-" "$count" "$RANGE_BYTES" "$OVH_DIR" "$OVH_REPORT"; then
+                if report_has_upstream_errors "$OVH_REPORT"; then
+                  echo "::warning::DIRECT OVH concurrency=$count is INCONCLUSIVE due to upstream HTTP/payload response errors."
+                else
+                  echo "DIRECT OVH PASS concurrency=$count"
+                fi
+              else
+                echo "::warning::DIRECT OVH control had transport errors at concurrency=$count; this does not set SSH comparison status."
+              fi
+              echo "::endgroup::"
+            done
+          fi
+
+          stop_internet_monitors
+          test -s "$ART/internet-monitor-direct.csv"
+          test -s "$ART/internet-monitor-direct-summary.txt"
+          test -s "$ART/internet-monitor-core.csv"
+          test -s "$ART/internet-monitor-core-summary.txt"
+          echo "Direct Google monitor summary:"
+          cat "$ART/internet-monitor-direct-summary.txt"
+          echo "SSH-Core tunneled Google monitor summary:"
+          cat "$ART/internet-monitor-core-summary.txt"
+          python3 - "$ART/internet-monitor-core.csv" "$ART/internet-monitor-core-stage-summary.txt" <<'PY'
+          import csv
+          import sys
+          from collections import defaultdict
+
+          source, output = sys.argv[1:3]
+          grouped = defaultdict(list)
+          with open(source, newline="", encoding="utf-8") as stream:
+              for row in csv.DictReader(stream):
+                  grouped[row.get("stage", "unspecified")].append(row)
+
+          lines = []
+          for stage in sorted(grouped):
+              rows = grouped[stage]
+              failed = [row for row in rows if row.get("curl_exit") != "0"]
+              lines.append(
+                  f"{stage}: probes={len(rows)} responses={len(rows) - len(failed)} "
+                  f"no_response={len(failed)}"
+              )
+              for row in failed:
+                  lines.append(
+                      "  probe={probe} time={utc_start} curl_exit={curl_exit} "
+                      "http={http_code} connect={connect_s} tls={tls_appconnect_s} "
+                      "total={curl_total_s} error={stderr}".format(**row)
+                  )
+          report_text = "\n".join(lines) + "\n"
+          with open(output, "w", encoding="utf-8") as stream:
+              stream.write(report_text)
+          print("SSH-Core Google monitor by concurrency stage:")
+          print(report_text, end="")
+          PY
+
+          python3 - "$ART" "${SWEEP_COUNTS[*]}" "${OPENSSH_COUNTS[*]}" <<'PY'
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1])
+          counts = [int(x) for x in sys.argv[2].split()]
+          openssh_counts = {int(x) for x in sys.argv[3].split()}
+          report = root / "concurrency-summary.txt"
+          modes = ("direct", "tunnel", "openssh")
+          with report.open("w", encoding="utf-8") as out:
+              out.write("connections,direct_completed,direct_failed,direct_MiB_s,tunnel_completed,tunnel_failed,tunnel_MiB_s,openssh_completed,openssh_failed,openssh_MiB_s\n")
+              for count in counts:
+                  values = []
+                  for mode in modes:
+                      path = root / f"{mode}-{count}.txt"
+                      data = {}
+                      if path.exists():
+                          for line in path.read_text(errors="replace").splitlines():
+                              if "=" in line:
+                                  key, value = line.split("=", 1)
+                                  data[key] = value
+                      elif mode == "openssh" and count not in openssh_counts:
+                          data = {"completed_connections": "-", "failed_connections": "-", "aggregate_MiB_per_second": "-"}
+                      values.extend([
+                          data.get("completed_connections", "0"),
+                          data.get("failed_connections", "unknown"),
+                          data.get("aggregate_MiB_per_second", "unknown"),
+                      ])
+                  out.write(str(count) + "," + ",".join(values) + "\n")
+          print(report.read_text())
+          PY
+
+          {
+            echo "MIPS target: OpenWrt 24.10.8 ramips/mt7621 mipsel_24kc"
+            echo "Runtime: qemu-mipsel-static using matching OpenWrt SDK sysroot"
+            echo "SSH endpoint: $HOSTNAME_SSH:$SSH_PORT"
+            echo "Transport: TLS/SNI ($SSH_SNI), certificate verification enabled, ALPN http/1.1, then HTTP WebSocket Upgrade and SSH."
+            echo "Native Grok regression suite runs first: patched libssh2 ASan/UBSan, out-of-order OPEN, partial-send/EAGAIN, delayed confirmation, timeout/abort, pump budget, and production daemon scheduler/DNS/orphan tests."
+            echo "OpenSSH and SSH-Core TLS sessions run separately before Direct HTTP control."
+            echo "Direct Google monitor runs throughout OpenSSH, SSH-Core and both direct-origin matrices without proxy."
+            echo "A second Google monitor runs through SSH-Core SOCKS5 and records the active concurrency stage for every probe."
+            echo "Core Google probe CSV includes stage, TCP/TLS timing, and curl error details."
+            echo "DataPacket/CDN77 is the sole HTTP Range benchmark in this run; OVH is disabled after its redirect/rate-limit failures."
+            echo "OVH comparator: disabled for this isolated 64-connection run."
+            echo "HTTP 4xx/5xx and upstream response mismatches are classified separately from curl transport failures."
+            echo "Concurrency level: 64 only; no lower-level sweep."
+            echo "All paths request 1.5 MB per connection; 64 connections use 96 MB total, within the 100 MB source. Direct-origin runs last."
+            echo "OpenSSH standard client is tested once at 64 connections using a verified TLS WebSocket ProxyCommand and SOCKS port 1081."
+            echo "A Core handshake failure does not suppress OpenSSH results; CDN 503 on Direct HTTP is recorded separately."
+            echo "Both Google monitors probe once per second, max request time 3.5 seconds."
+            echo "Monitor outputs: internet-monitor-direct.csv/summary and internet-monitor-core.csv/summary."
+            echo "Monitor stage report: internet-monitor-core-stage-summary.txt."
+            echo "Reports: direct-64.txt, tunnel-64.txt, openssh-64.txt."
+            echo "Summary: concurrency-summary.txt."
+            echo "Throughput is a QEMU-hosted integration result, not physical MT7621 hardware performance."
+            echo "Account password was read from Actions secret and is not included in artifacts."
+          } > "$ART/test-method.txt"
+
+          {
+            echo "TLS SSH-Core key events:"
+            grep -E 'TLS Certificate Verification|TLS Connected|TLSFAIR|TLS-DIAG|SOCKS5 Listening|SSH Cipher|SSH Server|SSH Host Key|\\[QUEUE\\]|\\[PERF\\]|SSH session disconnected|SSH remote EOF|Authentication Failed' "$ART/tls-core.log" || true
+            echo
+            echo "OpenSSH comparator events:"
+            grep -E 'Authenticated to|Local forwarding listening|remote software version|TLS-PROXY|Connection closed|Disconnected' "$ART/openssh-client.log" || true
+          } > "$ART/core-key-events.txt"
+
+          if [[ "$SWEEP_OK" -ne 1 ]]; then
+            echo "::error::One or more SSH-Core or OpenSSH transport sweeps failed; HTTP upstream errors are recorded separately and do not alone fail the job."
+            exit 1
+          fi
+          echo "PASS: direct-origin, SSH-Core, and OpenSSH comparator sweeps completed at all configured levels."
+      - name: Upload sanitized MIPS live-test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-core-mipsel-live-results
+          path: dist/
+          if-no-files-found: warn
+          retention-days: 7

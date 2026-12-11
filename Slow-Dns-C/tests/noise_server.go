@@ -1,0 +1,3 @@
+package main
+import("fmt";"io";"net";"os";dnoise "www.bamsoftware.com/git/dnstt.git/noise")
+func main(){priv:=make([]byte,dnoise.KeyLen);for i:=range priv{priv[i]=byte(i+1)};pub:=dnoise.PubkeyFromPrivkey(priv);ln,err:=net.Listen("tcp","127.0.0.1:39281");if err!=nil{panic(err)};defer ln.Close();fmt.Printf("READY %x\n",pub);_ = os.Stdout.Sync();conn,err:=ln.Accept();if err!=nil{panic(err)};defer conn.Close();rw,err:=dnoise.NewServer(conn,priv);if err!=nil{panic(err)};if _,err=rw.Write([]byte("server-data"));err!=nil{panic(err)};got:=make([]byte,11);if _,err=io.ReadFull(rw,got);err!=nil{panic(err)};if string(got)!="client-data"{panic("bad client payload")};if _,err=rw.Write([]byte("server-confirm"));err!=nil{panic(err)}}

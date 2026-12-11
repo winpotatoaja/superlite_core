@@ -1,0 +1,248 @@
+name: Build SmartDNS 48.5 - OpenWrt 25.12.5 x86_64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smartdns-openwrt25-x86_64
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build SmartDNS core for OpenWrt 25.12.5 x86_64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    env:
+      OPENWRT_VERSION: "25.12.5"
+      TARGET: x86
+      SUBTARGET: "64"
+      PACKAGE_ARCH: x86_64
+      SMARTDNS_VERSION: "48.5"
+      SMARTDNS_REF: Release48.5
+      SMARTDNS_SOURCE_SHA256: 6ee3ad6fbf6da63d0fb160dfca649b81c107d93e0658e758495696f0cbaf2216
+
+    steps:
+      - name: Checkout test branch
+        uses: actions/checkout@v4
+        with:
+          ref: test-smartdns
+          fetch-depth: 1
+
+      - name: Install host build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison gawk gettext git \
+            libncurses-dev libssl-dev python3 rsync unzip wget zstd \
+            curl ca-certificates binutils file
+
+      - name: Download and verify OpenWrt 25.12.5 x86_64 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/$TARGET/$SUBTARGET"
+          SDK_LINE="$(curl -fsSL --retry 3 "$BASE/sha256sums" | awk '!found && /openwrt-sdk-.*Linux-x86_64\.tar\.zst$/ { found=1; print }')"
+          test -n "$SDK_LINE"
+
+          SDK_SHA256="$(printf '%s\n' "$SDK_LINE" | awk '{print $1}')"
+          SDK_FILE="$(printf '%s\n' "$SDK_LINE" | awk '{sub(/^\*/, "", $2); print $2}')"
+          echo "Resolved SDK: $SDK_FILE"
+
+          curl -fL --retry 3 --connect-timeout 20 --max-time 1200 \
+            "$BASE/$SDK_FILE" -o /tmp/openwrt-sdk.tar.zst
+          echo "$SDK_SHA256  /tmp/openwrt-sdk.tar.zst" | sha256sum -c -
+
+          tar --zstd -xf /tmp/openwrt-sdk.tar.zst
+          SDK_DIR="$(find . -maxdepth 1 -type d -name "${SDK_FILE%.tar.zst}" -print -quit)"
+          test -n "$SDK_DIR"
+          mv "$SDK_DIR" sdk
+
+          {
+            echo "OpenWrt release: $OPENWRT_VERSION"
+            echo "Target: $TARGET/$SUBTARGET"
+            echo "Package architecture: $PACKAGE_ARCH"
+            echo "SDK archive: $SDK_FILE"
+            echo "SDK SHA256: $SDK_SHA256"
+          } > "$GITHUB_WORKSPACE/sdk-info.txt"
+
+      - name: Install pinned official SmartDNS package recipe
+        shell: bash
+        working-directory: sdk
+        env:
+          OPENWRT_PACKAGES_COMMIT: edfb777ba8f968e7b937bc887ec9016441145f1a
+        run: |
+          set -euo pipefail
+
+          # Use the OpenWrt 25.12 package-feed revision, not the older feed
+          # snapshot embedded in the SDK archive (which still carries SmartDNS 46.1).
+          RECIPE_URL="https://raw.githubusercontent.com/openwrt/packages/$OPENWRT_PACKAGES_COMMIT/net/smartdns/Makefile"
+          RECIPE="$RUNNER_TEMP/smartdns-openwrt-25.12-Makefile"
+          curl -fsSL --retry 3 "$RECIPE_URL" -o "$RECIPE"
+          test -s "$RECIPE"
+
+          grep -Fx "PKG_VERSION:=$SMARTDNS_VERSION" "$RECIPE"
+          grep -Fx "PKG_HASH:=$SMARTDNS_SOURCE_SHA256" "$RECIPE"
+          grep -Fx 'PKG_SOURCE:=$(PKG_NAME)-Release$(PKG_VERSION).tar.gz' "$RECIPE"
+          grep -F 'DEPENDS:=+libpthread +libopenssl +libatomic +zlib' "$RECIPE"
+
+          # Stage the official recipe as a local SDK package. This avoids feeds
+          # index resolution and lets OpenWrt's package build system resolve
+          # dependencies from the SDK's core package tree.
+          mkdir -p package/smartdns
+          cp "$RECIPE" package/smartdns/Makefile
+          test -s package/smartdns/Makefile
+          echo "Recipe source commit: $OPENWRT_PACKAGES_COMMIT"
+          echo "PASS: SmartDNS $SMARTDNS_VERSION recipe staged for local SDK build."
+
+      - name: Stage OpenWrt 25.12 base library recipes into SDK
+        shell: bash
+        env:
+          OPENWRT_SOURCE_REF: v25.12.5
+        run: |
+          set -euo pipefail
+          OPENWRT_SOURCE="$RUNNER_TEMP/openwrt-$OPENWRT_VERSION-source"
+
+          git clone --depth 1 --filter=blob:none --sparse --branch "$OPENWRT_SOURCE_REF" \
+            https://github.com/openwrt/openwrt.git "$OPENWRT_SOURCE"
+          git -C "$OPENWRT_SOURCE" sparse-checkout set \
+            package/libs/openssl package/libs/zlib
+
+          mkdir -p "$GITHUB_WORKSPACE/sdk/package/libs"
+          rm -rf "$GITHUB_WORKSPACE/sdk/package/libs/openssl" \
+            "$GITHUB_WORKSPACE/sdk/package/libs/zlib"
+          cp -a "$OPENWRT_SOURCE/package/libs/openssl" "$GITHUB_WORKSPACE/sdk/package/libs/openssl"
+          cp -a "$OPENWRT_SOURCE/package/libs/zlib" "$GITHUB_WORKSPACE/sdk/package/libs/zlib"
+
+          grep -F '$(eval $(call BuildPackage,libopenssl))' \
+            "$GITHUB_WORKSPACE/sdk/package/libs/openssl/Makefile"
+          grep -F '$(eval $(call BuildPackage,zlib))' \
+            "$GITHUB_WORKSPACE/sdk/package/libs/zlib/Makefile"
+          echo "PASS: OpenWrt $OPENWRT_SOURCE_REF libopenssl and zlib recipes staged."
+
+      - name: Configure OpenWrt SDK dependencies
+        shell: bash
+        working-directory: sdk
+        run: |
+          set -euo pipefail
+          {
+            echo "CONFIG_PACKAGE_smartdns=y"
+            echo "CONFIG_PACKAGE_libopenssl=y"
+            echo "CONFIG_PACKAGE_zlib=y"
+            echo "# CONFIG_OPENSSL_ENGINE is not set"
+          } >> .config
+
+          make defconfig
+
+          for symbol in \
+            CONFIG_PACKAGE_smartdns=y \
+            CONFIG_PACKAGE_libopenssl=y \
+            CONFIG_PACKAGE_zlib=y \
+            "# CONFIG_OPENSSL_ENGINE is not set" \
+            "# CONFIG_OPENSSL_ENGINE is not set"; do
+            if ! grep -Fxq "$symbol" .config; then
+              echo "Required SDK package selection missing after defconfig: $symbol"
+              exit 1
+            fi
+          done
+
+      - name: Build OpenWrt OpenSSL and zlib runtime dependencies
+        shell: bash
+        working-directory: sdk
+        run: |
+          set -euo pipefail
+          make package/libs/openssl/compile -j"$(nproc)" V=s
+          make package/libs/zlib/compile -j"$(nproc)" V=s
+
+      - name: Build SmartDNS 48.5 package with OpenWrt toolchain
+        shell: bash
+        working-directory: sdk
+        run: |
+          set -euo pipefail
+          make package/smartdns/compile -j"$(nproc)" V=s
+
+          mapfile -t PACKAGES < <(find bin/packages -type f -name "smartdns-*.apk" -print | sort)
+          if [[ "${#PACKAGES[@]}" -ne 1 ]]; then
+            echo "Expected exactly one SmartDNS APK, found ${#PACKAGES[@]}:"
+            printf '%s\n' "${PACKAGES[@]}"
+            exit 1
+          fi
+
+          SMARTDNS_PKG="${PACKAGES[0]}"
+          echo "Built package: $SMARTDNS_PKG"
+          echo "SMARTDNS_PKG=$SMARTDNS_PKG" >> "$GITHUB_ENV"
+
+      - name: Extract and verify standalone SmartDNS core
+        shell: bash
+        run: |
+          set -euo pipefail
+          APK_TOOL="$GITHUB_WORKSPACE/sdk/staging_dir/host/bin/apk"
+          test -x "$APK_TOOL"
+
+          STAGE="$GITHUB_WORKSPACE/smartdns-root"
+          mkdir -p "$STAGE" "$GITHUB_WORKSPACE/dist"
+          "$APK_TOOL" extract --allow-untrusted --destination "$STAGE" \
+            "$GITHUB_WORKSPACE/sdk/$SMARTDNS_PKG"
+
+          BIN="$STAGE/usr/sbin/smartdns"
+          test -s "$BIN"
+          install -m 0755 "$BIN" "$GITHUB_WORKSPACE/dist/smartdns"
+          BIN="$GITHUB_WORKSPACE/dist/smartdns"
+
+          file "$BIN"
+          readelf -h "$BIN" | grep -F "ELF64"
+          readelf -h "$BIN" | grep -F "Advanced Micro Devices X86-64"
+
+          # SmartDNS must use the OpenWrt musl loader and shared runtime libraries,
+          # not the 5-6 MiB static release executable.
+          if ! readelf -l "$BIN" | grep -q "INTERP"; then
+            echo "ERROR: SmartDNS binary has no dynamic interpreter."
+            exit 1
+          fi
+
+          readelf -l "$BIN" | grep -F "Requesting program interpreter"
+          readelf -d "$BIN" | grep -F "NEEDED"
+          readelf -d "$BIN" | sed -n 's/.*Shared library: \([[][^]]*[]]\).*/\1/p' \
+            > "$GITHUB_WORKSPACE/dist/DT_NEEDED.txt"
+          test -s "$GITHUB_WORKSPACE/dist/DT_NEEDED.txt"
+
+          {
+            echo "Project: pymumu/smartdns"
+            echo "Source tag: $SMARTDNS_REF"
+            echo "Source version: $SMARTDNS_VERSION"
+            echo "Source archive SHA256: $SMARTDNS_SOURCE_SHA256"
+            cat "$GITHUB_WORKSPACE/sdk-info.txt"
+            echo "Build system: official OpenWrt 25.12.5 x86_64 SDK"
+            echo "Target ABI: x86_64 / musl"
+            echo "Build mode: dynamically linked; no static linking"
+            echo "UI: not built"
+            echo "Output: usr/sbin/smartdns only"
+            echo "Binary size: $(stat -c '%s bytes' "$BIN")"
+            echo
+            echo "Runtime shared-library requirements:"
+            cat "$GITHUB_WORKSPACE/dist/DT_NEEDED.txt"
+          } > "$GITHUB_WORKSPACE/dist/BUILD-INFO.txt"
+
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum smartdns > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          echo "=== SmartDNS binary size ==="
+          ls -lh smartdns
+          stat -c '%n: %s bytes' smartdns
+
+      - name: Upload SmartDNS core artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: smartdns-48.5-openwrt-25.12.5-x86_64
+          path: |
+            dist/smartdns
+            dist/BUILD-INFO.txt
+            dist/DT_NEEDED.txt
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30

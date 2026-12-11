@@ -1,0 +1,401 @@
+name: SlowDNS Integration Benchmark
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  slowdns-integration:
+    name: SlowDNS ${{ matrix.test_id }} + SSH + SOCKS5 60-second benchmark
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        include:
+          - qtype: txt
+            ack_no_delay: "true"
+            test_id: txt-ack-on
+          - qtype: txt
+            ack_no_delay: "false"
+            test_id: txt-ack-off
+          - qtype: txt
+            ack_no_delay: "true"
+            test_id: txt-ack-on-repeat
+    env:
+      SLOWDNS_DOMAIN: ns-ten.duduls.my.id
+      SLOWDNS_RESOLVER: 8.8.8.8
+      SLOWDNS_USERNAME: yah
+      SLOWDNS_QTYPE: ${{ matrix.qtype }}
+      SLOWDNS_ACK_NO_DELAY: ${{ matrix.ack_no_delay }}
+      SLOWDNS_PUBKEY: ${{ secrets.SLOWDNS_PUBKEY }}
+      SLOWDNS_PASSWORD: ${{ secrets.SLOWDNS_PASSWORD }}
+
+    steps:
+      - name: Checkout exact audit branch
+        uses: actions/checkout@v4
+        with:
+          ref: fix/slow-dns-audit
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.4"
+          cache: true
+          cache-dependency-path: Slow-Dns/go.sum
+
+      - name: Install packet and SSH test tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install --no-install-recommends -y \
+            tcpdump tshark sshpass
+
+      - name: Build SlowDNS client
+        working-directory: Slow-Dns
+        run: |
+          go mod download
+          go build -trimpath -o /tmp/slowdns ./slowdns
+          /tmp/slowdns -h > /dev/null 2>&1 || true
+
+      - name: Run 60-second SlowDNS transfer with packet capture
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p artifacts
+
+          if [[ -z "$SLOWDNS_PUBKEY" || ! "$SLOWDNS_PUBKEY" =~ ^[[:xdigit:]]{64}$ ]]; then
+            echo "::error::SLOWDNS_PUBKEY must be a 64-character hexadecimal key in repository Actions Secrets."
+            exit 1
+          fi
+          if [[ -z "$SLOWDNS_PASSWORD" ]]; then
+            echo "::error::SLOWDNS_PASSWORD is empty or unavailable to this workflow."
+            exit 1
+          fi
+
+          TCPDUMP_PID=""
+          SLOWDNS_PID=""
+          SSH_PID=""
+          cleanup() {
+            set +e
+            if [[ -n "$SSH_PID" ]]; then
+              kill "$SSH_PID" 2>/dev/null
+              wait "$SSH_PID" 2>/dev/null
+            fi
+            if [[ -n "$SLOWDNS_PID" ]]; then
+              kill "$SLOWDNS_PID" 2>/dev/null
+              wait "$SLOWDNS_PID" 2>/dev/null
+            fi
+            if [[ -n "$TCPDUMP_PID" ]]; then
+              sudo kill -INT "$TCPDUMP_PID" 2>/dev/null
+              wait "$TCPDUMP_PID" 2>/dev/null
+            fi
+          }
+          trap cleanup EXIT
+
+          RESOLVER_IFACE="$(ip -4 route get "$SLOWDNS_RESOLVER" | awk '{for (i=1; i<=NF; i++) if ($i == "dev") {print $(i+1); exit}}')"
+          if [[ -z "$RESOLVER_IFACE" ]]; then
+            echo "::error::Could not determine the route interface for resolver $SLOWDNS_RESOLVER."
+            ip -4 route get "$SLOWDNS_RESOLVER" || true
+            exit 1
+          fi
+          printf 'resolver_interface=%s\n' "$RESOLVER_IFACE" > artifacts/network-info.txt
+          ip -4 route get "$SLOWDNS_RESOLVER" >> artifacts/network-info.txt
+
+          echo "Starting DNS packet capture on $RESOLVER_IFACE for resolver $SLOWDNS_RESOLVER"
+          sudo tcpdump -i "$RESOLVER_IFACE" -nn -s 0 -U -w artifacts/dns.pcap \
+            "udp and host $SLOWDNS_RESOLVER and port 53" \
+            2> artifacts/tcpdump.log &
+          TCPDUMP_PID=$!
+          sleep 2
+          if ! kill -0 "$TCPDUMP_PID" 2>/dev/null; then
+            echo "::error::tcpdump did not start."
+            exit 1
+          fi
+
+          echo "Starting SlowDNS client for $SLOWDNS_DOMAIN via $SLOWDNS_RESOLVER"
+          /tmp/slowdns \
+            -verbose \
+            -noise-timeout 60s \
+            -qtype "$SLOWDNS_QTYPE" \
+            -kcp-profile native \
+            -kcp-ack-no-delay "$SLOWDNS_ACK_NO_DELAY" \
+            -kcp-window 512 \
+            -udp "$SLOWDNS_RESOLVER:53" \
+            -pubkey "$SLOWDNS_PUBKEY" \
+            "$SLOWDNS_DOMAIN" 127.0.0.1:2222 \
+            > artifacts/slowdns.log 2>&1 &
+          SLOWDNS_PID=$!
+
+          echo "Waiting up to 75 seconds for Noise + smux and the local TCP listener"
+          LISTENER_READY=0
+          for _ in $(seq 1 75); do
+            if grep -Fq "local TCP listener ready at 127.0.0.1:2222" artifacts/slowdns.log; then
+              LISTENER_READY=1
+              break
+            fi
+            if ! kill -0 "$SLOWDNS_PID" 2>/dev/null; then
+              echo "::error::SlowDNS client exited before the local listener became ready."
+              tail -n 160 artifacts/slowdns.log || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if [[ "$LISTENER_READY" != "1" ]]; then
+            echo "::error::SlowDNS did not complete the Noise handshake within 75 seconds."
+            tail -n 160 artifacts/slowdns.log || true
+            exit 1
+          fi
+
+          echo "Starting the same local SSH dynamic SOCKS5 pattern used by the supervisor"
+          export SSHPASS="$SLOWDNS_PASSWORD"
+          sshpass -e ssh \
+            -l "$SLOWDNS_USERNAME" \
+            -p 2222 \
+            -vv -E artifacts/ssh.log \
+            -N -D 127.0.0.1:1080 \
+            -o ConnectTimeout=15 \
+            -o ExitOnForwardFailure=yes \
+            -o ServerAliveInterval=15 \
+            -o ServerAliveCountMax=3 \
+            -o Compression=no \
+            -o NumberOfPasswordPrompts=1 \
+            -o PubkeyAuthentication=no \
+            -o PreferredAuthentications=password \
+            -o UserKnownHostsFile=/dev/null \
+            -o StrictHostKeyChecking=no \
+            127.0.0.1 \
+            > artifacts/ssh-output.log 2>&1 &
+          SSH_PID=$!
+          unset SSHPASS SLOWDNS_PASSWORD
+
+          SSH_READY=0
+          for _ in $(seq 1 30); do
+            if grep -Fq "Authenticated to" artifacts/ssh.log 2>/dev/null &&
+               kill -0 "$SSH_PID" 2>/dev/null; then
+              SSH_READY=1
+              break
+            fi
+            if ! kill -0 "$SSH_PID" 2>/dev/null; then
+              echo "::error::SSH exited before password authentication completed."
+              tail -n 160 artifacts/ssh.log || true
+              cat artifacts/ssh-output.log || true
+              exit 1
+            fi
+            sleep 1
+          done
+          if [[ "$SSH_READY" != "1" ]]; then
+            echo "::error::SSH authentication or SOCKS startup failed."
+            tail -n 160 artifacts/ssh.log || true
+            cat artifacts/ssh-output.log || true
+            exit 1
+          fi
+
+          echo "Starting 60-second download through the SSH SOCKS5 tunnel"
+          CURL_START_EPOCH="$(date -u +%s.%N)"
+          printf 'curl_start_epoch=%s\n' "$CURL_START_EPOCH" > artifacts/curl-interval.txt
+          set +e
+          curl --ipv4 --silent --show-error --location \
+            --socks5-hostname 127.0.0.1:1080 \
+            --connect-timeout 20 --max-time 60 \
+            --output /dev/null \
+            --write-out $'http_code=%{http_code}\nbytes_downloaded=%{size_download}\naverage_bytes_per_second=%{speed_download}\ntotal_seconds=%{time_total}\nremote_ip=%{remote_ip}\n' \
+            http://sgp.download.datapacket.com/100mb.bin \
+            > artifacts/curl-result.txt 2> artifacts/curl-error.log
+          CURL_RC=$?
+          CURL_END_EPOCH="$(date -u +%s.%N)"
+          printf 'curl_end_epoch=%s\n' "$CURL_END_EPOCH" >> artifacts/curl-interval.txt
+          set -e
+          printf 'curl_exit_code=%s\n' "$CURL_RC" | tee -a artifacts/curl-result.txt
+          cat artifacts/curl-result.txt
+          if [[ "$CURL_RC" != "0" && "$CURL_RC" != "28" ]]; then
+            echo "::error::curl failed before the 60-second test completed."
+            cat artifacts/curl-error.log || true
+            exit 1
+          fi
+
+          echo "Extracting DNS transaction statistics from the packet capture"
+          tshark -r artifacts/dns.pcap -Y "dns && udp.port == 53" \
+            -T fields -E separator=$'\t' -E occurrence=f \
+            -e frame.time_epoch -e ip.src -e ip.dst \
+            -e udp.srcport -e udp.dstport -e dns.id \
+            -e dns.flags.response -e dns.flags.rcode -e dns.flags.truncated \
+            -e dns.qry.type -e dns.qry.name -e dns.count.answers -e frame.len \
+            > artifacts/dns-fields.tsv 2> artifacts/tshark.log || true
+
+          python3 - <<'PY' > artifacts/dns-stats.txt
+          import collections
+          import math
+          import statistics
+
+          def truth(value):
+              return str(value).strip().lower() in ("1", "true", "yes")
+
+          def percentile(values, p):
+              if not values:
+                  return None
+              values = sorted(values)
+              position = (len(values) - 1) * p
+              lower = math.floor(position)
+              upper = math.ceil(position)
+              if lower == upper:
+                  return values[lower]
+              return values[lower] * (upper - position) + values[upper] * (position - lower)
+
+          rows = []
+          with open("artifacts/dns-fields.tsv", encoding="utf-8") as f:
+              for line in f:
+                  p = line.rstrip("\n").split("\t")
+                  if len(p) < 13 or not p[0]:
+                      continue
+                  try:
+                      rows.append({
+                          "t": float(p[0]),
+                          "src": p[1], "dst": p[2],
+                          "sport": p[3], "dport": p[4],
+                          "id": p[5],
+                          "response": truth(p[6]),
+                          "rcode": int(p[7] or 0),
+                          "tc": truth(p[8]),
+                          "qtype": p[9],
+                          "qname": p[10].strip().lower().rstrip("."),
+                          "answers": int(p[11] or 0),
+                          "frame_len": int(p[12] or 0),
+                      })
+                  except (ValueError, IndexError):
+                      continue
+
+          queries = [r for r in rows if not r["response"]]
+          responses = [r for r in rows if r["response"]]
+          times = [r["t"] for r in rows]
+          duration = max(times) - min(times) if len(times) > 1 else 0.0
+
+          # Exact DNS identity, including both UDP ports and the full question.
+          pending = collections.defaultdict(collections.deque)
+          pairs = []
+          unmatched_responses = 0
+          for r in sorted(rows, key=lambda x: x["t"]):
+              if not r["response"]:
+                  key = (r["src"], r["dst"], r["sport"], r["dport"],
+                         r["id"], r["qname"], r["qtype"])
+                  pending[key].append(r["t"])
+              else:
+                  key = (r["dst"], r["src"], r["dport"], r["sport"],
+                         r["id"], r["qname"], r["qtype"])
+                  queue = pending.get(key)
+                  if queue:
+                      sent = queue.popleft()
+                      pairs.append((sent, r["t"], r["rcode"]))
+                      if not queue:
+                          pending.pop(key, None)
+                  else:
+                      unmatched_responses += 1
+
+          unmatched_queries = [
+              (key, sent)
+              for key, queue in pending.items()
+              for sent in queue
+          ]
+          rtts = [(received - sent) * 1000 for sent, received, _ in pairs]
+          matched_only_events = []
+          all_events = []
+          for sent, received, _ in pairs:
+              matched_only_events.append((sent, 1))
+              matched_only_events.append((received, -1))
+              all_events.append((sent, 1))
+              all_events.append((received, -1))
+          for _, sent in unmatched_queries:
+              all_events.append((sent, 1))
+
+          def inflight_distribution(events):
+              if not events:
+                  return {"mean": 0.0, "p50": 0, "p95": 0, "peak": 0}
+              events.sort()
+              count = 0
+              last_time = events[0][0]
+              duration_by_count = collections.defaultdict(float)
+              peak = 0
+              i = 0
+              while i < len(events):
+                  event_time = events[i][0]
+                  duration_by_count[count] += max(0.0, event_time - last_time)
+                  delta = 0
+                  while i < len(events) and events[i][0] == event_time:
+                      delta += events[i][1]
+                      i += 1
+                  count += delta
+                  peak = max(peak, count)
+                  last_time = event_time
+              total_duration = sum(duration_by_count.values())
+
+              def weighted_percentile(p):
+                  if total_duration <= 0:
+                      return 0
+                  target = total_duration * p
+                  elapsed = 0.0
+                  for active, duration in sorted(duration_by_count.items()):
+                      elapsed += duration
+                      if elapsed >= target:
+                          return active
+                  return max(duration_by_count, default=0)
+
+              mean = (sum(active * duration for active, duration in duration_by_count.items())
+                      / total_duration if total_duration else 0.0)
+              return {
+                  "mean": round(mean, 2),
+                  "p50": weighted_percentile(0.50),
+                  "p95": weighted_percentile(0.95),
+                  "peak": peak,
+              }
+
+          matched_inflight = inflight_distribution(matched_only_events)
+          all_inflight = inflight_distribution(all_events)
+          rcode_counts = collections.Counter(rcode for _, _, rcode in pairs)
+          tc_count = sum(r["tc"] for r in responses)
+          qnames = [r["qname"] for r in queries]
+          end_time = max(times) if times else 0.0
+          pending_ages = [end_time - sent for _, sent in unmatched_queries]
+          qtypes = collections.Counter(r["qtype"] for r in queries if r["qtype"])
+          answer_frames = [r["frame_len"] for r in responses if r["frame_len"]]
+
+          print(f"capture_dns_packets={len(rows)}")
+          print(f"dns_queries={len(queries)}")
+          print(f"dns_responses={len(responses)}")
+          print(f"capture_duration_seconds={duration:.6f}")
+          print(f"query_rate_per_second={len(queries)/duration:.3f}" if duration else "query_rate_per_second=n/a")
+          print(f"unique_query_qnames={len(set(qnames))}")
+          print(f"duplicate_query_qnames={len(qnames)-len(set(qnames))}")
+          print(f"matched_dns_transactions={len(pairs)}")
+          print(f"unmatched_responses={unmatched_responses}")
+          print(f"unmatched_queries_at_end={len(unmatched_queries)}")
+          print(f"unmatched_query_age_lt_2s={sum(age < 2 for age in pending_ages)}")
+          print(f"unmatched_query_age_ge_2s={sum(age >= 2 for age in pending_ages)}")
+          print(f"unmatched_query_age_p50_seconds={statistics.median(pending_ages):.3f}" if pending_ages else "unmatched_query_age_p50_seconds=n/a")
+          print(f"matched_rtt_samples={len(rtts)}")
+          print(f"matched_rtt_p50_ms={percentile(rtts, 0.50):.3f}" if rtts else "matched_rtt_p50_ms=n/a")
+          print(f"matched_rtt_p95_ms={percentile(rtts, 0.95):.3f}" if rtts else "matched_rtt_p95_ms=n/a")
+          print(f"matched_only_inflight_mean={matched_inflight['mean']:.2f}")
+          print(f"matched_only_inflight_p50={matched_inflight['p50']}")
+          print(f"matched_only_inflight_p95={matched_inflight['p95']}")
+          print(f"matched_only_inflight_peak={matched_inflight['peak']}")
+          print(f"all_inflight_mean_including_unanswered={all_inflight['mean']:.2f}")
+          print(f"all_inflight_p50_including_unanswered={all_inflight['p50']}")
+          print(f"all_inflight_p95_including_unanswered={all_inflight['p95']}")
+          print(f"all_inflight_peak_including_unanswered={all_inflight['peak']}")
+          print(f"truncated_responses={tc_count}")
+          print(f"mean_response_frame_bytes={statistics.mean(answer_frames):.2f}" if answer_frames else "mean_response_frame_bytes=n/a")
+          print(f"query_qtypes={dict(qtypes)}")
+          print(f"matched_response_rcodes={dict(rcode_counts)}")
+          PY
+          cat artifacts/dns-stats.txt
+
+      - name: Upload logs and packet capture
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: slowdns-integration-${{ github.run_id }}-${{ matrix.test_id }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 7
