@@ -587,16 +587,16 @@ jobs:
           host, port = sys.argv[1], int(sys.argv[2])
           sock = socket.create_connection((host, port), timeout=30)
           request = (
-              f"GET / HTTP/1.1\\r\\n"
-              f"Host: {host}\\r\\n"
-              "Upgrade: websocket\\r\\n"
-              "Connection: Upgrade\\r\\n"
-              "\\r\\n"
+              f"GET / HTTP/1.1\r\n"
+              f"Host: {host}\r\n"
+              "Upgrade: websocket\r\n"
+              "Connection: Upgrade\r\n"
+              "\r\n"
           ).encode("ascii")
           sock.sendall(request)
 
           response = bytearray()
-          while not response.endswith(b"\\r\\n\\r\\n"):
+          while not response.endswith(b"\r\n\r\n"):
               chunk = sock.recv(1)
               if not chunk:
                   raise RuntimeError("remote closed before HTTP Upgrade headers completed")
@@ -604,10 +604,10 @@ jobs:
               if len(response) > 16384:
                   raise RuntimeError("HTTP Upgrade response headers exceeded 16 KiB")
 
-          status = bytes(response).split(b"\\r\\n", 1)[0]
+          status = bytes(response).split(b"\r\n", 1)[0]
           if b" 101 " not in status:
               raise RuntimeError("HTTP Upgrade rejected: " + status.decode("latin1", "replace"))
-          os.write(2, b"[WS-PROXY] " + status + b"\\n")
+          os.write(2, b"[WS-PROXY] " + status + b"\n")
 
           def write_all(fd, data):
               view = memoryview(data)
@@ -674,7 +674,7 @@ jobs:
           report = root / "concurrency-summary.txt"
           modes = ("direct", "tunnel", "openssh")
           with report.open("w", encoding="utf-8") as out:
-              out.write("connections,direct_completed,direct_failed,direct_MiB_s,tunnel_completed,tunnel_failed,tunnel_MiB_s,openssh_completed,openssh_failed,openssh_MiB_s\\n")
+              out.write("connections,direct_completed,direct_failed,direct_MiB_s,tunnel_completed,tunnel_failed,tunnel_MiB_s,openssh_completed,openssh_failed,openssh_MiB_s\n")
               for count in counts:
                   values = []
                   for mode in modes:
@@ -692,7 +692,7 @@ jobs:
                           data.get("failed_connections", "unknown"),
                           data.get("aggregate_MiB_per_second", "unknown"),
                       ])
-                  out.write(str(count) + "," + ",".join(values) + "\\n")
+                  out.write(str(count) + "," + ",".join(values) + "\n")
           print(report.read_text())
           PY
 
@@ -720,10 +720,10 @@ jobs:
           } > "$ART/core-key-events.txt"
 
           if [[ "$SWEEP_OK" -ne 1 ]]; then
-            echo "::error::One or more direct-origin or SSH-Core concurrency levels failed; inspect per-level reports and logs."
+            echo "::error::One or more direct-origin, SSH-Core, or OpenSSH concurrency levels failed; inspect per-level reports and logs."
             exit 1
           fi
-          echo "PASS: direct-origin and SSH-Core concurrency sweeps completed at all eight levels."
+          echo "PASS: direct-origin, SSH-Core, and OpenSSH comparator sweeps completed at all configured levels."
       - name: Upload sanitized MIPS live-test results
         if: always()
         uses: actions/upload-artifact@v4
