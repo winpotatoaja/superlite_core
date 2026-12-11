@@ -1,0 +1,610 @@
+name: Live SSH-Core test - OpenWrt 24.10.8 mipsel_24kc
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - fix/slow-dns-audit
+    paths:
+      - .github/workflows/test-ssh-core-mipsel-live.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ssh-core-mipsel-live-account-test
+  cancel-in-progress: false
+
+jobs:
+  live-test:
+    name: MIPS runtime + live SSH + 40 SOCKS channels
+    runs-on: ubuntu-24.04
+    timeout-minutes: 110
+    env:
+      OPENWRT_VERSION: "24.10.8"
+      TARGET: ramips
+      SUBTARGET: mt7621
+      PACKAGE_ARCH: mipsel_24kc
+      HOSTNAME_SSH: sg-public1.sshws.net
+      SSH_USERNAME: fastssh.com-testssh
+      TEST_URL: http://sgp.download.datapacket.com/100mb.bin
+
+    steps:
+      - name: Checkout test branch
+        uses: actions/checkout@v4
+        with:
+          ref: fix/slow-dns-audit
+          fetch-depth: 1
+
+      - name: Validate live-test secret
+        shell: bash
+        env:
+          SSH_TEST_PASSWORD: ${{ secrets.SSH_TEST_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SSH_TEST_PASSWORD" ]]; then
+            echo "::error::Repository Actions secret SSH_TEST_PASSWORD is missing."
+            echo "Add it under Settings > Secrets and variables > Actions, then re-run this job."
+            exit 1
+          fi
+          echo "::add-mask::$SSH_TEST_PASSWORD"
+          echo "PASS: SSH test credential is available (value intentionally not printed)."
+
+      - name: Install build and QEMU tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential clang flex bison gawk gettext git \
+            libncurses-dev libssl-dev python3 rsync unzip wget zstd \
+            curl ca-certificates binutils file zlib1g-dev perl qemu-user-static
+          command -v qemu-mipsel-static
+
+      - name: Download and verify OpenWrt 24.10.8 MT7621 SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE="https://downloads.openwrt.org/releases/$OPENWRT_VERSION/targets/$TARGET/$SUBTARGET"
+          SDK_LINE="$(curl -fsSL --retry 3 "$BASE/sha256sums" | awk '!found && /openwrt-sdk-.*Linux-x86_64\.tar\.zst$/ { found=1; print }')"
+          test -n "$SDK_LINE"
+          SDK_SHA256="$(printf '%s\n' "$SDK_LINE" | awk '{print $1}')"
+          SDK_FILE="$(printf '%s\n' "$SDK_LINE" | awk '{sub(/^\*/, "", $2); print $2}')"
+          echo "Resolved SDK: $SDK_FILE"
+          curl -fL --retry 3 --connect-timeout 20 --max-time 1200 \
+            "$BASE/$SDK_FILE" -o /tmp/openwrt-sdk.tar.zst
+          echo "$SDK_SHA256  /tmp/openwrt-sdk.tar.zst" | sha256sum -c -
+          tar --zstd -xf /tmp/openwrt-sdk.tar.zst
+          SDK_DIR="$(find . -maxdepth 1 -type d -name 'openwrt-sdk-*' -print -quit)"
+          test -n "$SDK_DIR"
+          mv "$SDK_DIR" sdk
+
+          OPENWRT_SOURCE="$RUNNER_TEMP/openwrt-$OPENWRT_VERSION-source"
+          git clone --depth 1 --filter=blob:none --sparse --branch "v$OPENWRT_VERSION" \
+            https://github.com/openwrt/openwrt.git "$OPENWRT_SOURCE"
+          git -C "$OPENWRT_SOURCE" sparse-checkout set \
+            package/libs/openssl package/libs/zlib
+          mkdir -p sdk/package/libs
+          cp -a "$OPENWRT_SOURCE/package/libs/openssl" sdk/package/libs/openssl
+          cp -a "$OPENWRT_SOURCE/package/libs/zlib" sdk/package/libs/zlib
+          {
+            echo "OpenWrt release: $OPENWRT_VERSION"
+            echo "Target: $TARGET/$SUBTARGET"
+            echo "Package architecture: $PACKAGE_ARCH"
+            echo "SDK archive: $SDK_FILE"
+            echo "SDK SHA256: $SDK_SHA256"
+          } > sdk-info.txt
+
+      - name: Build patched libssh2 and OpenWrt MIPS package
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd sdk
+          ./scripts/feeds update packages
+          ./scripts/feeds install libssh2
+
+          cat >> .config <<'PACKAGE_CONFIG'
+          CONFIG_PACKAGE_libopenssl=y
+          CONFIG_OPENSSL_WITH_CHACHA_POLY1305=y
+          CONFIG_OPENSSL_WITH_TLS13=y
+          CONFIG_PACKAGE_zlib=y
+          CONFIG_PACKAGE_libssh2=y
+          CONFIG_LIBSSH2_OPENSSL=y
+          # CONFIG_LIBSSH2_MBEDTLS is not set
+          CONFIG_PACKAGE_passwall-ssh-core=y
+          # CONFIG_ALL is not set
+          # CONFIG_ALL_KMODS is not set
+          # CONFIG_ALL_NONSHARED is not set
+          PACKAGE_CONFIG
+          make defconfig
+          make package/libs/openssl/compile -j"$(nproc)" V=s
+          make package/libs/zlib/compile -j"$(nproc)" V=s
+
+          LIBSSH2_RECIPE="feeds/packages/libs/libssh2/Makefile"
+          python3 - "$LIBSSH2_RECIPE" <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          source = path.read_text()
+          updates = (
+              ("PKG_VERSION:=1.11.0", "PKG_VERSION:=1.11.1"),
+              ("PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.gz",
+               "PKG_SOURCE:=$(PKG_NAME)-$(PKG_VERSION).tar.xz"),
+              ("PKG_HASH:=3736161e41e2693324deb38c26cfdc3efe6209d634ba4258db1cecff6a5ad461",
+               "PKG_HASH:=9954cb54c4f548198a7cbebad248bdc87dd64bd26185708a294b2b50771e3769"),
+          )
+          for old, new in updates:
+              if source.count(old) != 1:
+                  raise RuntimeError(f"Unexpected OpenWrt 24.10 libssh2 recipe anchor: {old}")
+              source = source.replace(old, new, 1)
+          path.write_text(source)
+          print("Pinned OpenWrt 24.10 libssh2 to 1.11.1 tar.xz.")
+          PY
+
+          make package/feeds/packages/libssh2/prepare V=s
+          LIBSSH2_SRC="$(find build_dir -maxdepth 3 -type d -name 'libssh2-1.11.1' -print -quit)"
+          test -n "$LIBSSH2_SRC"
+          "$GITHUB_WORKSPACE/SSH-Core/tools/prepare-libssh2.sh" "$LIBSSH2_SRC"
+          make package/feeds/packages/libssh2/configure V=s
+          make package/feeds/packages/libssh2/compile -j"$(nproc)" V=s
+
+          STAGING="$(find staging_dir -maxdepth 1 -type d -name 'target-*' -print -quit)"
+          test -n "$STAGING"
+          test -f "$STAGING/usr/include/libssh2.h"
+          test -f "$STAGING/usr/include/openssl/ssl.h"
+          test -e "$STAGING/usr/lib/libssh2.so.1"
+          test -e "$STAGING/usr/lib/libssl.so"
+          test -e "$STAGING/usr/lib/libcrypto.so"
+          for symbol in \
+            libssh2_session_pump \
+            libssh2_keepalive_get_reply \
+            libssh2_keepalive_send_now \
+            libssh2_channel_direct_tcpip_open_start \
+            libssh2_channel_direct_tcpip_open_poll \
+            libssh2_session_pending_direct_tcpip_opens; do
+            nm -D "$STAGING/usr/lib/libssh2.so" | grep -F "$symbol"
+          done
+
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p sdk/package/passwall-ssh-core/src
+          cp SSH-Core/openwrt/Makefile sdk/package/passwall-ssh-core/Makefile
+          find SSH-Core -maxdepth 1 -type f -name '*.c' -exec cp -t sdk/package/passwall-ssh-core/src/ {} +
+          find SSH-Core -maxdepth 1 -type f -name '*.h' -exec cp -t sdk/package/passwall-ssh-core/src/ {} +
+          cd sdk
+          cat >> .config <<'CORE_PACKAGE_CONFIG'
+          CONFIG_PACKAGE_libssh2=y
+          CONFIG_LIBSSH2_OPENSSL=y
+          CONFIG_PACKAGE_passwall-ssh-core=y
+          CORE_PACKAGE_CONFIG
+          make defconfig
+          make package/passwall-ssh-core/compile -j"$(nproc)" V=s
+
+          IPK="$(find bin/packages -type f -name "passwall-ssh-core_1.0.1-r5_${PACKAGE_ARCH}.ipk" -print -quit)"
+          test -n "$IPK"
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp "$IPK" "$GITHUB_WORKSPACE/dist/"
+          echo "PASS: OpenWrt 24.10.8 mipsel_24kc package built."
+
+      - name: Verify MIPS ABI and QEMU runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPK="$(find dist -maxdepth 1 -type f -name '*.ipk' -print -quit)"
+          test -n "$IPK"
+          PKG_TMP="$RUNNER_TEMP/mipsel-ipk"
+          ROOT="$RUNNER_TEMP/mipsel-root"
+          STAGING="$(find sdk/staging_dir -maxdepth 1 -type d -name 'target-*' -print -quit)"
+          test -n "$STAGING"
+          mkdir -p "$PKG_TMP" "$ROOT"
+          tar -xzf "$IPK" -C "$PKG_TMP"
+          tar -xzf "$PKG_TMP/data.tar.gz" -C "$ROOT"
+
+          BIN="$ROOT/usr/bin/passwall-ssh-core"
+          test -x "$BIN"
+          test -e "$ROOT/usr/lib/passwall-ssh/libssh2.so.1"
+          file "$BIN" | tee dist/MIPS-BINARY.txt
+          readelf -h "$BIN" | tee dist/MIPS-ELF-HEADER.txt
+          readelf -h "$BIN" | grep -F 'ELF32'
+          readelf -h "$BIN" | grep -F "2's complement, little endian"
+          readelf -h "$BIN" | grep -F 'MIPS'
+          readelf -d "$BIN" | grep -F '/usr/lib/passwall-ssh'
+
+          mkdir -p "$STAGING/usr/lib/passwall-ssh"
+          cp -a "$ROOT/usr/lib/passwall-ssh/." "$STAGING/usr/lib/passwall-ssh/"
+          qemu-mipsel-static -L "$STAGING" "$BIN" --help | tee dist/QEMU-HELP.txt
+          grep -F -- '-payload-file FILE' dist/QEMU-HELP.txt
+          echo "PASS: MIPS ELF and OpenWrt target shared-library runtime execute under QEMU."
+          {
+            cat sdk-info.txt
+            echo "Package: $(basename "$IPK")"
+            echo "Target: $TARGET/$SUBTARGET"
+            echo "Architecture: $PACKAGE_ARCH"
+            echo "ELF: 32-bit little-endian MIPS"
+            echo "Runtime: OpenWrt 24.10.8 SDK sysroot + qemu-mipsel-static"
+            echo "Note: QEMU validates MIPS ABI/runtime behavior; throughput is not MT7621 hardware performance."
+          } > dist/LIVE-TEST-INFO.txt
+
+      - name: Test real SSH account and 100 MB / 40-connection transfer
+        shell: bash
+        env:
+          SSH_TEST_PASSWORD: ${{ secrets.SSH_TEST_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          if [[ -z "$SSH_TEST_PASSWORD" ]]; then
+            echo "::error::SSH_TEST_PASSWORD is unavailable."
+            exit 1
+          fi
+          echo "::add-mask::$SSH_TEST_PASSWORD"
+
+          STAGING="$(find sdk/staging_dir -maxdepth 1 -type d -name 'target-*' -print -quit)"
+          ROOT="$RUNNER_TEMP/mipsel-root"
+          BIN="$ROOT/usr/bin/passwall-ssh-core"
+          WORK_DIR="$RUNNER_TEMP/ssh-core-mipsel-live"
+          ART="$GITHUB_WORKSPACE/dist/live-test"
+          mkdir -p "$WORK_DIR" "$ART"
+          ulimit -n 8192
+
+          PAYLOAD="$WORK_DIR/payload.txt"
+          printf '%s' 'GET / HTTP/1.1[crlf]Host: sg-public1.sshws.net[crlf]Upgrade: websocket[crlf][crlf]' > "$PAYLOAD"
+
+          write_env() {
+            local path="$1"
+            local transport="$2"
+            local port="$3"
+            {
+              printf 'TRANSPORT=%s\n' "$transport"
+              printf 'HOST=%s\n' "$HOSTNAME_SSH"
+              printf 'HOST_PORT=%s\n' "$port"
+              printf 'USERNAME=%s\n' "$SSH_USERNAME"
+              printf 'PASSWORD=%s\n' "$SSH_TEST_PASSWORD"
+              printf 'SNI=%s\n' "$HOSTNAME_SSH"
+              printf 'DELAY=0\n'
+              printf 'FIX_CRLF=1\n'
+              printf 'KEEPALIVE=15\n'
+              printf 'VERIFY_TLS=1\n'
+              printf 'TLS_DIAG=1\n'
+              printf 'HOSTKEY_AUTO_PIN=1\n'
+              printf 'HOSTKEY_FILE=%s/%s-hostkey.pin\n' "$WORK_DIR" "$transport"
+              printf 'MAX_CLIENTS=128\n'
+              printf 'LOG_PERF=1\n'
+              printf 'LOG_BACKPRESSURE=0\n'
+              printf 'CHACHA_WORKERS=3\n'
+              printf 'CHACHA_THRESHOLD_KIB=16\n'
+            } > "$path"
+            chmod 600 "$path"
+          }
+
+          write_env "$WORK_DIR/tcp.env" TCP 80
+          write_env "$WORK_DIR/tls.env" TLS 443
+          unset SSH_TEST_PASSWORD
+
+          CORE_PID=""
+          cleanup() {
+            set +e
+            if [[ -n "$CORE_PID" ]] && kill -0 "$CORE_PID" 2>/dev/null; then
+              kill -TERM "$CORE_PID" 2>/dev/null
+              wait "$CORE_PID" 2>/dev/null
+            fi
+            rm -f "$WORK_DIR"/*.env "$WORK_DIR"/*.pin "$PAYLOAD"
+          }
+          trap cleanup EXIT
+
+          start_core() {
+            local name="$1"
+            local envfile="$2"
+            local log="$ART/$name-core.log"
+            local console="$ART/$name-console.log"
+            if [[ -n "$CORE_PID" ]]; then
+              echo "::error::A previous core instance is still running."
+              return 1
+            fi
+            qemu-mipsel-static -L "$STAGING" "$BIN" \
+              -env "$envfile" \
+              -payload-file "$PAYLOAD" \
+              -socks 127.0.0.1:1080 \
+              -max-clients 128 \
+              -tls-diag 1 \
+              -log-perf 1 \
+              -log "$log" \
+              > "$console" 2>&1 &
+            CORE_PID=$!
+            for attempt in $(seq 1 90); do
+              if grep -Fq 'SOCKS5 Listening :' "$log" 2>/dev/null; then
+                echo "PASS: $name SSH session authenticated and SOCKS5 listener is ready."
+                return 0
+              fi
+              if ! kill -0 "$CORE_PID" 2>/dev/null; then
+                echo "::error::$name core exited before SOCKS5 became ready."
+                tail -n 160 "$console" "$log" 2>/dev/null || true
+                return 1
+              fi
+              sleep 1
+            done
+            echo "::error::Timed out waiting for $name SOCKS5 listener."
+            tail -n 160 "$console" "$log" 2>/dev/null || true
+            return 1
+          }
+
+          stop_core() {
+            if [[ -n "$CORE_PID" ]]; then
+              kill -TERM "$CORE_PID" 2>/dev/null || true
+              wait "$CORE_PID" 2>/dev/null || true
+              CORE_PID=""
+            fi
+            for attempt in $(seq 1 20); do
+              if ! ss -lnt | grep -q '127.0.0.1:1080'; then
+                break
+              fi
+              sleep 1
+            done
+          }
+
+          echo "Starting TCP/WebSocket account endpoint (port 80)."
+          start_core tcp "$WORK_DIR/tcp.env"
+          python3 - "$TEST_URL" "$WORK_DIR/tcp-ranges" "$ART/tcp-ranges.txt" 40 0 <<'PY'
+          import concurrent.futures
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+
+          url, out_dir, report, count_text, fixed_text = sys.argv[1:]
+          count = int(count_text)
+          fixed_size = int(fixed_text)
+          os.makedirs(out_dir, exist_ok=True)
+          proxy = "socks5h://127.0.0.1:1080"
+
+          def curl_command(start, end, target, headers=None):
+              command = [
+                  "curl", "--ipv4", "--fail", "--silent", "--show-error",
+                  "--location", "--proxy", proxy,
+                  "--range", f"{start}-{end}",
+                  "--connect-timeout", "20", "--max-time", "900",
+                  "--output", target,
+                  "--write-out", "%{http_code}\t%{size_download}\t%{time_total}\t%{speed_download}",
+              ]
+              if headers:
+                  command.extend(["--dump-header", headers])
+              command.append(url)
+              return command
+
+          probe_file = os.path.join(out_dir, "probe.headers")
+          probe = subprocess.run(
+              curl_command(0, 0, os.devnull, probe_file),
+              text=True, capture_output=True
+          )
+          if probe.returncode != 0:
+              raise RuntimeError("HTTP Range probe failed: " + probe.stderr.strip())
+          content_ranges = re.findall(
+              r"(?im)^content-range:\s*bytes\s+0-0/(\d+)\s*$",
+              open(probe_file, encoding="latin1").read()
+          )
+          if not content_ranges:
+              raise RuntimeError("Server did not return a valid Content-Range for byte 0-0.")
+          total_size = int(content_ranges[-1])
+          if total_size < 40:
+              raise RuntimeError(f"Remote file is too small for {count} parallel ranges: {total_size} bytes")
+
+          if fixed_size:
+              ranges = [(i * fixed_size, (i + 1) * fixed_size - 1) for i in range(count)]
+              if ranges[-1][1] >= total_size:
+                  raise RuntimeError("Remote object is too small for TLS range stress test.")
+          else:
+              ranges = [
+                  (total_size * i // count, total_size * (i + 1) // count - 1)
+                  for i in range(count)
+              ]
+
+          def fetch(item):
+              index, (start, end) = item
+              target = os.path.join(out_dir, f"part-{index:02d}.bin")
+              started = time.monotonic()
+              proc = subprocess.run(
+                  curl_command(start, end, target),
+                  text=True, capture_output=True
+              )
+              wall = time.monotonic() - started
+              if proc.returncode != 0:
+                  raise RuntimeError(
+                      f"range {index} [{start}-{end}] failed (curl={proc.returncode}): "
+                      + proc.stderr.strip()
+                  )
+              fields = proc.stdout.strip().split("\t")
+              if len(fields) != 4:
+                  raise RuntimeError(f"range {index} returned malformed metrics: {proc.stdout!r}")
+              status, downloaded, curl_seconds, speed = fields
+              expected = end - start + 1
+              actual = os.path.getsize(target) if os.path.exists(target) else 0
+              if status != "206" or actual != expected:
+                  raise RuntimeError(
+                      f"range {index}: expected HTTP 206/{expected} bytes, "
+                      f"got HTTP {status}/{actual} bytes"
+                  )
+              return index, start, end, actual, float(curl_seconds), float(speed), wall
+
+          started = time.monotonic()
+          results = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=count) as executor:
+              futures = [executor.submit(fetch, item) for item in enumerate(ranges)]
+              for future in concurrent.futures.as_completed(futures):
+                  result = future.result()
+                  results.append(result)
+                  index, start, end, size, seconds, speed, wall = result
+                  print(
+                      f"completed range={index:02d}/{count} bytes={size} "
+                      f"curl_s={seconds:.3f} wall_s={wall:.3f} "
+                      f"MiB_s={speed / 1048576:.3f}",
+                      flush=True
+                  )
+          elapsed = time.monotonic() - started
+          results.sort()
+          total_bytes = sum(row[3] for row in results)
+
+          if not fixed_size:
+              assembled = os.path.join(out_dir, "100mb-assembled.bin")
+              with open(assembled, "wb") as destination:
+                  for index, *_ in results:
+                      with open(os.path.join(out_dir, f"part-{index:02d}.bin"), "rb") as part:
+                          while True:
+                              block = part.read(1024 * 1024)
+                              if not block:
+                                  break
+                              destination.write(block)
+              if os.path.getsize(assembled) != total_size:
+                  raise RuntimeError("Reassembled 100 MB transfer has the wrong file size.")
+
+          with open(report, "w", encoding="utf-8") as output:
+              output.write(f"remote_file_bytes={total_size}\n")
+              output.write(f"parallel_connections={count}\n")
+              output.write(f"completed_ranges={len(results)}\n")
+              output.write(f"total_bytes={total_bytes}\n")
+              output.write(f"wall_seconds={elapsed:.3f}\n")
+              output.write(f"aggregate_MiB_per_second={total_bytes / 1048576 / elapsed:.3f}\n")
+              for row in results:
+                  index, start, end, size, seconds, speed, wall = row
+                  output.write(
+                      f"range={index:02d} bytes={size} curl_seconds={seconds:.3f} "
+                      f"curl_MiB_s={speed / 1048576:.3f} wall_seconds={wall:.3f}\n"
+                  )
+
+          print(f"PASS: {len(results)} parallel ranges transferred {total_bytes} bytes.")
+          print(f"Aggregate throughput: {total_bytes / 1048576 / elapsed:.3f} MiB/s")
+          PY
+          TCP_BYTES="$(awk -F= '$1=="total_bytes"{print $2}' "$ART/tcp-ranges.txt")"
+          echo "PASS: TCP/WebSocket port 80 downloaded and reassembled $TCP_BYTES bytes using 40 channels."
+          stop_core
+
+          echo "Starting TLS/WebSocket account endpoint (port 443)."
+          start_core tls "$WORK_DIR/tls.env"
+          python3 - "$TEST_URL" "$WORK_DIR/tls-ranges" "$ART/tls-ranges.txt" 40 262144 <<'PY'
+          import concurrent.futures
+          import os
+          import re
+          import subprocess
+          import sys
+          import time
+
+          url, out_dir, report, count_text, fixed_text = sys.argv[1:]
+          count = int(count_text)
+          fixed_size = int(fixed_text)
+          os.makedirs(out_dir, exist_ok=True)
+          proxy = "socks5h://127.0.0.1:1080"
+
+          def run_curl(start, end, target, headers=None):
+              command = [
+                  "curl", "--ipv4", "--fail", "--silent", "--show-error",
+                  "--location", "--proxy", proxy,
+                  "--range", f"{start}-{end}",
+                  "--connect-timeout", "20", "--max-time", "300",
+                  "--output", target,
+                  "--write-out", "%{http_code}\t%{size_download}\t%{time_total}\t%{speed_download}",
+              ]
+              if headers:
+                  command.extend(["--dump-header", headers])
+              command.append(url)
+              return subprocess.run(command, text=True, capture_output=True)
+
+          probe_file = os.path.join(out_dir, "probe.headers")
+          probe = run_curl(0, 0, os.devnull, probe_file)
+          if probe.returncode != 0:
+              raise RuntimeError("TLS HTTP Range probe failed: " + probe.stderr.strip())
+          matches = re.findall(
+              r"(?im)^content-range:\s*bytes\s+0-0/(\d+)\s*$",
+              open(probe_file, encoding="latin1").read()
+          )
+          if not matches or int(matches[-1]) < count * fixed_size:
+              raise RuntimeError("TLS endpoint did not return a valid range-capable object.")
+
+          ranges = [(i * fixed_size, (i + 1) * fixed_size - 1) for i in range(count)]
+
+          def fetch(item):
+              index, (start, end) = item
+              target = os.path.join(out_dir, f"part-{index:02d}.bin")
+              started = time.monotonic()
+              proc = run_curl(start, end, target)
+              wall = time.monotonic() - started
+              if proc.returncode != 0:
+                  raise RuntimeError(
+                      f"TLS range {index} failed (curl={proc.returncode}): "
+                      + proc.stderr.strip()
+                  )
+              fields = proc.stdout.strip().split("\t")
+              if len(fields) != 4:
+                  raise RuntimeError(f"TLS range {index} returned malformed metrics.")
+              status, downloaded, seconds, speed = fields
+              expected = end - start + 1
+              actual = os.path.getsize(target) if os.path.exists(target) else 0
+              if status != "206" or actual != expected:
+                  raise RuntimeError(
+                      f"TLS range {index}: expected HTTP 206/{expected} bytes, "
+                      f"got HTTP {status}/{actual} bytes"
+                  )
+              return index, actual, float(seconds), float(speed), wall
+
+          started = time.monotonic()
+          results = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=count) as executor:
+              futures = [executor.submit(fetch, item) for item in enumerate(ranges)]
+              for future in concurrent.futures.as_completed(futures):
+                  result = future.result()
+                  results.append(result)
+                  index, size, seconds, speed, wall = result
+                  print(
+                      f"TLS completed range={index:02d}/{count} bytes={size} "
+                      f"curl_s={seconds:.3f} wall_s={wall:.3f} "
+                      f"MiB_s={speed / 1048576:.3f}",
+                      flush=True
+                  )
+          elapsed = time.monotonic() - started
+          results.sort()
+          total_bytes = sum(row[1] for row in results)
+
+          with open(report, "w", encoding="utf-8") as output:
+              output.write(f"parallel_connections={count}\n")
+              output.write(f"completed_ranges={len(results)}\n")
+              output.write(f"total_bytes={total_bytes}\n")
+              output.write(f"wall_seconds={elapsed:.3f}\n")
+              output.write(f"aggregate_MiB_per_second={total_bytes / 1048576 / elapsed:.3f}\n")
+              for row in results:
+                  index, size, seconds, speed, wall = row
+                  output.write(
+                      f"range={index:02d} bytes={size} curl_seconds={seconds:.3f} "
+                      f"curl_MiB_s={speed / 1048576:.3f} wall_seconds={wall:.3f}\n"
+                  )
+
+          print(f"PASS: TLS completed {len(results)} simultaneous channels / {total_bytes} bytes.")
+          print(f"TLS aggregate throughput: {total_bytes / 1048576 / elapsed:.3f} MiB/s")
+          PY
+          TLS_BYTES="$(awk -F= '$1=="total_bytes"{print $2}' "$ART/tls-ranges.txt")"
+          echo "PASS: TLS/WebSocket port 443 completed 40 simultaneous Range requests: $TLS_BYTES bytes."
+          stop_core
+
+          {
+            echo "MIPS target: OpenWrt 24.10.8 ramips/mt7621 mipsel_24kc"
+            echo "Runtime: qemu-mipsel-static using the matching OpenWrt SDK sysroot"
+            echo "TCP test: complete HTTP 100 MB object split into 40 simultaneous Range requests"
+            echo "TLS test: 40 simultaneous 256 KiB HTTP Range requests"
+            echo "One SSH session per transport; each concurrent transfer is a SOCKS5 direct-tcpip channel."
+            echo "Throughput is a QEMU-hosted integration result, not a physical MT7621 speed benchmark."
+            echo "Account password was read from Actions secret and was not included in artifacts."
+          } > "$ART/test-method.txt"
+
+          {
+            echo "TCP core log key events:"
+            grep -E 'SOCKS5 Listening|SSH Cipher|SSH Server|SSH Host Key|\\[QUEUE\\]|\\[PERF\\]|SSH session disconnected|Authentication Failed' "$ART/tcp-core.log" || true
+            echo "TLS core log key events:"
+            grep -E 'SOCKS5 Listening|TLS Connected|SSH Cipher|SSH Server|SSH Host Key|\\[QUEUE\\]|\\[PERF\\]|SSH session disconnected|Authentication Failed' "$ART/tls-core.log" || true
+          } > "$ART/core-key-events.txt"
+          echo "PASS: OpenWrt MIPS live SSH/TCP/TLS multi-channel tests completed."
+
+      - name: Upload sanitized MIPS live-test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-core-mipsel-live-results
+          path: dist/
+          if-no-files-found: warn
+          retention-days: 7
