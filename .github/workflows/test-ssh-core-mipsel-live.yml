@@ -609,30 +609,19 @@ jobs:
 
           # Each connection transfers the same 2.5 MB range at every level.
           # This keeps per-connection workload constant while concurrency rises.
-          SWEEP_COUNTS=(1 2 4 8 16 24 32 40 48 64)
+          # This diagnostic run goes directly to the target load; no lower-level sweep.
+          SWEEP_COUNTS=(64)
           RANGE_BYTES=1500000
           SWEEP_OK=1
           SWEEP_SCRIPT="$WORK_DIR/range_sweep.py"
+          # OVH's redirected speedtest endpoint returned rate limits and transport
+          # failures in the previous run. Keep it out of this isolation test.
           OVH_TEST_URL="https://sgp.proof.ovh.net/files/100Mb.dat"
-          OVH_COUNTS=(8 16 32 48 64)
+          OVH_COUNTS=(64)
           OVH_AVAILABLE=0
           CORE_STAGE_FILE="$WORK_DIR/core-monitor-stage.txt"
           echo "core_startup" > "$CORE_STAGE_FILE"
-          echo "Checking independent OVH Singapore range-download endpoint."
-          if OVH_PREFLIGHT="$(curl -q --ipv4 --fail --location --silent --show-error \
-              --range 0-1023 --connect-timeout 10 --max-time 30 \
-              --output /dev/null --write-out '%{http_code}\t%{size_download}' \
-              "$OVH_TEST_URL" 2>"$ART/ovh-preflight.stderr")"; then
-            if [[ "$OVH_PREFLIGHT" == $'206\t1024' ]]; then
-              OVH_AVAILABLE=1
-              echo "PASS: OVH Singapore returned HTTP 206 with exactly 1024 bytes."
-            else
-              echo "::warning::OVH preflight returned unexpected result: $OVH_PREFLIGHT"
-            fi
-          else
-            echo "::warning::OVH independent source is unavailable from this runner; its tests will be skipped."
-            cat "$ART/ovh-preflight.stderr" 2>/dev/null || true
-          fi
+          echo "OVH comparator intentionally disabled for this 64-connection isolation run."
 
           report_has_upstream_errors() {
             awk -F= '
@@ -1092,7 +1081,7 @@ jobs:
               sock.close()
           PY
 
-          OPENSSH_COUNTS=(8 16 32 40 48 64)
+          OPENSSH_COUNTS=(64)
           if start_openssh; then
             for count in "${OPENSSH_COUNTS[@]}"; do
               echo "::group::OpenSSH SOCKS5 DataPacket concurrency=$count"
@@ -1314,45 +1303,6 @@ jobs:
           print(report.read_text())
           PY
 
-          python3 - "$ART" <<'PY'
-          from pathlib import Path
-          import sys
-
-          root = Path(sys.argv[1])
-          counts = (8, 16, 32, 48, 64)
-          modes = ("direct", "tunnel", "openssh")
-          report = root / "ovh-concurrency-summary.csv"
-          with report.open("w", encoding="utf-8") as out:
-              columns = ["connections"]
-              for mode in modes:
-                  columns.extend([
-                      f"{mode}_completed", f"{mode}_failed",
-                      f"{mode}_upstream_5xx", f"{mode}_transport_failed",
-                      f"{mode}_MiB_s",
-                  ])
-              out.write(",".join(columns) + "\n")
-              for count in counts:
-                  values = []
-                  for mode in modes:
-                      path = root / f"ovh-{mode}-{count}.txt"
-                      data = {}
-                      if path.exists():
-                          for line in path.read_text(errors="replace").splitlines():
-                              if "=" in line:
-                                  key, value = line.split("=", 1)
-                                  data[key] = value
-                      values.extend([
-                          data.get("completed_connections", "0"),
-                          data.get("failed_connections", "unknown"),
-                          data.get("upstream_http_5xx_connections", "0"),
-                          data.get("transport_failed_connections", "unknown"),
-                          data.get("aggregate_MiB_per_second", "unknown"),
-                      ])
-                  out.write(str(count) + "," + ",".join(values) + "\n")
-          print("OVH independent-source concurrency summary:")
-          print(report.read_text())
-          PY
-
           {
             echo "MIPS target: OpenWrt 24.10.8 ramips/mt7621 mipsel_24kc"
             echo "Runtime: qemu-mipsel-static using matching OpenWrt SDK sysroot"
@@ -1363,18 +1313,18 @@ jobs:
             echo "Direct Google monitor runs throughout OpenSSH, SSH-Core and both direct-origin matrices without proxy."
             echo "A second Google monitor runs through SSH-Core SOCKS5 and records the active concurrency stage for every probe."
             echo "Core Google probe CSV includes stage, TCP/TLS timing, and curl error details."
-            echo "DataPacket/CDN77 remains the original HTTP Range control; OVH Singapore is an independent HTTP Range source."
-            echo "OVH source: $OVH_TEST_URL (preflight available=$OVH_AVAILABLE); selected levels: 8, 16, 32, 48, 64."
+            echo "DataPacket/CDN77 is the sole HTTP Range benchmark in this run; OVH is disabled after its redirect/rate-limit failures."
+            echo "OVH comparator: disabled for this isolated 64-connection run."
             echo "HTTP 4xx/5xx and upstream response mismatches are classified separately from curl transport failures."
-            echo "Concurrency levels: 1, 2, 4, 8, 16, 24, 32, 40, 48, 64."
+            echo "Concurrency level: 64 only; no lower-level sweep."
             echo "All paths request 1.5 MB per connection; 64 connections use 96 MB total, within the 100 MB source. Direct-origin runs last."
-            echo "OpenSSH standard client is tested at 8, 16, 32, 40, 48, and 64 using a verified TLS WebSocket ProxyCommand and SOCKS port 1081."
+            echo "OpenSSH standard client is tested once at 64 connections using a verified TLS WebSocket ProxyCommand and SOCKS port 1081."
             echo "A Core handshake failure does not suppress OpenSSH results; CDN 503 on Direct HTTP is recorded separately."
             echo "Both Google monitors probe once per second, max request time 3.5 seconds."
             echo "Monitor outputs: internet-monitor-direct.csv/summary and internet-monitor-core.csv/summary."
             echo "Monitor stage report: internet-monitor-core-stage-summary.txt."
-            echo "Reports: direct-N.txt, tunnel-N.txt, openssh-N.txt, ovh-direct-N.txt, ovh-tunnel-N.txt, ovh-openssh-N.txt."
-            echo "Summaries: concurrency-summary.txt and ovh-concurrency-summary.csv."
+            echo "Reports: direct-64.txt, tunnel-64.txt, openssh-64.txt."
+            echo "Summary: concurrency-summary.txt."
             echo "Throughput is a QEMU-hosted integration result, not physical MT7621 hardware performance."
             echo "Account password was read from Actions secret and is not included in artifacts."
           } > "$ART/test-method.txt"
