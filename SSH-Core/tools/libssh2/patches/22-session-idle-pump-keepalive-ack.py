@@ -226,7 +226,11 @@ libssh2_session_pump(LIBSSH2_SESSION *session)
 
     while(packets < 64U) {
         int rc = _libssh2_transport_read(session);
-        if(rc > 0) {
+        /* _libssh2_transport_read() returns zero for most successfully
+         * processed packets (including packets queued for channel consumers).
+         * Count those as progress too; positive values are packet-type results
+         * from handlers that return a message number. */
+        if(rc >= 0) {
             packets++;
             continue;
         }
