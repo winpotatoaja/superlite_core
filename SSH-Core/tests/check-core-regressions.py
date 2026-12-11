@@ -135,8 +135,8 @@ require("(c->s2c.used > 0U || recent_s2c_activity)" in core,
 # returns after earlier packets were consumed in the same call.
 require(patch22.count("return packets > 0U ? 1 : 0;") == 2,
         "session pump loses progress on one of its drained-input return paths")
-pump_start = patch22.find("LIBSSH2_API int\\nlibssh2_session_pump")
-pump_end = patch22.find("\\n'''", pump_start)
+pump_start = patch22.find("LIBSSH2_API int\nlibssh2_session_pump")
+pump_end = patch22.find("\n'''", pump_start)
 require(pump_start >= 0 and pump_end > pump_start and
         "if(rc >= 0)" in patch22[pump_start:pump_end] and
         "if(rc > 0)" not in patch22[pump_start:pump_end],
