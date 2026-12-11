@@ -1,0 +1,63 @@
+name: Validate Passwall-SSH DNS lifecycle
+
+on:
+  push:
+    branches:
+      - experiment/ssh-window-2mib
+    paths:
+      - .github/workflows/validate-passwall-ssh-dns.yml
+      - package/passwall-ssh/Makefile
+      - package/passwall-ssh/files/etc/init.d/passwall-ssh
+      - package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-dnsmasq.sh
+      - package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
+      - package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout branch
+        uses: actions/checkout@v4
+        with:
+          ref: experiment/ssh-window-2mib
+
+      - name: Check shell syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          files=(
+            package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-dnsmasq.sh
+            package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
+            package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh
+            package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-udpcustom.sh
+            package/passwall-ssh/files/etc/init.d/passwall-ssh
+          )
+          for file in "${files[@]}"; do
+            echo "Checking $file"
+            sh -n "$file"
+          done
+
+      - name: Check SmartDNS and persistent recovery wiring
+        shell: bash
+        run: |
+          set -euo pipefail
+          DNS_HELPER=package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-dnsmasq.sh
+          SLOWDNS=package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh
+          SSH=package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
+          INIT=package/passwall-ssh/files/etc/init.d/passwall-ssh
+          MAKEFILE=package/passwall-ssh/Makefile
+
+          ! grep -Eiq 'dnsproxy|DNS_PROXY|DNSProxy' "$SLOWDNS"
+          ! grep -qi 'dnsproxy' "$MAKEFILE"
+          grep -Fq '+smartdns' "$MAKEFILE"
+          grep -Fq 'server-tcp $SMARTDNS_UPSTREAM' "$SLOWDNS"
+          grep -Fq '127.0.0.1#$_port' "$DNS_HELPER"
+          grep -Fq 'BACKUP_FILE="$STATE_DIR/dnsmasq.backup"' "$DNS_HELPER"
+          grep -Fq '"$DNSMASQ_HELPER" apply 5335 "$MODE"' "$SSH"
+          grep -Fq '"$DNSMASQ_HELPER" apply "$SMARTDNS_PORT" slowdns' "$SLOWDNS"
+          grep -Fq '"$DNSMASQ_HELPER" recover' "$INIT"
+          grep -Fq '"$DNSMASQ_HELPER" restore' "$INIT"
