@@ -299,17 +299,19 @@ jobs:
           echo "Using SSH-over-WebSocket non-TLS at $HOSTNAME_SSH:$SSH_PORT."
           echo "No SNI or TLS is used. The HTTP 101 Upgrade response must complete before SSH KEX."
           write_env "$WORK_DIR/tcp.env" TCP "$SSH_PORT"
-          unset SSH_TEST_PASSWORD
-
-
           CORE_PID=""
+          OPENSSH_PID=""
           cleanup() {
             set +e
+            if [[ -n "$OPENSSH_PID" ]] && kill -0 "$OPENSSH_PID" 2>/dev/null; then
+              kill -TERM "$OPENSSH_PID" 2>/dev/null
+              wait "$OPENSSH_PID" 2>/dev/null
+            fi
             if [[ -n "$CORE_PID" ]] && kill -0 "$CORE_PID" 2>/dev/null; then
               kill -TERM "$CORE_PID" 2>/dev/null
               wait "$CORE_PID" 2>/dev/null
             fi
-            rm -f "$WORK_DIR"/*.env "$WORK_DIR"/*.pin
+            rm -f "$WORK_DIR"/*.env "$WORK_DIR"/*.pin "$WORK_DIR"/openssh_known_hosts
           }
           trap cleanup EXIT
 
