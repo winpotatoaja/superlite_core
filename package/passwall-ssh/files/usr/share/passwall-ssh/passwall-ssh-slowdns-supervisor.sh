@@ -439,7 +439,9 @@ stop_smartdns() {
     fi
 
     if [ -x "$DNSMASQ_HELPER" ]; then
-        "$DNSMASQ_HELPER" restore >/dev/null 2>&1 ||             log_warning "dnsmasq settings could not be restored; persistent backup was retained."
+        if ! "$DNSMASQ_HELPER" restore >/dev/null 2>&1; then
+            log_warning "dnsmasq settings could not be restored; persistent backup was retained."
+        fi
     fi
     rm -f "$SMARTDNS_CONF"
 }
