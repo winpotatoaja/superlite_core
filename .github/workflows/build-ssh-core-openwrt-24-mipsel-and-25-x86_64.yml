@@ -45,7 +45,7 @@ jobs:
       EXPECTED_ELF_DATA: ${{ matrix.expected_elf_data }}
       EXPECTED_ELF_MACHINE: ${{ matrix.expected_elf_machine }}
       SOURCE_REF: fix/slow-dns-audit
-      CORE_PACKAGE_VERSION: "1.0.1-r5"
+      CORE_PACKAGE_VERSION: "1.0.1-r6"
 
     steps:
       - name: Checkout requested SSH-Core source branch
