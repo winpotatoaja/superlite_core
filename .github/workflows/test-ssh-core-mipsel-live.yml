@@ -441,17 +441,29 @@ jobs:
           write_env "$WORK_DIR/tls.env" TLS "$SSH_PORT"
           CORE_PID=""
           OPENSSH_PID=""
-          MONITOR_PID=""
-          stop_internet_monitor() {
-            if [[ -n "$MONITOR_PID" ]]; then
-              kill -TERM "$MONITOR_PID" 2>/dev/null || true
-              wait "$MONITOR_PID" 2>/dev/null || true
-              MONITOR_PID=""
+          DIRECT_MONITOR_PID=""
+          CORE_MONITOR_PID=""
+          stop_direct_monitor() {
+            if [[ -n "$DIRECT_MONITOR_PID" ]]; then
+              kill -TERM "$DIRECT_MONITOR_PID" 2>/dev/null || true
+              wait "$DIRECT_MONITOR_PID" 2>/dev/null || true
+              DIRECT_MONITOR_PID=""
             fi
+          }
+          stop_core_monitor() {
+            if [[ -n "$CORE_MONITOR_PID" ]]; then
+              kill -TERM "$CORE_MONITOR_PID" 2>/dev/null || true
+              wait "$CORE_MONITOR_PID" 2>/dev/null || true
+              CORE_MONITOR_PID=""
+            fi
+          }
+          stop_internet_monitors() {
+            stop_core_monitor
+            stop_direct_monitor
           }
           cleanup() {
             set +e
-            stop_internet_monitor
+            stop_internet_monitors
             if [[ -n "$OPENSSH_PID" ]] && kill -0 "$OPENSSH_PID" 2>/dev/null; then
               kill -TERM "$OPENSSH_PID" 2>/dev/null
               wait "$OPENSSH_PID" 2>/dev/null
@@ -707,7 +719,7 @@ jobs:
           import sys
           import time
 
-          csv_path, summary_path = sys.argv[1:3]
+          csv_path, summary_path, proxy_url = sys.argv[1:4]
           interval_s = 1.0
           max_time_s = 3.5
           stop_requested = False
@@ -735,12 +747,16 @@ jobs:
               "%{time_total}\t%{remote_ip}"
           )
           command = [
-              "curl", "-q", "--noproxy", "*", "--ipv4", "--http1.1",
+              "curl", "-q", "--ipv4", "--http1.1",
               "--connect-timeout", "2", "--max-time", str(max_time_s),
               "--silent", "--show-error", "--output", os.devnull,
               "--write-out", writeout,
               "https://www.google.com/generate_204",
           ]
+          if proxy_url == "-":
+              command[1:1] = ["--noproxy", "*"]
+          else:
+              command[1:1] = ["--proxy", proxy_url, "--noproxy", ""]
 
           with open(csv_path, "w", newline="", encoding="utf-8") as stream:
               writer = csv.writer(stream)
@@ -881,7 +897,7 @@ jobs:
 
           with open(summary_path, "w", encoding="utf-8") as out:
               out.write("endpoint=https://www.google.com/generate_204\n")
-              out.write("proxy=disabled (direct runner Internet path)\n")
+              out.write(f"proxy={proxy_url}\n")
               out.write(f"probe_interval_seconds={interval_s:.1f}\n")
               out.write(f"curl_max_time_seconds={max_time_s:.1f}\n")
               out.write(f"total_probes={len(rows)}\n")
@@ -902,15 +918,14 @@ jobs:
               print(summary.read())
           PY
 
-          echo "Starting direct Internet monitor: curl Google generate_204 every 1 second."
-          echo "It bypasses SOCKS/SSH proxy and stays active through OpenSSH, SSH-Core and Direct HTTP tests."
+          echo "Starting direct Internet baseline monitor: curl Google every 1 second without proxy."
           python3 "$WORK_DIR/internet-monitor.py" \
-            "$ART/internet-monitor.csv" \
-            "$ART/internet-monitor-summary.txt" &
-          MONITOR_PID=$!
+            "$ART/internet-monitor-direct.csv" \
+            "$ART/internet-monitor-direct-summary.txt" "-" &
+          DIRECT_MONITOR_PID=$!
           sleep 0.2
-          if ! kill -0 "$MONITOR_PID" 2>/dev/null || [[ ! -s "$ART/internet-monitor.csv" ]]; then
-            echo "::error::Google Internet monitor did not start."
+          if ! kill -0 "$DIRECT_MONITOR_PID" 2>/dev/null || [[ ! -s "$ART/internet-monitor-direct.csv" ]]; then
+            echo "::error::Direct Google Internet monitor did not start."
             exit 1
           fi
 
@@ -1023,7 +1038,19 @@ jobs:
 
           echo "Starting SSH-Core over verified TLS after the OpenSSH comparator has stopped."
           if start_core tls "$WORK_DIR/tls.env" "$PAYLOAD_FILE"; then
-            echo "Running the same concurrency sweep through SSH-Core SOCKS5."
+            echo "Starting Google reachability monitor through SSH-Core SOCKS5."
+            python3 "$WORK_DIR/internet-monitor.py" \
+              "$ART/internet-monitor-core.csv" \
+              "$ART/internet-monitor-core-summary.txt" \
+              "socks5h://127.0.0.1:1080" &
+            CORE_MONITOR_PID=$!
+            sleep 0.2
+            if ! kill -0 "$CORE_MONITOR_PID" 2>/dev/null || [[ ! -s "$ART/internet-monitor-core.csv" ]]; then
+              echo "::error::SSH-Core Google monitor did not start."
+              SWEEP_OK=0
+              stop_core_monitor
+            fi
+            echo "Running the concurrency sweep through SSH-Core SOCKS5."
           for count in "${SWEEP_COUNTS[@]}"; do
             echo "::group::SSH-Core SOCKS5 concurrency=${count}"
             TUNNEL_DIR="$WORK_DIR/tunnel-${count}"
@@ -1041,6 +1068,7 @@ jobs:
             SWEEP_OK=0
             echo "::warning::SSH-Core failed during HTTP Upgrade/SSH handshake; tunnel sweep skipped, but comparator results are preserved."
           fi
+          stop_core_monitor
           stop_core
 
           echo "Running Direct HTTP control sweep after both SSH comparators."
@@ -1060,11 +1088,15 @@ jobs:
             echo "::endgroup::"
           done
 
-          stop_internet_monitor
-          test -s "$ART/internet-monitor.csv"
-          test -s "$ART/internet-monitor-summary.txt"
-          echo "Google Internet monitor stopped; summary:"
-          cat "$ART/internet-monitor-summary.txt"
+          stop_internet_monitors
+          test -s "$ART/internet-monitor-direct.csv"
+          test -s "$ART/internet-monitor-direct-summary.txt"
+          test -s "$ART/internet-monitor-core.csv"
+          test -s "$ART/internet-monitor-core-summary.txt"
+          echo "Direct Google monitor summary:"
+          cat "$ART/internet-monitor-direct-summary.txt"
+          echo "SSH-Core tunneled Google monitor summary:"
+          cat "$ART/internet-monitor-core-summary.txt"
 
           python3 - "$ART" "${SWEEP_COUNTS[*]}" "${OPENSSH_COUNTS[*]}" <<'PY'
           from pathlib import Path
@@ -1105,13 +1137,14 @@ jobs:
             echo "Transport: TLS/SNI ($SSH_SNI), certificate verification enabled, ALPN http/1.1, then HTTP WebSocket Upgrade and SSH."
             echo "Native Grok regression suite runs first: patched libssh2 ASan/UBSan, out-of-order OPEN, partial-send/EAGAIN, delayed confirmation, timeout/abort, pump budget, and production daemon scheduler/DNS/orphan tests."
             echo "OpenSSH and SSH-Core TLS sessions run separately before Direct HTTP control."
-            echo "Google reachability monitor spans OpenSSH, SSH-Core and Direct HTTP tests and bypasses all local SOCKS proxies."
+            echo "Direct Google monitor runs throughout OpenSSH, SSH-Core and Direct HTTP tests without proxy."
+            echo "A second Google monitor runs through SSH-Core SOCKS5 (socks5h://127.0.0.1:1080) during the full SSH-Core concurrency sweep."
             echo "Concurrency levels: 1, 2, 4, 8, 16, 24, 32, 40, 48, 64."
             echo "All paths request 1.5 MB per connection; 64 connections use 96 MB total, within the 100 MB source. Direct-origin runs last."
             echo "OpenSSH standard client is tested at 8, 16, 32, 40, 48, and 64 using a verified TLS WebSocket ProxyCommand and SOCKS port 1081."
             echo "A Core handshake failure does not suppress OpenSSH results; CDN 503 on Direct HTTP is recorded separately."
-            echo "Background Internet monitor: direct curl to https://www.google.com/generate_204 every 1 second, max request time 3.5 seconds."
-            echo "Monitor outputs: internet-monitor.csv and internet-monitor-summary.txt."
+            echo "Both Google monitors probe once per second, max request time 3.5 seconds."
+            echo "Monitor outputs: internet-monitor-direct.csv/summary and internet-monitor-core.csv/summary."
             echo "Reports: direct-N.txt, tunnel-N.txt, openssh-N.txt, and concurrency-summary.txt."
             echo "Throughput is a QEMU-hosted integration result, not physical MT7621 hardware performance."
             echo "Account password was read from Actions secret and is not included in artifacts."
