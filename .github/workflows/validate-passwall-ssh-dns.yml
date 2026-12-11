@@ -41,7 +41,7 @@ jobs:
             sh -n "$file"
           done
 
-      - name: Check SmartDNS and persistent recovery wiring
+      - name: Check official SmartDNS dependency and persistent recovery wiring
         shell: bash
         run: |
           set -euo pipefail
@@ -53,7 +53,7 @@ jobs:
 
           ! grep -Eiq 'dnsproxy|DNS_PROXY|DNSProxy' "$SLOWDNS"
           ! grep -qi 'dnsproxy' "$MAKEFILE"
-          ! grep -Fq '+smartdns' "$MAKEFILE"
+          grep -Fq 'DEPENDS:=+smartdns ' "$MAKEFILE"
           grep -Fq 'server-tcp $SMARTDNS_UPSTREAM' "$SLOWDNS"
           grep -Fq '127.0.0.1#$_port' "$DNS_HELPER"
           grep -Fq 'BACKUP_FILE="$STATE_DIR/dnsmasq.backup"' "$DNS_HELPER"
