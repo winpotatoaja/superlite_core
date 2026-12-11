@@ -72,11 +72,15 @@ jobs:
             SSH-Core/tools/libssh2/patches/23-pipelined-direct-tcpip-open.py; do
             test -s "$source"
           done
-          grep -Fxq 'PKG_VERSION:=1.0.1' SSH-Core/openwrt/Makefile
-          grep -Fxq 'PKG_RELEASE:=5' SSH-Core/openwrt/Makefile
+          SOURCE_PACKAGE_VERSION="$(sed -n 's/^PKG_VERSION:=//p' SSH-Core/openwrt/Makefile)"
+          SOURCE_PACKAGE_RELEASE="$(sed -n 's/^PKG_RELEASE:=//p' SSH-Core/openwrt/Makefile)"
+          if [[ "${SOURCE_PACKAGE_VERSION}-r${SOURCE_PACKAGE_RELEASE}" != "$CORE_PACKAGE_VERSION" ]]; then
+            echo "::error::SSH-Core Makefile version ${SOURCE_PACKAGE_VERSION}-r${SOURCE_PACKAGE_RELEASE} does not match requested $CORE_PACKAGE_VERSION."
+            exit 1
+          fi
           sh -n SSH-Core/tools/prepare-libssh2.sh
           python3 -m py_compile SSH-Core/tools/libssh2/patches/*.py
-          echo "PASS: SSH-Core source, package version 1.0.1-r5 and patch scripts."
+          echo "PASS: SSH-Core source, package version $CORE_PACKAGE_VERSION and patch scripts."
 
       - name: Install host build dependencies
         shell: bash
