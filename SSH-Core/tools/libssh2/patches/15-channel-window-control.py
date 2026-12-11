@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Passwall: use a bounded 16 KiB direct-tcpip receive window."""
+"""Passwall experiment: use a 2 MiB direct-tcpip receive window."""
 from pathlib import Path
 import sys
 
-WINDOW_BYTES = 16 * 1024
+WINDOW_BYTES = 2 * 1024 * 1024
 MARKER = ".passwall-r61-window-backpressure-patched"
 VERSION_MARKER = '#define LIBSSH2_VERSION "1.11.1"'
 DIRECT_SIG = "static LIBSSH2_CHANNEL *\nchannel_direct_tcpip("
@@ -101,14 +101,14 @@ def patch(root: Path) -> None:
         "PASSWALL_DIRECT_TCPIP_WINDOW_SIZE,",
     )
     source = replace_once(source, direct_old, direct_new,
-                          "set only the direct-tcpip initial receive window to 16 KiB")
+                          "set only the direct-tcpip initial receive window to 2 MiB")
 
     direct_function = extract_function(source, DIRECT_SIG)
     streamlocal_function = extract_function(source, STREAMLOCAL_SIG)
     if "PASSWALL_DIRECT_TCPIP_WINDOW_SIZE" not in direct_function:
         raise RuntimeError("direct-tcpip helper does not use the Passwall window")
     if "LIBSSH2_CHANNEL_WINDOW_DEFAULT" in direct_function:
-        raise RuntimeError("direct-tcpip helper still uses the 2 MiB default")
+        raise RuntimeError("direct-tcpip helper unexpectedly uses the upstream default")
     if "LIBSSH2_CHANNEL_WINDOW_DEFAULT" not in streamlocal_function:
         raise RuntimeError("other channel type no longer uses upstream default")
     if "LIBSSH2_CHANNEL_PACKET_DEFAULT" not in direct_function:
@@ -118,9 +118,9 @@ def patch(root: Path) -> None:
 
     path.write_text(source)
     (root / MARKER).write_text(
-        "libssh2 1.11.1 Passwall direct-tcpip initial receive window 16 KiB\n"
+        "libssh2 1.11.1 Passwall direct-tcpip initial receive window 2 MiB\n"
     )
-    print("PASS: limits only direct-tcpip initial receive window to 16 KiB; "
+    print("PASS: limits only direct-tcpip initial receive window to 2 MiB; "
           "other channel types and 32 KiB packet size keep upstream defaults")
 
 if __name__ == "__main__":
