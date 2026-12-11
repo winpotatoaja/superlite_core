@@ -80,7 +80,7 @@
 #define TLS_CONNECT_MAX_ADDR_ATTEMPTS 4
 
 static __thread int (*g_tcp_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = getaddrinfo;
-static __thread int g_tcp_dial_debug = 1;
+static __thread int g_tcp_dial_debug = 0;
 #define SOCKS_HS_TIMEOUT_SEC   15
 #define SSH_OPEN_SOFT_TO_MS    15000
 #define SSH_OPEN_HARD_TO_MS    30000
@@ -1282,7 +1282,7 @@ static void classify_watchdog_log_event(const char *message) {
      */
     if (strstr(message, "Upstream TCP connection failed") ||
         strstr(message, "[TCP-DIAL] failed to connect ") ||
-        strstr(message, "[TLS-DIAG] no alternate upstream address available") ||
+        strstr(message, "[TLS] no alternate upstream address available") ||
         strstr(message, "TLS Engine receive error while reading HTTP response") ||
         strstr(message, "Connection reset by peer") ||
         strstr(message, "Connection closed by server") ||
@@ -1321,6 +1321,8 @@ typedef struct {
     int  keepalive_sec;
     int  verify_tls;
     int  tls_diag;
+    int  tcp_diag;
+    int  ssh_diag;
     int  allow_remote_socks;
     int  allow_http_200_tunnel;
     int  idle_timeout_sec;
@@ -1483,6 +1485,12 @@ static int load_env(const char *path, app_cfg_t *cfg) {
         } else if (!strcmp(k,"TLS_DIAG")) {
             if(parse_int_range(v,0,1,&n)==0) cfg->tls_diag=n;
             else log_yellow("TLS_DIAG must be 0 or 1; TLS message diagnostics disabled");
+        } else if (!strcmp(k,"TCP_DIAG")) {
+            if(parse_int_range(v,0,1,&n)==0) cfg->tcp_diag=n;
+            else log_yellow("TCP_DIAG must be 0 or 1; TCP diagnostics disabled");
+        } else if (!strcmp(k,"SSH_DIAG")) {
+            if(parse_int_range(v,0,1,&n)==0) cfg->ssh_diag=n;
+            else log_yellow("SSH_DIAG must be 0 or 1; SSH diagnostics disabled");
         } else if (!strcmp(k,"ALLOW_REMOTE_SOCKS")) {
             if(parse_int_range(v,0,1,&n)==0) cfg->allow_remote_socks=n; else log_yellow("ALLOW_REMOTE_SOCKS must be 0 or 1");
         } else if (!strcmp(k,"HTTP_200_TUNNEL")) {
@@ -3379,16 +3387,18 @@ static int tcp_connect_addrinfo_list(const struct addrinfo *res, int family,
         int fd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
         if (fd < 0) {
             last_error = errno;
-            log_yellow("[TCP-DIAL] socket %s failed: %s (%d)",
-                       target, strerror(last_error), last_error);
+            if (g_tcp_dial_debug)
+                log_yellow("[TCP-DIAL] socket %s failed: %s (%d)",
+                           target, strerror(last_error), last_error);
             continue;
         }
 
         tune_tcp_socket(fd);
         if (set_nonblock(fd, 1) < 0) {
             last_error = errno;
-            log_yellow("[TCP-DIAL] nonblock %s failed: %s (%d)",
-                       target, strerror(last_error), last_error);
+            if (g_tcp_dial_debug)
+                log_yellow("[TCP-DIAL] nonblock %s failed: %s (%d)",
+                           target, strerror(last_error), last_error);
             close(fd);
             continue;
         }
@@ -3413,8 +3423,9 @@ static int tcp_connect_addrinfo_list(const struct addrinfo *res, int family,
             active++;
         } else {
             last_error = connect_error;
-            log_yellow("[TCP-DIAL] connect %s failed: %s (%d)",
-                       target, strerror(last_error), last_error);
+            if (g_tcp_dial_debug)
+                log_yellow("[TCP-DIAL] connect %s failed: %s (%d)",
+                           target, strerror(last_error), last_error);
             close(fd);
         }
     }
@@ -3460,8 +3471,9 @@ static int tcp_connect_addrinfo_list(const struct addrinfo *res, int family,
                 }
 
                 last_error = candidate_error;
-                log_yellow("[TCP-DIAL] connect %s failed: %s (%d)",
-                           candidates[i].address, strerror(last_error), last_error);
+                if (g_tcp_dial_debug)
+                    log_yellow("[TCP-DIAL] connect %s failed: %s (%d)",
+                               candidates[i].address, strerror(last_error), last_error);
                 close_connect_fd(&candidates[i].fd);
                 pfds[i].fd = -1;
                 pfds[i].revents = 0;
@@ -3473,7 +3485,7 @@ static int tcp_connect_addrinfo_list(const struct addrinfo *res, int family,
 
     if (last_error == ETIMEDOUT) {
         for (size_t i = 0; i < count; i++) {
-            if (candidates[i].fd >= 0)
+            if (g_tcp_dial_debug && candidates[i].fd >= 0)
                 log_yellow("[TCP-DIAL] connect %s timed out after %d ms",
                            candidates[i].address, TCP_CONNECT_FAMILY_TIMEOUT_MS);
         }
@@ -3511,9 +3523,10 @@ static int tcp_connect_host_excluding(const char *host, const char *port,
         long long dns_elapsed = now_ms() - dns_started;
         if (rc != 0 || !res) {
             if (rc == EAI_SYSTEM && errno != 0) last_error = errno;
-            log_yellow("[TCP-DIAL] DNS %s lookup for %s:%s failed after %lld ms: %s (%d)",
-                       family_names[family_index], host, port, dns_elapsed,
-                       rc != 0 ? gai_strerror(rc) : "empty address list", rc);
+            if (g_tcp_dial_debug)
+                log_yellow("[TCP-DIAL] DNS %s lookup for %s:%s failed after %lld ms: %s (%d)",
+                           family_names[family_index], host, port, dns_elapsed,
+                           rc != 0 ? gai_strerror(rc) : "empty address list", rc);
             if (res) freeaddrinfo(res);
             continue;
         }
@@ -3537,13 +3550,14 @@ static int tcp_connect_host_excluding(const char *host, const char *port,
         }
 
         last_error = family_error ? family_error : (errno ? errno : EHOSTUNREACH);
-        log_red("[TCP-DIAL] %s candidates for %s:%s failed after %lld ms; last error: %s (%d)",
-                family_names[family_index], host, port, connect_elapsed,
-                strerror(last_error), last_error);
+        if (g_tcp_dial_debug)
+            log_yellow("[TCP-DIAL] %s candidates for %s:%s failed after %lld ms; last error: %s (%d)",
+                       family_names[family_index], host, port, connect_elapsed,
+                       strerror(last_error), last_error);
     }
 
     errno = last_error;
-    log_red("[TCP-DIAL] failed to connect %s:%s after %lld ms; final error: %s (%d)",
+    log_red("Upstream TCP connection failed to %s:%s after %lld ms; final error: %s (%d)",
             host, port, now_ms() - total_started, strerror(last_error), last_error);
     return -1;
 }
@@ -6189,6 +6203,8 @@ static int core_worker_run(int argc, char **argv) {
         .keepalive_sec = 15,
         .verify_tls = 1,
         .tls_diag = 0,
+        .tcp_diag = 0,
+        .ssh_diag = 0,
         .allow_remote_socks = 0,
         .allow_http_200_tunnel = 0,
         .idle_timeout_sec = DEFAULT_IDLE_TIMEOUT,
@@ -6205,7 +6221,7 @@ static int core_worker_run(int argc, char **argv) {
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: %s [-env FILE] [-payload-file FILE] [-socks 127.0.0.1:1080] [-chacha-workers auto|0|1|2|3] [-chacha-threshold-kib 4|8|16|24|32] [-verify-tls 0|1] [-tls-diag 0|1] [-allow-remote-socks 0|1] [-http-200-tunnel 0|1] [-idle-timeout SEC] [-hostkey SHA256:...] [-max-clients 1..1024] [-log-backpressure 0|1] [-log-perf 0|1] [-log FILE|-]\n", argv[0]);
+            printf("Usage: %s [-env FILE] [-payload-file FILE] [-socks 127.0.0.1:1080] [-chacha-workers auto|0|1|2|3] [-chacha-threshold-kib 4|8|16|24|32] [-verify-tls 0|1] [-tls-diag 0|1] [-tcp-diag 0|1] [-ssh-diag 0|1] [-allow-remote-socks 0|1] [-http-200-tunnel 0|1] [-idle-timeout SEC] [-hostkey SHA256:...] [-max-clients 1..1024] [-log-backpressure 0|1] [-log-perf 0|1] [-log FILE|-]\n", argv[0]);
             return 0;
         } else if (strcmp(argv[i], "-env") == 0 && i + 1 < argc) {
             env_file = argv[++i];
@@ -6261,6 +6277,8 @@ static int core_worker_run(int argc, char **argv) {
         else if (strcmp(argv[i], "-fix-crlf") == 0 && i + 1 < argc) { if(parse_int_range(argv[++i],0,1,&cfg.fix_crlf)<0){log_red("Invalid -fix-crlf value");return 1;} }
         else if (strcmp(argv[i], "-verify-tls") == 0 && i + 1 < argc) { if(parse_int_range(argv[++i],0,1,&cfg.verify_tls)<0){log_red("Invalid -verify-tls value");return 1;} }
         else if (strcmp(argv[i], "-tls-diag") == 0 && i + 1 < argc) { if(parse_int_range(argv[++i],0,1,&cfg.tls_diag)<0){log_red("Invalid -tls-diag value");return 1;} }
+        else if (strcmp(argv[i], "-tcp-diag") == 0 && i + 1 < argc) { if(parse_int_range(argv[++i],0,1,&cfg.tcp_diag)<0){log_red("Invalid -tcp-diag value");return 1;} }
+        else if (strcmp(argv[i], "-ssh-diag") == 0 && i + 1 < argc) { if(parse_int_range(argv[++i],0,1,&cfg.ssh_diag)<0){log_red("Invalid -ssh-diag value");return 1;} }
         else if (strcmp(argv[i], "-allow-remote-socks") == 0 && i + 1 < argc) { if(parse_int_range(argv[++i],0,1,&cfg.allow_remote_socks)<0){log_red("Invalid -allow-remote-socks value");return 1;} }
         else if (strcmp(argv[i], "-http-200-tunnel") == 0 && i + 1 < argc) { if(parse_int_range(argv[++i],0,1,&cfg.allow_http_200_tunnel)<0){log_red("Invalid -http-200-tunnel value");return 1;} }
         else if (strcmp(argv[i], "-idle-timeout") == 0 && i + 1 < argc) { if(parse_int_range(argv[++i],0,86400,&cfg.idle_timeout_sec)<0){log_red("Invalid -idle-timeout value");return 1;} }
@@ -6278,10 +6296,10 @@ static int core_worker_run(int argc, char **argv) {
             cfg.max_clients = fd_client_limit;
         }
     }
-    log_blue("SOCKS client capacity: %d", cfg.max_clients);
 
     g_log_backpressure = cfg.log_backpressure;
     g_log_perf = cfg.log_perf;
+    g_tcp_dial_debug = cfg.tcp_diag;
     if (g_log_perf)
         log_blue("Per-interval performance diagnostics enabled (LOG_PERF=1)");
     if (g_log_backpressure)
@@ -6355,8 +6373,9 @@ static int core_worker_run(int argc, char **argv) {
         free(raw_payload);
         return 1;
     }
-    log_blue("[TCP-DIAG] connected remote=%s fd=%d",
-             upstream_address[0] ? upstream_address : "unknown", upstream_fd);
+    if (cfg.tcp_diag)
+        log_blue("[TCP-DIAG] connected remote=%s fd=%d",
+                 upstream_address[0] ? upstream_address : "unknown", upstream_fd);
 
     /* Keep the socket number as libssh2's callback cookie. For TLS it remains
      * open but is owned exclusively by TLS Engine; only upstream_watch_fd is
@@ -6410,7 +6429,7 @@ static int core_worker_run(int argc, char **argv) {
             log_blue("TLS message tracing enabled (TLS_DIAG=1)");
         }
         if (SSL_CTX_set_alpn_protos(ssl_ctx, alpn_http11, sizeof(alpn_http11)) != 0) {
-            log_red("[TLS-DIAG] failed to configure ALPN http/1.1");
+            log_red("[TLS] failed to configure ALPN http/1.1");
             write_marker(NEED_RESTART_FILE, "TLS ALPN setup failed");
             goto fail_cleanup;
         }
@@ -6421,7 +6440,6 @@ static int core_worker_run(int argc, char **argv) {
                 goto fail_cleanup;
             }
             SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_PEER, NULL);
-            log_blue("TLS Certificate Verification: Enabled (CA + hostname)");
         } else {
             SSL_CTX_set_verify(ssl_ctx, SSL_VERIFY_NONE, NULL);
             log_yellow("TLS Certificate Verification: Skipped (Allow Insecure)");
@@ -6458,7 +6476,7 @@ static int core_worker_run(int argc, char **argv) {
             if (tls_engine_wait_ready(engine) == 0) break;
             int retryable = tls_engine_start_retryable(engine);
             int handshake_error = errno ? errno : EIO;
-            log_red("[TLS-DIAG] TLS Engine handshake failed error=%s retryable=%d address=%s",
+            log_red("[TLS] TLS Engine handshake failed error=%s retryable=%d address=%s",
                     strerror(handshake_error), retryable, upstream_address);
             (void)tls_engine_join(engine);
             tls_engine_destroy(engine);
@@ -6475,13 +6493,13 @@ static int core_worker_run(int argc, char **argv) {
                 failed_tls_addresses[excluded_tls_count];
             excluded_tls_count++;
             tls_attempt++;
-            log_yellow("[TLS-DIAG] TLS transport failed at %s; trying another resolved address",
+            log_yellow("[TLS] transport failed at %s; trying another resolved address",
                        failed_tls_addresses[excluded_tls_count - 1]);
             upstream_fd = tcp_connect_host_excluding(
                 dial_host, dial_port, excluded_tls_addresses, excluded_tls_count,
                 upstream_address, sizeof(upstream_address));
             if (upstream_fd < 0) {
-                log_red("[TLS-DIAG] no alternate upstream address available after TLS failure");
+                log_red("[TLS] no alternate upstream address available after TLS failure");
                 write_marker(NEED_RESTART_FILE, "TLS handshake failed; no alternate address");
                 goto fail_cleanup;
             }
@@ -6647,7 +6665,6 @@ static int core_worker_run(int argc, char **argv) {
                 goto fail_cleanup;
             }
         }
-        log_blue("HTTP payload tunnel established before SSH handshake");
     }
 
     session = libssh2_session_init_ex(NULL, NULL, NULL, &uctx);
@@ -6720,16 +6737,17 @@ static int core_worker_run(int argc, char **argv) {
             }
             prefix_hex[prefix_off] = '\0';
             tx_prefix_hex[tx_prefix_off] = '\0';
-            log_yellow("SSH handshake stream diagnostics: tx_bytes=%llu tx_eagain=%llu tx_first_hex=%s rx_bytes=%llu rx_eagain=%llu rx_eof=%u prebuffer_remaining=%zu first_rx_hex=%s",
-                       (unsigned long long)uctx.handshake_tx_bytes,
-                       (unsigned long long)uctx.handshake_tx_eagain,
-                       tx_prefix_hex[0] ? tx_prefix_hex : "none",
-                       (unsigned long long)uctx.handshake_rx_bytes,
-                       (unsigned long long)uctx.handshake_rx_eagain,
-                       uctx.handshake_rx_eof,
-                       uctx.pre_len >= uctx.pre_off
-                           ? uctx.pre_len - uctx.pre_off : 0U,
-                       prefix_hex[0] ? prefix_hex : "none");
+            if (cfg.ssh_diag)
+                log_yellow("SSH handshake stream diagnostics: tx_bytes=%llu tx_eagain=%llu tx_first_hex=%s rx_bytes=%llu rx_eagain=%llu rx_eof=%u prebuffer_remaining=%zu first_rx_hex=%s",
+                           (unsigned long long)uctx.handshake_tx_bytes,
+                           (unsigned long long)uctx.handshake_tx_eagain,
+                           tx_prefix_hex[0] ? tx_prefix_hex : "none",
+                           (unsigned long long)uctx.handshake_rx_bytes,
+                           (unsigned long long)uctx.handshake_rx_eagain,
+                           uctx.handshake_rx_eof,
+                           uctx.pre_len >= uctx.pre_off
+                               ? uctx.pre_len - uctx.pre_off : 0U,
+                           prefix_hex[0] ? prefix_hex : "none");
             libssh2_session_last_error(session, &emsg, NULL, 0);
             if (upstream_http_response_rejected(&uctx)) {
                 log_red("HTTP/Proxy Rejected (%d): %s", uctx.last_http_code, uctx.last_status);
@@ -7683,7 +7701,7 @@ static void *worker_thread_main(void *opaque) {
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: %s [-workers 1..%d] [-env FILE] [-payload-file FILE] [-socks 127.0.0.1:1080] [-verify-tls 0|1] [-tls-diag 0|1] [-allow-remote-socks 0|1] [-http-200-tunnel 0|1] [-idle-timeout SEC] [-hostkey SHA256:...] [-max-clients 1..1024] [-log-backpressure 0|1] [-log-perf 0|1] [-log FILE|-]\n", argv[0], MAX_WORKERS);
+            printf("Usage: %s [-workers 1..%d] [-env FILE] [-payload-file FILE] [-socks 127.0.0.1:1080] [-verify-tls 0|1] [-tls-diag 0|1] [-tcp-diag 0|1] [-ssh-diag 0|1] [-allow-remote-socks 0|1] [-http-200-tunnel 0|1] [-idle-timeout SEC] [-hostkey SHA256:...] [-max-clients 1..1024] [-log-backpressure 0|1] [-log-perf 0|1] [-log FILE|-]\n", argv[0], MAX_WORKERS);
             return 0;
         }
     }
