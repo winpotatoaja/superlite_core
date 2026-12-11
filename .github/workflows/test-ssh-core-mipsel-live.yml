@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   live-test:
-    name: MIPS runtime + SSH WS non-TLS port 80 + 40 SOCKS channels
+    name: MIPS runtime + TrueGamers SSH WS port 80 + concurrency sweep
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     env:
@@ -26,9 +26,9 @@ jobs:
       TARGET: ramips
       SUBTARGET: mt7621
       PACKAGE_ARCH: mipsel_24kc
-      HOSTNAME_SSH: sg-public1.sshws.net
+      HOSTNAME_SSH: vps.truegamers.me
       SSH_PORT: "80"
-      SSH_USERNAME: fastssh.com-testssh
+      SSH_USERNAME: day
       TEST_URL: http://sgp.download.datapacket.com/100mb.bin
 
     steps:
@@ -293,7 +293,7 @@ jobs:
           }
 
           PAYLOAD_FILE="$WORK_DIR/ws-upgrade.payload"
-          printf '%s' 'GET / HTTP/1.1[crlf]Host: sg-public1.sshws.net[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]' > "$PAYLOAD_FILE"
+          printf 'GET / HTTP/1.1[crlf]Host: %s[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]' "$HOSTNAME_SSH" > "$PAYLOAD_FILE"
           chmod 600 "$PAYLOAD_FILE"
 
           echo "Using SSH-over-WebSocket non-TLS at $HOSTNAME_SSH:$SSH_PORT."
