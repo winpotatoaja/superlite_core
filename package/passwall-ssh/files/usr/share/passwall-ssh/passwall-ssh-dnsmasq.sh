@@ -219,8 +219,13 @@ restore_all() {
     dnsmasq_configured || return 0
 
     if [ -f "$BACKUP_FILE" ]; then
-        restore_backup_file "$BACKUP_FILE"
-        return $?
+        if restore_backup_file "$BACKUP_FILE"; then
+            # Remove pre-upgrade volatile backups only after the persistent
+            # snapshot has been restored successfully.
+            rm -f "$LEGACY_SERVERS_BACKUP" "$LEGACY_NORESOLV_BACKUP"
+            return 0
+        fi
+        return 1
     fi
 
     if [ -f "$LEGACY_SLOWDNS_BACKUP" ]; then
