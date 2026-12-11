@@ -11,6 +11,7 @@ on:
       - package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-dnsmasq.sh
       - package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
       - package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh
+      - scripts/update-passwall-ssh-files.sh
   workflow_dispatch:
 
 permissions:
@@ -35,6 +36,7 @@ jobs:
             package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-slowdns-supervisor.sh
             package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-udpcustom.sh
             package/passwall-ssh/files/etc/init.d/passwall-ssh
+            scripts/update-passwall-ssh-files.sh
           )
           for file in "${files[@]}"; do
             echo "Checking $file"
