@@ -5356,7 +5356,6 @@ static int start_queued_open_clients(int epfd, LIBSSH2_SESSION *session,
         client_conn_t *c = next_eligible_open_client(session);
         if (!c) break;
 
-        if (c->open_started_ms == 0) c->open_started_ms = now_ms();
         tls_begin_libssh2_call(u);
         int open_rc = libssh2_channel_direct_tcpip_open_start(
             session, c->target_host, c->target_port,
