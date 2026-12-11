@@ -64,10 +64,12 @@ data path, and shutdown path.
 - **32 concurrent SOCKS clients:** the server accepts and echoes direct-tcpip
   channels. Sixteen clients are reset while the remaining sixteen transfer
   payloads; the daemon is then stopped while relay channels remain active.
-- **DNS capacity reservation:** the server deliberately withholds confirmations
-  for non-DNS destinations. The test verifies that only twelve non-DNS OPENs
-  are submitted while four pipeline slots remain available, then opens port 53
-  and verifies a DNS-target channel can still carry payload.
+- **Per-target OPEN cap:** nine simultaneous SOCKS requests to one
+  destination must yield only eight server-side OPEN requests; the ninth stays
+  queued while four different destinations can still enter the pipeline.
+- **DNS capacity reservation:** after twelve non-DNS OPENs occupy their limit,
+  four pipeline slots remain available. The test opens port 53 and verifies
+  that a DNS-target channel can still carry payload.
 - **Orphan capacity recovery:** one orphaned SENT OPEN must not stop the
   shared session; recovery happens only after all sixteen slots are orphaned
   and a new request is queued with no pipeline slot available.
