@@ -5472,19 +5472,23 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
                     } else {
                         any_progress = finish_open_channel(epfd, c, ch);
                     }
-                } else if (open_rc == LIBSSH2_ERROR_EAGAIN &&
-                           !libssh2_channel_direct_tcpip_open_is_waiting_send_turn(
-                               c->open_request)) {
-                    int d = libssh2_session_block_directions(session);
-                    agg_dirs |= d;
-                    if (d & LIBSSH2_SESSION_BLOCK_INBOUND)
-                        did_ssh_read = 1;
-                    if ((d & LIBSSH2_SESSION_BLOCK_OUTBOUND) ||
-                        tls_want_requires_serial_retry(u)) {
-                        g_opening_client = c;
-                        record_eagain(session, u, c, PENDING_OPEN,
-                                      &agg_dirs, &stop_loop);
+                } else if (open_rc == LIBSSH2_ERROR_EAGAIN) {
+                    if (!libssh2_channel_direct_tcpip_open_is_waiting_send_turn(
+                            c->open_request)) {
+                        int d = libssh2_session_block_directions(session);
+                        agg_dirs |= d;
+                        if (d & LIBSSH2_SESSION_BLOCK_INBOUND)
+                            did_ssh_read = 1;
+                        if ((d & LIBSSH2_SESSION_BLOCK_OUTBOUND) ||
+                            tls_want_requires_serial_retry(u)) {
+                            g_opening_client = c;
+                            record_eagain(session, u, c, PENDING_OPEN,
+                                          &agg_dirs, &stop_loop);
+                        }
                     }
+                    /* A follower has not touched the transport. Keep it queued
+                     * behind the real send owner; EAGAIN here is not a
+                     * destination failure and must not close its SOCKS socket. */
                 } else {
                     if (g_opening_client == c) g_opening_client = NULL;
                     dequeue_open_client(c);
