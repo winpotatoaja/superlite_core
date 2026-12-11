@@ -501,6 +501,58 @@ libssh2_channel_direct_tcpip_open_is_sent(
            request->state == LIBSSH2_DIRECT_TCPIP_OPEN_SENT;
 }
 
+/* A QUEUED request behind another sender has not called the transport sender.
+ * Its EAGAIN is a FIFO turn wait, not evidence that it owns outbound blocking. */
+LIBSSH2_API int
+libssh2_channel_direct_tcpip_open_is_waiting_send_turn(
+    LIBSSH2_DIRECT_TCPIP_OPEN *request)
+{
+    LIBSSH2_SESSION *session;
+    if(!request || request->state != LIBSSH2_DIRECT_TCPIP_OPEN_QUEUED ||
+       !request->channel || !request->send_queued)
+        return 0;
+    session = request->channel->session;
+    return session->direct_open_send_head != request &&
+           session->direct_open_send_pending != request;
+}
+
+/* True only for a QUEUED request that owns the head of the serialized sender. */
+LIBSSH2_API int
+libssh2_channel_direct_tcpip_open_is_send_owner(
+    LIBSSH2_DIRECT_TCPIP_OPEN *request)
+{
+    LIBSSH2_SESSION *session;
+    if(!request || request->state != LIBSSH2_DIRECT_TCPIP_OPEN_QUEUED ||
+       !request->channel || !request->send_queued)
+        return 0;
+    session = request->channel->session;
+    return session->direct_open_send_head == request ||
+           session->direct_open_send_pending == request;
+}
+
+/* A request behind the current sender has emitted no bytes and can be canceled.
+ * Never cancel the send-queue head: its packet may be partially on the wire. */
+LIBSSH2_API int
+libssh2_channel_direct_tcpip_open_cancel_queued(
+    LIBSSH2_DIRECT_TCPIP_OPEN **request_io)
+{
+    LIBSSH2_DIRECT_TCPIP_OPEN *request;
+    LIBSSH2_SESSION *session;
+    if(!request_io || !*request_io)
+        return LIBSSH2_ERROR_BAD_USE;
+    request = *request_io;
+    if(request->state != LIBSSH2_DIRECT_TCPIP_OPEN_QUEUED ||
+       !request->channel || !request->send_queued)
+        return LIBSSH2_ERROR_EAGAIN;
+    session = request->channel->session;
+    if(session->direct_open_send_head == request ||
+       session->direct_open_send_pending == request)
+        return LIBSSH2_ERROR_EAGAIN;
+    direct_open_release_request(session, request, 1);
+    *request_io = NULL;
+    return 0;
+}
+
 LIBSSH2_API unsigned int
 libssh2_session_pending_direct_tcpip_opens(LIBSSH2_SESSION *session)
 {
@@ -590,6 +642,15 @@ def patch_public_header(root: Path) -> None:
         "LIBSSH2_API int\n"
         "libssh2_channel_direct_tcpip_open_is_sent(\n"
         "    LIBSSH2_DIRECT_TCPIP_OPEN *request);\n"
+        "LIBSSH2_API int\n"
+        "libssh2_channel_direct_tcpip_open_is_waiting_send_turn(\n"
+        "    LIBSSH2_DIRECT_TCPIP_OPEN *request);\n"
+        "LIBSSH2_API int\n"
+        "libssh2_channel_direct_tcpip_open_is_send_owner(\n"
+        "    LIBSSH2_DIRECT_TCPIP_OPEN *request);\n"
+        "LIBSSH2_API int\n"
+        "libssh2_channel_direct_tcpip_open_cancel_queued(\n"
+        "    LIBSSH2_DIRECT_TCPIP_OPEN **request_io);\n"
         "LIBSSH2_API unsigned int\n"
         "libssh2_session_pending_direct_tcpip_opens(LIBSSH2_SESSION *session);\n"
     )

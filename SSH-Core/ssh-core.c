@@ -68,7 +68,6 @@
 #define SSH_CORE_DIRECT_TCPIP_OPEN_PER_TARGET_MAX 8U
 #define SSH_CORE_DIRECT_TCPIP_OPEN_DNS_RESERVED 4U
 #define SSH_CORE_OPEN_TARGET_HASH_CAPACITY 2048U
-#define SSH_OPEN_ORPHAN_MAX_MS 150000LL
 #define S2C_ACTIVITY_WINDOW_MS 1000LL
 #define MAX_EVENTS             128
 #define SSH_CORE_IO_QUEUE_CAPACITY 64U
@@ -3670,8 +3669,15 @@ static void start_closing_client(int epfd, client_conn_t *c) {
     if (!c) return;
     if (!c->lifetime.close_requested)
         (void)client_lifetime_request_close(&c->lifetime);
-    /* An accepted async OPEN remains owned by libssh2 until its matching
-     * reply arrives. Detach the local socket but retain this client object. */
+    /* A request queued behind another OPEN has emitted no packet bytes and
+     * can be canceled safely when its local SOCKS owner disappears. Never
+     * cancel the send-queue head: its packet may be partially on the wire. */
+    if (c->open_request &&
+        libssh2_channel_direct_tcpip_open_is_waiting_send_turn(c->open_request))
+        (void)libssh2_channel_direct_tcpip_open_cancel_queued(&c->open_request);
+
+    /* A sent or currently transmitting OPEN remains owned by libssh2 until
+     * its matching reply arrives (or the SSH session is reclaimed). */
     if (c->open_request) {
         c->abort_on_open = 1;
         c->cleanup_deadline_ms = 0;
@@ -4888,6 +4894,13 @@ static int resume_pending_op(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
             return finish_open_channel(epfd, c, ch);
         }
         if (open_rc == LIBSSH2_ERROR_EAGAIN) {
+            if (libssh2_channel_direct_tcpip_open_is_waiting_send_turn(
+                    c->open_request)) {
+                clear_pending_operation();
+                if (g_opening_client == c) g_opening_client = NULL;
+                *retried_open_out = c;
+                return 2;
+            }
             int d = libssh2_session_block_directions(session);
             *agg_dirs_out |= d;
             if (d & LIBSSH2_SESSION_BLOCK_INBOUND)
@@ -5309,6 +5322,19 @@ static client_conn_t *next_eligible_open_client(LIBSSH2_SESSION *session) {
     return NULL;
 }
 
+/* Count only SENT requests whose local SOCKS owner has gone away. These
+ * retained tokens become a capacity problem only when every slot is orphaned
+ * and new demand is queued. */
+static unsigned int count_orphan_sent_direct_tcpip_opens(void) {
+    unsigned int count = 0U;
+    for (client_conn_t *c = g_clients; c; c = c->next) {
+        if (c->abort_on_open && c->open_request &&
+            libssh2_channel_direct_tcpip_open_is_sent(c->open_request))
+            count++;
+    }
+    return count;
+}
+
 /* Fill the global OPEN pipeline before relay scheduling. A slow destination
  * cannot occupy more than eight outstanding slots. */
 static int start_queued_open_clients(int epfd, LIBSSH2_SESSION *session,
@@ -5332,7 +5358,8 @@ static int start_queued_open_clients(int epfd, LIBSSH2_SESSION *session,
         if (c->open_request) {
             dequeue_open_client(c);
             any_progress = 1;
-            if (open_rc == LIBSSH2_ERROR_EAGAIN) {
+            if (open_rc == LIBSSH2_ERROR_EAGAIN &&
+                libssh2_channel_direct_tcpip_open_is_send_owner(c->open_request)) {
                 g_opening_client = c;
                 record_eagain(session, u, c, PENDING_OPEN,
                               agg_dirs, stop_loop);
@@ -5439,7 +5466,9 @@ static int pump_ssh_channels(int epfd, LIBSSH2_SESSION *session, upstream_ctx_t 
                     } else {
                         any_progress = finish_open_channel(epfd, c, ch);
                     }
-                } else if (open_rc == LIBSSH2_ERROR_EAGAIN) {
+                } else if (open_rc == LIBSSH2_ERROR_EAGAIN &&
+                           !libssh2_channel_direct_tcpip_open_is_waiting_send_turn(
+                               c->open_request)) {
                     int d = libssh2_session_block_directions(session);
                     agg_dirs |= d;
                     if (d & LIBSSH2_SESSION_BLOCK_INBOUND)
@@ -6967,56 +6996,81 @@ static int core_worker_run(int argc, char **argv) {
                         c->open_started_ms = 0;
                         send_socks_err_and_close(epfd, c, 0x04);
                     }
-                } else if (c->open_request &&
-                           !uctx.hup_seen &&
-                           elapsed >= SSH_OPEN_HARD_TO_MS) {
-                    /*
-                     * Restart only if this request is still blocking the
-                     * serialized transport send. A sent OPEN waiting for its
-                     * remote destination is isolated to its local SOCKS owner.
-                     * Retain its request token until any late SSH reply arrives.
-                     */
-                    if (g_pending_op == PENDING_OPEN &&
-                        g_pending_client == c) {
-                        if (g_log_backpressure) {
-                            log_yellow("[SSH OPEN] transport send stuck after %lld ms; restarting SSH session (client=%llu; target=%s:%u)",
-                                       elapsed, (unsigned long long)c->client_id,
-                                       c->target_host, (unsigned)c->target_port);
-                        }
-                        write_marker(NEED_RESTART_FILE,
-                                     "channel open transport send timeout");
-                        exit_code = 1;
-                        request_stop();
-                        break;
-                    }
-                    if (libssh2_channel_direct_tcpip_open_is_sent(c->open_request) &&
+                } else if (c->open_request && !uctx.hup_seen) {
+                    int waiting_send_turn =
+                        libssh2_channel_direct_tcpip_open_is_waiting_send_turn(
+                            c->open_request);
+                    int send_owner =
+                        libssh2_channel_direct_tcpip_open_is_send_owner(
+                            c->open_request);
+                    int sent =
+                        libssh2_channel_direct_tcpip_open_is_sent(c->open_request);
+
+                    /* A token queued behind another sender owns no transport
+                     * bytes. Expire only that local request after the short
+                     * queue budget, then cancel it safely. */
+                    if (waiting_send_turn &&
+                        elapsed >= SSH_OPEN_SOFT_TO_MS &&
                         !c->abort_on_open && !c->close_after_ctrl && c->fd >= 0) {
-                        if (g_log_backpressure) {
-                            log_yellow("[SSH OPEN] remote target timed out after %lld ms; failing SOCKS client and retaining OPEN token (client=%llu; target=%s:%u)",
-                                       elapsed, (unsigned long long)c->client_id,
-                                       c->target_host, (unsigned)c->target_port);
+                        int cancel_rc =
+                            libssh2_channel_direct_tcpip_open_cancel_queued(
+                                &c->open_request);
+                        if (cancel_rc == 0) {
+                            if (g_log_backpressure) {
+                                log_yellow("[SSH OPEN] accepted request waited %lld ms for send turn; canceled only this SOCKS request (client=%llu; target=%s:%u)",
+                                           elapsed, (unsigned long long)c->client_id,
+                                           c->target_host, (unsigned)c->target_port);
+                            }
+                            if (g_opening_client == c) g_opening_client = NULL;
+                            send_socks_err_and_close(epfd, c, 0x04);
+                            continue;
                         }
-                        c->abort_on_open = 1;
-                        send_socks_err_and_close(epfd, c, 0x04);
-                    } else if (c->abort_on_open &&
-                               libssh2_channel_direct_tcpip_open_is_sent(c->open_request) &&
-                               elapsed >= SSH_OPEN_ORPHAN_MAX_MS) {
-                        /* The token cannot be discarded while a late reply may
-                         * still reference its local channel ID. Reclaim the
-                         * entire SSH session after a bounded orphan lifetime. */
-                        log_yellow("[SSH OPEN] orphan token exceeded %lld ms; restarting SSH session to reclaim pipeline capacity (client=%llu; target=%s:%u)",
-                                   elapsed, (unsigned long long)c->client_id,
-                                   c->target_host, (unsigned)c->target_port);
-                        write_marker(NEED_RESTART_FILE,
-                                     "orphan direct-tcpip OPEN exceeded lifetime");
-                        exit_code = 1;
-                        request_stop();
-                        break;
+                    }
+
+                    if (elapsed >= SSH_OPEN_HARD_TO_MS) {
+                        /* Only the exact transport owner may trigger a session
+                         * restart. SENT requests remain isolated to their
+                         * local SOCKS owner while waiting for a remote reply. */
+                        if ((g_pending_op == PENDING_OPEN &&
+                             g_pending_client == c) || send_owner) {
+                            if (g_log_backpressure) {
+                                log_yellow("[SSH OPEN] serialized OPEN send stuck after %lld ms; restarting SSH session (client=%llu; target=%s:%u)",
+                                           elapsed, (unsigned long long)c->client_id,
+                                           c->target_host, (unsigned)c->target_port);
+                            }
+                            write_marker(NEED_RESTART_FILE,
+                                         "channel open transport send timeout");
+                            exit_code = 1;
+                            request_stop();
+                            break;
+                        }
+                        if (sent && !c->abort_on_open &&
+                            !c->close_after_ctrl && c->fd >= 0) {
+                            if (g_log_backpressure) {
+                                log_yellow("[SSH OPEN] remote target timed out after %lld ms; failing SOCKS client and retaining OPEN token (client=%llu; target=%s:%u)",
+                                           elapsed, (unsigned long long)c->client_id,
+                                           c->target_host, (unsigned)c->target_port);
+                            }
+                            c->abort_on_open = 1;
+                            send_socks_err_and_close(epfd, c, 0x04);
+                        }
                     }
                 }
             }
         }
 
+        if (!stop_requested() && !uctx.hup_seen && g_open_queue_head &&
+            libssh2_session_pending_direct_tcpip_opens(session) >=
+                SSH_CORE_DIRECT_TCPIP_OPEN_MAX &&
+            count_orphan_sent_direct_tcpip_opens() >=
+                SSH_CORE_DIRECT_TCPIP_OPEN_MAX) {
+            log_yellow("[SSH OPEN] all %u pipeline slots are orphaned and new requests are queued; restarting SSH session to reclaim capacity",
+                       SSH_CORE_DIRECT_TCPIP_OPEN_MAX);
+            write_marker(NEED_RESTART_FILE,
+                         "all direct-tcpip OPEN pipeline slots orphaned");
+            exit_code = 1;
+            request_stop();
+        }
         if (stop_requested()) break;
 
         int rounds = 0;
