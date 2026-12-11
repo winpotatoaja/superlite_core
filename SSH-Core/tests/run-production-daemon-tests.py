@@ -311,6 +311,76 @@ def phase_dns_reserve(server_bin, daemon_bin, hostkey, work_dir):
         server_file.close()
 
 
+
+def phase_orphan_capacity(server_bin, daemon_bin, hostkey, work_dir):
+    server_log = os.path.join(work_dir, "orphan-capacity-server.log")
+    daemon_log = os.path.join(work_dir, "orphan-capacity-daemon.log")
+    server, server_file = start_server(
+        server_bin, 22453, "orphan-hold", hostkey, server_log
+    )
+    daemon = None
+    queued_socket = None
+    try:
+        daemon = start_daemon(daemon_bin, 22453, 1083, daemon_log, work_dir)
+
+        # A single orphan must not stop the shared session. Then continue
+        # filling the pipeline with independent targets and orphan each owner.
+        for index in range(16):
+            destination_port = 51000 + index
+            sock = open_socks(1083, destination_port, wait_open=False)
+            wait_for_log(
+                server_log, "holding OPEN #" + str(index + 1), server, timeout=8.0
+            )
+            close_with_reset(sock)
+            wait_for_log(
+                daemon_log,
+                "target=127.0.0.1:" + str(destination_port),
+                daemon,
+                timeout=5.0,
+            )
+            if index == 0 and daemon.poll() is not None:
+                raise RuntimeError("one orphan OPEN incorrectly stopped SSH-Core")
+            time.sleep(0.05)
+
+        if daemon.poll() is not None:
+            raise RuntimeError("SSH-Core stopped before the OPEN pipeline was exhausted")
+
+        # Sixteen SENT orphan tokens consume every slot. New demand must now
+        # initiate one controlled session recovery, not age out individual IDs.
+        queued_socket = open_socks(1083, 52000, wait_open=False)
+        wait_for_log(
+            daemon_log,
+            "all 16 pipeline slots are orphaned and new requests are queued",
+            daemon,
+            timeout=8.0,
+        )
+        recovery_rc = wait_daemon_exit(daemon, daemon_log, timeout=8.0)
+        if recovery_rc != 1:
+            raise RuntimeError(
+                "orphan-capacity recovery returned " + str(recovery_rc) +
+                " instead of controlled session restart\n" +
+                file_text(daemon_log) + "\n" + file_text(daemon_log + ".stdout")
+            )
+        daemon = None
+        close_with_reset(queued_socket)
+        queued_socket = None
+        check_sanitizer_log(daemon_log)
+    finally:
+        if queued_socket is not None:
+            close_with_reset(queued_socket)
+        if daemon is not None and daemon.poll() is None:
+            daemon.send_signal(signal.SIGTERM)
+            try:
+                daemon.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                daemon.kill()
+                daemon.wait(timeout=2)
+        if server.poll() is None:
+            server.kill()
+            server.wait(timeout=2)
+        server_file.close()
+
+
 def main():
     if len(sys.argv) != 3:
         raise SystemExit("usage: run-production-daemon-tests.py SERVER_BIN SSH_CORE_BIN")
@@ -323,7 +393,8 @@ def main():
     )
     phase_echo(server_bin, daemon_bin, hostkey, work_dir)
     phase_dns_reserve(server_bin, daemon_bin, hostkey, work_dir)
-    print("PASS: production SSH-Core SOCKS/SSH loopback, scheduler and DNS reserve tests")
+    phase_orphan_capacity(server_bin, daemon_bin, hostkey, work_dir)
+    print("PASS: production SSH-Core SOCKS/SSH loopback, scheduler, DNS reserve and orphan capacity tests")
 
 
 if __name__ == "__main__":
