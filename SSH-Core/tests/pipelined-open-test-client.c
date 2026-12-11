@@ -182,6 +182,69 @@ static int run_reverse(unsigned int port)
     }
     fprintf(stderr, "PASS: partially sent and queued OPEN tokens report not-SENT\n");
 
+    /* Hold the first OPEN in a real outbound EAGAIN, then poll a later
+     * queued token while the session's OUTBOUND direction is still set. */
+    deadline = monotonic_ms() + 3000LL;
+    while(g_forced_eagain == 0U && monotonic_ms() < deadline) {
+        LIBSSH2_CHANNEL *channel = NULL;
+        rc = libssh2_channel_direct_tcpip_open_poll(&requests[0], &channel);
+        if(rc != LIBSSH2_ERROR_EAGAIN || channel) {
+            fprintf(stderr, "CLIENT FAIL: head OPEN did not remain pending during partial send rc=%d\n", rc);
+            cleanup_client(session, fd);
+            return 1;
+        }
+        wait_socket(fd, POLLOUT, 1);
+    }
+    if(g_forced_eagain == 0U ||
+       !libssh2_channel_direct_tcpip_open_is_send_owner(requests[0]) ||
+       !(libssh2_session_block_directions(session) & LIBSSH2_SESSION_BLOCK_OUTBOUND)) {
+        fprintf(stderr, "CLIENT FAIL: failed to establish blocked head OPEN owner (eagain=%u dirs=%d)\n",
+                g_forced_eagain, libssh2_session_block_directions(session));
+        cleanup_client(session, fd);
+        return 1;
+    }
+
+    {
+        LIBSSH2_CHANNEL *channel = NULL;
+        rc = libssh2_channel_direct_tcpip_open_poll(&requests[1], &channel);
+        if(rc != LIBSSH2_ERROR_EAGAIN || channel ||
+           !libssh2_channel_direct_tcpip_open_is_waiting_send_turn(requests[1]) ||
+           libssh2_channel_direct_tcpip_open_is_send_owner(requests[1]) ||
+           !(libssh2_session_block_directions(session) & LIBSSH2_SESSION_BLOCK_OUTBOUND)) {
+            fprintf(stderr, "CLIENT FAIL: queued-behind OPEN inherited send ownership rc=%d dirs=%d waiting=%d owner=%d\n",
+                    rc, libssh2_session_block_directions(session),
+                    libssh2_channel_direct_tcpip_open_is_waiting_send_turn(requests[1]),
+                    libssh2_channel_direct_tcpip_open_is_send_owner(requests[1]));
+            cleanup_client(session, fd);
+            return 1;
+        }
+    }
+    if(libssh2_channel_direct_tcpip_open_cancel_queued(&requests[15]) != 0 ||
+       requests[15] != NULL ||
+       libssh2_session_pending_direct_tcpip_opens(session) != TEST_COUNT - 1U) {
+        fprintf(stderr, "CLIENT FAIL: safe cancellation of unsent queued OPEN failed\n");
+        cleanup_client(session, fd);
+        return 1;
+    }
+    if(libssh2_channel_direct_tcpip_open_cancel_queued(&requests[0]) !=
+           LIBSSH2_ERROR_EAGAIN || requests[0] == NULL) {
+        fprintf(stderr, "CLIENT FAIL: active send owner was incorrectly cancelable\n");
+        cleanup_client(session, fd);
+        return 1;
+    }
+    rc = libssh2_channel_direct_tcpip_open_start(
+        session, "127.0.0.1", BASE_PORT + 15,
+        "127.0.0.1", 50015, &requests[15]);
+    if(requests[15] == NULL || rc != 0 ||
+       libssh2_session_pending_direct_tcpip_opens(session) != TEST_COUNT) {
+        fprintf(stderr, "CLIENT FAIL: could not refill safely canceled OPEN slot rc=%d token=%p pending=%u\n",
+                rc, (void *)requests[15],
+                libssh2_session_pending_direct_tcpip_opens(session));
+        cleanup_client(session, fd);
+        return 1;
+    }
+    fprintf(stderr, "PASS: queued-behind EAGAIN does not own OUTBOUND; only unsent queued token can be canceled\n");
+
     {
         LIBSSH2_DIRECT_TCPIP_OPEN *ninth = NULL;
         rc = libssh2_channel_direct_tcpip_open_start(
