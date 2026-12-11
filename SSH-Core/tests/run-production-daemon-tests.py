@@ -285,12 +285,12 @@ def phase_dns_reserve(server_bin, daemon_bin, hostkey, work_dir):
         wait_for_log(server_log, "holding non-DNS OPEN #8", server, timeout=12.0)
         time.sleep(0.2)
         same_target = re.findall(
-            r"holding non-DNS OPEN #\\d+ port=50000", file_text(server_log)
+            r"holding non-DNS OPEN #\d+ port=50000", file_text(server_log)
         )
         if len(same_target) != 8:
             raise RuntimeError(
                 "per-target OPEN cap was not eight; observed=" +
-                repr(same_target) + "\\n" + file_text(server_log)
+                repr(same_target) + "\n" + file_text(server_log)
             )
 
         # Four other unique non-DNS destinations fill the remaining four
@@ -302,9 +302,9 @@ def phase_dns_reserve(server_bin, daemon_bin, hostkey, work_dir):
 
         wait_for_log(server_log, "holding non-DNS OPEN #12", server, timeout=12.0)
         time.sleep(0.3)
-        held = re.findall(r"holding non-DNS OPEN #(\\d+)", file_text(server_log))
+        held = re.findall(r"holding non-DNS OPEN #(\d+)", file_text(server_log))
         unique_target_counts = [
-            len(re.findall(r"holding non-DNS OPEN #\\d+ port=" + str(port),
+            len(re.findall(r"holding non-DNS OPEN #\d+ port=" + str(port),
                            file_text(server_log)))
             for port in range(50001, 50005)
         ]
@@ -314,7 +314,7 @@ def phase_dns_reserve(server_bin, daemon_bin, hostkey, work_dir):
                 "per-target/global non-DNS OPEN limits were violated; held=" +
                 repr(held) + " same_target=" + repr(same_target) +
                 " unique_targets=" + repr(unique_target_counts) +
-                "\\n" + file_text(server_log)
+                "\n" + file_text(server_log)
             )
 
         try:
