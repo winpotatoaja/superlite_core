@@ -395,6 +395,7 @@ jobs:
               -D 127.0.0.1:1081 \
               -p "$SSH_PORT" \
               -o "ProxyCommand=python3 $WORK_DIR/ws_proxy.py %h %p" \
+              -c aes128-ctr -m hmac-sha2-256 \
               -o PreferredAuthentications=password,keyboard-interactive \
               -o PubkeyAuthentication=no \
               -o NumberOfPasswordPrompts=1 \
