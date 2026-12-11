@@ -29,11 +29,14 @@ SYSCTL_BACKUP="$RUN/kernel-sysctl.bak"
 ROUTE_STATE="$RUN/routing.resources"
 NFT_OWNER_COMMENT="passwall-ssh-slowdns"
 
-DNS_PROXY_PORT="5353"
-DNS_PROXY_ADDR="127.0.0.1:$DNS_PROXY_PORT"
-DNS_PROXY_UPSTREAM="8.8.8.8:53"
-DNS_PROXY_PID="$RUN/dnsproxy.pid"
-DNSMASQ_BACKUP="/etc/passwall-ssh-slowdns.dnsmasq.bak"
+SMARTDNS_PORT="5335"
+SMARTDNS_ADDR="127.0.0.1:$SMARTDNS_PORT"
+SMARTDNS_UPSTREAM="8.8.8.8"
+SMARTDNS_BIN=""
+SMARTDNS_PID="$RUN/smartdns.pid"
+SMARTDNS_CONF="$RUN/smartdns.conf"
+SMARTDNS_LOG="$RUN/smartdns.log"
+DNSMASQ_HELPER="/usr/share/passwall-ssh/passwall-ssh-dnsmasq.sh"
 
 # SlowDNS-specific routing identifiers.
 # The DNS resolver transport port is bypassed so SlowDNS never loops into tun0.
@@ -335,145 +338,110 @@ detect_network() {
     fi
 }
 
-backup_dnsmasq() {
-    [ -f "$DNSMASQ_BACKUP" ] && return 0
-    command -v uci >/dev/null 2>&1 || return 0
-    uci -q show dhcp.@dnsmasq[0] >/dev/null 2>&1 || return 0
-
-    _noresolv_present=0
-    _noresolv_value=$(uci -q get dhcp.@dnsmasq[0].noresolv 2>/dev/null)
-    if uci -q show dhcp.@dnsmasq[0] 2>/dev/null | grep -q '\.noresolv='; then
-        _noresolv_present=1
-    fi
-    _cur_servers=$(uci -q get dhcp.@dnsmasq[0].server 2>/dev/null)
-
-    {
-        printf 'NORESOLV_PRESENT=%s\n' "$_noresolv_present"
-        printf 'NORESOLV_VALUE=%s\n' "$_noresolv_value"
-        for _s in $_cur_servers; do
-            printf 'SERVER=%s\n' "$_s"
-        done
-    } > "$DNSMASQ_BACKUP.tmp" || {
-        rm -f "$DNSMASQ_BACKUP.tmp"
-        return 1
-    }
-
-    mv "$DNSMASQ_BACKUP.tmp" "$DNSMASQ_BACKUP" || {
-        rm -f "$DNSMASQ_BACKUP.tmp"
-        return 1
-    }
-    return 0
-}
-
-configure_dnsmasq() {
-    command -v uci >/dev/null 2>&1 || return 0
-    uci -q show dhcp.@dnsmasq[0] >/dev/null 2>&1 || return 0
-
-    if ! backup_dnsmasq; then
-        log_error "Failed to back up the original dnsmasq configuration; DNS settings were not changed."
-        return 1
-    fi
-
-    uci set dhcp.@dnsmasq[0].noresolv='1' || return 1
-    uci -q delete dhcp.@dnsmasq[0].server >/dev/null 2>&1
-    uci add_list dhcp.@dnsmasq[0].server="127.0.0.1#$DNS_PROXY_PORT" || return 1
-    uci commit dhcp || return 1
-    /etc/init.d/dnsmasq restart >/dev/null 2>&1
-    return 0
-}
-
-restore_dnsmasq() {
-    command -v uci >/dev/null 2>&1 || return 0
-    uci -q show dhcp.@dnsmasq[0] >/dev/null 2>&1 || return 0
-
-    # No backup means this supervisor did not capture the original state.
-    # Do not guess and delete a possibly user-configured 127.0.0.1#5353 entry.
-    [ -f "$DNSMASQ_BACKUP" ] || return 0
-
-    _orig_noresolv_present=""
-    _orig_noresolv_value=""
-    _legacy_noresolv=""
-    _orig_servers=""
-
-    while IFS= read -r _line || [ -n "$_line" ]; do
-        case "$_line" in
-            NORESOLV_PRESENT=*) _orig_noresolv_present=${_line#NORESOLV_PRESENT=} ;;
-            NORESOLV_VALUE=*) _orig_noresolv_value=${_line#NORESOLV_VALUE=} ;;
-            NORESOLV=*) _legacy_noresolv=${_line#NORESOLV=} ;;
-            SERVER=*) _orig_servers="$_orig_servers ${_line#SERVER=}" ;;
-        esac
-    done < "$DNSMASQ_BACKUP"
-
-    # Support backups made by the previous supervisor version.
-    if [ -z "$_orig_noresolv_present" ]; then
-        if [ -n "$_legacy_noresolv" ]; then
-            _orig_noresolv_present=1
-            _orig_noresolv_value="$_legacy_noresolv"
-        else
-            _orig_noresolv_present=0
-            _orig_noresolv_value=""
-        fi
-    fi
-
-    if [ "$_orig_noresolv_present" = "1" ]; then
-        uci set dhcp.@dnsmasq[0].noresolv="$_orig_noresolv_value"
-    else
-        uci -q delete dhcp.@dnsmasq[0].noresolv >/dev/null 2>&1
-    fi
-
-    uci -q delete dhcp.@dnsmasq[0].server >/dev/null 2>&1
-    for _s in $_orig_servers; do
-        uci add_list dhcp.@dnsmasq[0].server="$_s"
-    done
-
-    rm -f "$DNSMASQ_BACKUP"
-    uci commit dhcp
-    /etc/init.d/dnsmasq restart >/dev/null 2>&1
-    log "DNSProxy Stopped - DNS Restored"
-}
-
-start_dns_proxy() {
-    if ! command -v dnsproxy >/dev/null 2>&1; then
-        log_error "Binary 'dnsproxy' not found."
-        return 1
-    fi
-
-    dnsproxy -l 127.0.0.1 -p "$DNS_PROXY_PORT" -u "tcp://$DNS_PROXY_UPSTREAM" >/dev/null 2>&1 &
-    _dpid=$!
-    printf '%s\n' "$_dpid" > "$DNS_PROXY_PID"
-
-    _w=0
-    while [ "$_w" -lt 5 ]; do
-        if ! kill -0 "$_dpid" 2>/dev/null; then
-            log_error "DNSProxy exited during startup."
-            rm -f "$DNS_PROXY_PID"
-            return 1
-        fi
-        if udp_port_listening "$DNS_PROXY_PORT" || port_listening "$DNS_PROXY_PORT"; then
-            if ! configure_dnsmasq; then
-                log_error "Failed to configure dnsmasq for DNSProxy."
-                return 1
-            fi
-            log "DNSProxy Started"
+find_smartdns_binary() {
+    for _candidate in /usr/sbin/smartdns /usr/bin/smartdns /usr/local/sbin/smartdns /tmp/smartdns; do
+        if [ -x "$_candidate" ]; then
+            SMARTDNS_BIN="$_candidate"
             return 0
         fi
-        sleep 1
-        _w=$((_w + 1))
     done
-
-    log_error "DNSProxy failed to listen on $DNS_PROXY_ADDR."
-    terminate_pid "$_dpid"
-    rm -f "$DNS_PROXY_PID"
     return 1
 }
 
-stop_dns_proxy() {
-    if [ -f "$DNS_PROXY_PID" ]; then
-        terminate_pid "$(cat "$DNS_PROXY_PID" 2>/dev/null)"
-        rm -f "$DNS_PROXY_PID"
+write_smartdns_config() {
+    _tmp="$SMARTDNS_CONF.tmp.$$"
+    mkdir -p "$RUN" || return 1
+    {
+        printf '%s\n' \
+            "bind $SMARTDNS_ADDR" \
+            "bind-tcp $SMARTDNS_ADDR" \
+            "cache-size 1024" \
+            "cache-persist yes" \
+            "dualstack-ip-selection no" \
+            "speed-check-mode none" \
+            "log-level off" \
+            "log-file /dev/null" \
+            "log-console no" \
+            "server-tcp $SMARTDNS_UPSTREAM"
+    } > "$_tmp" || {
+        rm -f "$_tmp"
+        return 1
+    }
+    chmod 600 "$_tmp"
+    mv -f "$_tmp" "$SMARTDNS_CONF" || {
+        rm -f "$_tmp"
+        return 1
+    }
+    return 0
+}
+
+start_smartdns() {
+    find_smartdns_binary || {
+        log_error "SmartDNS binary not found. Install the smartdns package."
+        return 1
+    }
+    [ -x "$DNSMASQ_HELPER" ] || {
+        log_error "Persistent dnsmasq helper is missing: $DNSMASQ_HELPER"
+        return 1
+    }
+
+    if [ -f "$SMARTDNS_PID" ]; then
+        _old_pid=$(cat "$SMARTDNS_PID" 2>/dev/null)
+        terminate_pid "$_old_pid"
+        rm -f "$SMARTDNS_PID"
     fi
-    rm -f "$RUN/pdnsd.conf" "$RUN/stubby.yml"
-    restore_dnsmasq
+
+    if port_listening "$SMARTDNS_PORT" || udp_port_listening "$SMARTDNS_PORT"; then
+        log_error "SmartDNS port $SMARTDNS_PORT is already in use by another process."
+        return 1
+    fi
+
+    write_smartdns_config || {
+        log_error "Failed to write the SlowDNS SmartDNS configuration."
+        return 1
+    }
+
+    : > "$SMARTDNS_LOG"
+    "$SMARTDNS_BIN" -f -c "$SMARTDNS_CONF" -p - >> "$SMARTDNS_LOG" 2>&1 &
+    _smartdns_pid=$!
+    printf '%s\n' "$_smartdns_pid" > "$SMARTDNS_PID"
+
+    _wait=0
+    while [ "$_wait" -lt 8 ]; do
+        if ! kill -0 "$_smartdns_pid" 2>/dev/null; then
+            break
+        fi
+        if port_listening "$SMARTDNS_PORT" && udp_port_listening "$SMARTDNS_PORT"; then
+            if "$DNSMASQ_HELPER" apply "$SMARTDNS_PORT" slowdns; then
+                log "SmartDNS started on $SMARTDNS_ADDR; upstream TCP $SMARTDNS_UPSTREAM:53."
+                return 0
+            fi
+            log_error "Failed to point dnsmasq to SmartDNS."
+            terminate_pid "$_smartdns_pid"
+            rm -f "$SMARTDNS_PID"
+            return 1
+        fi
+        sleep 1
+        _wait=$((_wait + 1))
+    done
+
+    [ -s "$SMARTDNS_LOG" ] && tail -n 12 "$SMARTDNS_LOG" >> "$LOG"
+    log_error "SmartDNS failed to listen on UDP/TCP $SMARTDNS_ADDR."
+    terminate_pid "$_smartdns_pid"
+    rm -f "$SMARTDNS_PID"
+    return 1
+}
+
+stop_smartdns() {
+    if [ -f "$SMARTDNS_PID" ]; then
+        terminate_pid "$(cat "$SMARTDNS_PID" 2>/dev/null)"
+        rm -f "$SMARTDNS_PID"
+    fi
+
+    if [ -x "$DNSMASQ_HELPER" ]; then
+        "$DNSMASQ_HELPER" restore >/dev/null 2>&1 ||             log_warning "dnsmasq settings could not be restored; persistent backup was retained."
+    fi
+    rm -f "$SMARTDNS_CONF"
 }
 
 cleanup_fw4() {
@@ -648,7 +616,7 @@ relax_rp_filter() {
 }
 
 stop_routing() {
-    stop_dns_proxy
+    stop_smartdns
 
     if [ -f "$TUN2SOCKS_PID" ]; then
         terminate_pid "$(cat "$TUN2SOCKS_PID" 2>/dev/null)"
@@ -701,7 +669,7 @@ add chain inet $NFT_TABLE forward { type filter hook forward priority -1; policy
 add rule inet $NFT_TABLE forward meta nfproto ipv6 drop
 add rule inet $NFT_TABLE output meta nfproto ipv6 oifname != "lo" drop
 
-# Force all LAN IPv4 DNS queries (UDP/TCP 53) to local dnsmasq -> DNSProxy.
+# Force all LAN IPv4 DNS queries (UDP/TCP 53) to local dnsmasq -> SmartDNS.
 add rule inet $NFT_TABLE dstnat iifname "$LAN_IF" meta nfproto ipv4 udp dport 53 redirect to :53
 add rule inet $NFT_TABLE dstnat iifname "$LAN_IF" meta nfproto ipv4 tcp dport 53 redirect to :53
 
@@ -913,8 +881,8 @@ start_routing() {
 
     ip route flush cache 2>/dev/null
 
-    if ! start_dns_proxy; then
-        routing_fail "Failed to start DNS proxy; aborting to prevent DNS leak."
+    if ! start_smartdns; then
+        routing_fail "Failed to start SmartDNS; aborting to prevent DNS leak."
         return 1
     fi
 
@@ -931,8 +899,8 @@ routing_watchdog() {
         route_log "fw4 forwarding or masquerade rules disappeared; restoring..."
         setup_fw4 || return 1
     fi
-    if ! pid_alive "$DNS_PROXY_PID"; then
-        route_log "DNSProxy process stopped unexpectedly."
+    if ! pid_alive "$SMARTDNS_PID"; then
+        route_log "SmartDNS process stopped unexpectedly."
         return 1
     fi
 
