@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Source-level regression guards for SSH-Core lifecycle and scheduling fixes."""
 from pathlib import Path
+import re
 
 ROOT = Path(__file__).resolve().parents[1]
 core = (ROOT / "ssh-core.c").read_text()
@@ -25,8 +26,9 @@ def section(source, start, end):
 
 # 1. OPEN timeout states: only the actual send owner can pin the session;
 # queued-behind tokens are canceled locally; orphan recovery is capacity-based.
-require("g_pending_op == PENDING_OPEN &&\n                        g_pending_client == c" in core,
-        "transport-blocked OPEN timeout is not scoped to the exact owner")
+require(re.search(r"g_pending_op\\s*==\\s*PENDING_OPEN\\s*&&\\s*g_pending_client\\s*==\\s*c", core) is not None and
+        "|| send_owner" in core,
+        "transport-blocked OPEN timeout is not scoped to the exact send owner")
 require("libssh2_channel_direct_tcpip_open_is_sent(c->open_request)" in core,
         "remote-target timeout is not gated by SENT state")
 require("send_socks_err_and_close(epfd, c, 0x04)" in core,
@@ -63,6 +65,8 @@ require("client_slot_reserved" in core and
         "global client admission slot can be released more than once")
 
 # 2. Queued OPEN EAGAIN must not inherit a stale session OUTBOUND flag.
+pump = section(core, "static int pump_ssh_channels",
+               "static int has_readable_relay_channel")
 opening = section(pump, "if (c->state == ST_SSH_OPENING)",
                   "} else if (c->state == ST_RELAY)")
 require("libssh2_channel_direct_tcpip_open_is_waiting_send_turn" in opening and
@@ -80,8 +84,6 @@ unlink = section(core, "static void unlink_client_from_active_list",
 require("g_relay_rr_cursor == c" in unlink and
         "g_relay_rr_cursor = (rr_next == c) ? NULL : rr_next" in unlink,
         "unlink does not repair a cursor pointing at the removed client")
-pump = section(core, "static int pump_ssh_channels",
-               "static int has_readable_relay_channel")
 require("client_conn_t *relay_rr_start = g_relay_rr_cursor" in pump and
         "g_relay_rr_cursor = next;" in pump and
         "relay_rr_visited < relay_rr_limit" in pump,
