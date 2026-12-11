@@ -60,7 +60,8 @@ jobs:
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential clang flex bison gawk gettext git \
             libncurses-dev libssl-dev python3 rsync unzip wget zstd \
-            curl ca-certificates binutils file zlib1g-dev perl qemu-user-static
+            curl ca-certificates binutils file zlib1g-dev perl qemu-user-static \
+            openssh-client sshpass
           command -v qemu-mipsel-static
 
       - name: Download and verify OpenWrt 24.10.8 MT7621 SDK
