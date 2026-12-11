@@ -293,6 +293,25 @@ def phase_dns_reserve(server_bin, daemon_bin, hostkey, work_dir):
                 repr(same_target) + "\n" + file_text(server_log)
             )
 
+        # The ninth same-target request is locally queued by the per-target
+        # admission cap. Holding the first eight OPEN confirmations for longer
+        # than SSH_OPEN_SOFT_TO_MS must not expire this ninth local waiter:
+        # it has not entered libssh2 and has no remote OPEN deadline yet.
+        time.sleep(16.0)
+        queued_socket = pending_sockets[8]
+        queued_socket.settimeout(0.2)
+        try:
+            early_reply = queued_socket.recv(10)
+        except socket.timeout:
+            early_reply = None
+        if early_reply is not None:
+            raise RuntimeError(
+                "per-target FIFO waiter expired before libssh2 admission; "
+                "unexpected SOCKS reply/close=" + repr(early_reply) +
+                "\\n--- SSH-Core daemon log ---\\n" + file_text(daemon_log)
+            )
+        queued_socket.settimeout(18.0)
+
         # Four other unique non-DNS destinations fill the remaining four
         # non-DNS slots (global ceiling 12); four more slots stay reserved for DNS.
         for index in range(4):
