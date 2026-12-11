@@ -16,6 +16,7 @@ WATCHDOG_PID_FILE="/var/run/passwall-ssh-watchdog.pid"
 ROUTE_START_PID_FILE="/var/run/passwall-ssh-route-start.pid"
 SLOWDNS_SUPERVISOR_PID="/var/run/passwall-ssh-slowdns.pid"
 UDPCUSTOM_SCRIPT="/usr/share/passwall-ssh/passwall-ssh-udpcustom.sh"
+DNSMASQ_HELPER="/usr/share/passwall-ssh/passwall-ssh-dnsmasq.sh"
 LOCK="/var/run/passwall-ssh.control.lock"
 LOCK_PID_FILE="$LOCK/pid"
 
@@ -206,7 +207,7 @@ _stop() {
         mv /tmp/state/passwall-ssh/current_conn /usr/share/passwall-ssh/last_conn 2>/dev/null || true
     fi
 
-    # SlowDNS owns its tun0, routing, DNSProxy, and restoration lifecycle.
+    # SlowDNS owns its tun0, routing, SmartDNS, and restoration lifecycle.
     # Do not run the generic SSH cleanup over the same tunnel a second time.
     local LEGACY_SSH_CLEANUP=0
     if [ "$SLOWDNS_ACTIVE" = "1" ]; then
@@ -240,6 +241,13 @@ _stop() {
         kill -TERM "$pid" >/dev/null 2>&1 || true
     done
     stop_legacy_processes
+
+    # Final safety net: restore a persistent dnsmasq backup after all mode
+    # supervisors have stopped. This is also safe when no backup exists.
+    if [ -x "$DNSMASQ_HELPER" ]; then
+        "$DNSMASQ_HELPER" restore >/dev/null 2>&1 ||
+            logger -t passwall-ssh "WARNING: dnsmasq backup remains pending restoration."
+    fi
 
     echo "STOPPED" > "$STATE_FILE"
 }
@@ -394,6 +402,13 @@ reload() {
 }
 
 boot() {
+    # /var/run is cleared at reboot, but the dnsmasq backup is persistent.
+    # Recover it before checking whether Passwall-SSH is enabled.
+    if [ -x "$DNSMASQ_HELPER" ]; then
+        "$DNSMASQ_HELPER" recover >/dev/null 2>&1 ||
+            logger -t passwall-ssh "WARNING: dnsmasq recovery failed; persistent backup was retained."
+    fi
+
     if [ -f /etc/config/passwall-ssh-slowdns ] && [ -x /usr/share/passwall-ssh/migrate-config.sh ]; then
         sh /usr/share/passwall-ssh/migrate-config.sh >/dev/null 2>&1 || true
     fi
