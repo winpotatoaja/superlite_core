@@ -177,7 +177,7 @@ int main(int argc, char **argv)
     int verbosity = SSH_LOG_NOLOG;
 
     if(argc != 4) {
-        fprintf(stderr, "usage: %s PORT reverse|late|hold|echo|dns-reserve HOSTKEY\n", argv[0]);
+        fprintf(stderr, "usage: %s PORT reverse|late|hold|echo|dns-reserve|orphan-hold|pump HOSTKEY\n", argv[0]);
         return 2;
     }
     port = (unsigned int)strtoul(argv[1], NULL, 10);
