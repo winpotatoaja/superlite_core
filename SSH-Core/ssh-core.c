@@ -3060,9 +3060,9 @@ static ssize_t ssh_recv_cb_impl(libssh2_socket_t sock, void *buffer, size_t leng
         size_t take = available < length ? available : length;
         if (g_log_perf) g_perf_stats.ssh_rx_bytes += take;
         memcpy(buffer, u->pre_buf + u->pre_off, take);
+        observe_handshake_rx(u, buffer, take);
         u->pre_off += take;
         if (u->pre_off == u->pre_len) { u->pre_off = 0; u->pre_len = 0; }
-        observe_handshake_rx(u, u->pre_buf + u->pre_off, take);
         u->last_activity_ms = now_ms();
         u->rx_seq++;
         return (ssize_t)take;
@@ -6689,7 +6689,6 @@ static int core_worker_run(int argc, char **argv) {
                        uctx.pre_len >= uctx.pre_off
                            ? uctx.pre_len - uctx.pre_off : 0U,
                        prefix_hex[0] ? prefix_hex : "none");
-            char *emsg = NULL;
             libssh2_session_last_error(session, &emsg, NULL, 0);
             if (upstream_http_response_rejected(&uctx)) {
                 log_red("HTTP/Proxy Rejected (%d): %s", uctx.last_http_code, uctx.last_status);
