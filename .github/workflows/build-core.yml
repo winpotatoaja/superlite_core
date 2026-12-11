@@ -445,13 +445,12 @@ jobs:
             "$OUT/usr/bin" "$OUT/usr/lib" "$OUT/usr/lib/passwall-ssh"
 
           if [[ "$OPENWRT_VERSION" == 24.* ]]; then
-            CORE_PKG="$(find bin/packages -type f -name "passwall-ssh-core_1.0.1-r*_${PACKAGE_ARCH}.ipk" -print -quit)"
+            CORE_PKG="$(find bin/packages -type f -name "passwall-ssh-core_1.0.1-r*_${PACKAGE_ARCH}*.ipk" -print -quit)"
             LIBSSH2_PKG="$(find bin/packages -type f -name "libssh2-1_1.11.1-r1_${PACKAGE_ARCH}*.ipk" -print -quit)"
             BADVPN_PKG="$(find bin/packages -type f -name "badvpn-tun2socks_1.999.130-r6_${PACKAGE_ARCH}*.ipk" -print -quit)"
             test -n "$CORE_PKG"
             test -n "$LIBSSH2_PKG"
             test -n "$BADVPN_PKG"
-            echo "Selected Passwall-SSH-Core package: $CORE_PKG"
             echo "Selected Passwall-SSH-Core package: $CORE_PKG"
 
             SDK_PACKAGE_ARCH="$(basename "$(dirname "$(dirname "$CORE_PKG")")")"
