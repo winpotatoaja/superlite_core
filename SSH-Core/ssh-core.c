@@ -335,7 +335,33 @@ typedef struct {
     int      tx_terminal;
     int      upstream_epoll_detached;
     long long drain_deadline_ms;
+    int      handshake_observe;
+    uint64_t handshake_rx_bytes;
+    uint64_t handshake_tx_bytes;
+    uint64_t handshake_rx_eagain;
+    uint64_t handshake_tx_eagain;
+    unsigned int handshake_rx_eof;
+    uint8_t  handshake_rx_prefix[32];
+    size_t   handshake_rx_prefix_len;
 } upstream_ctx_t;
+
+static void observe_handshake_rx(upstream_ctx_t *u, const void *buffer,
+                                 size_t length) {
+    if (!u || !u->handshake_observe || !buffer || length == 0U) return;
+    u->handshake_rx_bytes += (uint64_t)length;
+    size_t room = sizeof(u->handshake_rx_prefix) - u->handshake_rx_prefix_len;
+    size_t take = length < room ? length : room;
+    if (take > 0U) {
+        memcpy(u->handshake_rx_prefix + u->handshake_rx_prefix_len,
+               buffer, take);
+        u->handshake_rx_prefix_len += take;
+    }
+}
+
+static void observe_handshake_tx(upstream_ctx_t *u, size_t length) {
+    if (!u || !u->handshake_observe || length == 0U) return;
+    u->handshake_tx_bytes += (uint64_t)length;
+}
 
 /* Used by the early TLS delay/drain helper and defined with relay state helpers. */
 static int tls_want_requires_serial_retry(const upstream_ctx_t *u);
@@ -3036,6 +3062,7 @@ static ssize_t ssh_recv_cb_impl(libssh2_socket_t sock, void *buffer, size_t leng
         memcpy(buffer, u->pre_buf + u->pre_off, take);
         u->pre_off += take;
         if (u->pre_off == u->pre_len) { u->pre_off = 0; u->pre_len = 0; }
+        observe_handshake_rx(u, u->pre_buf + u->pre_off, take);
         u->last_activity_ms = now_ms();
         u->rx_seq++;
         return (ssize_t)take;
@@ -3049,6 +3076,7 @@ static ssize_t ssh_recv_cb_impl(libssh2_socket_t sock, void *buffer, size_t leng
         ssize_t r = tls_engine_recv(u->tls, buffer, read_length);
         if (g_log_perf) g_perf_stats.tls_rx_calls++;
         if (r > 0) {
+            observe_handshake_rx(u, buffer, (size_t)r);
             if (g_log_perf) {
                 g_perf_stats.tls_rx_bytes += (uint64_t)r;
                 g_perf_stats.ssh_rx_bytes += (uint64_t)r;
@@ -3057,8 +3085,12 @@ static ssize_t ssh_recv_cb_impl(libssh2_socket_t sock, void *buffer, size_t leng
             u->rx_seq++;
             return r;
         }
-        if (r == 0) return mark_upstream_rx_terminal(u, 0);
+        if (r == 0) {
+            if (u->handshake_observe) u->handshake_rx_eof++;
+            return mark_upstream_rx_terminal(u, 0);
+        }
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (u->handshake_observe) u->handshake_rx_eagain++;
             if (g_log_perf) {
                 g_perf_stats.tls_rx_eagain++;
                 g_perf_stats.ssh_rx_eagain++;
@@ -3083,6 +3115,7 @@ static ssize_t ssh_recv_cb_impl(libssh2_socket_t sock, void *buffer, size_t leng
         }
     } while (r < 0 && errno == EINTR);
     if (r > 0) {
+        observe_handshake_rx(u, buffer, (size_t)r);
         if (g_log_perf) g_perf_stats.ssh_rx_bytes += (uint64_t)r;
         u->last_activity_ms = now_ms();
         u->rx_seq++;
@@ -3090,10 +3123,14 @@ static ssize_t ssh_recv_cb_impl(libssh2_socket_t sock, void *buffer, size_t leng
     }
     int recv_error = errno;
     if (r < 0 && (recv_error == EAGAIN || recv_error == EWOULDBLOCK)) {
+        if (u->handshake_observe) u->handshake_rx_eagain++;
         if (g_log_perf) g_perf_stats.ssh_rx_eagain++;
         return -EAGAIN;
     }
-    if (r == 0) return mark_upstream_rx_terminal(u, 0);
+    if (r == 0) {
+        if (u->handshake_observe) u->handshake_rx_eof++;
+        return mark_upstream_rx_terminal(u, 0);
+    }
     return mark_upstream_rx_terminal(u, -(ssize_t)(recv_error ? recv_error : EIO));
 }
 
@@ -3144,10 +3181,14 @@ static ssize_t ssh_send_cb(libssh2_socket_t sock, const void *buffer, size_t len
         size_t write_length = length > 32768U ? 32768U : length;
         ssize_t r = tls_engine_send(u->tls, buffer, write_length);
         if (r > 0) {
+            observe_handshake_tx(u, (size_t)r);
             u->last_activity_ms = now_ms();
             return r;
         }
-        if (r == 0 || errno == EAGAIN || errno == EWOULDBLOCK) return -EAGAIN;
+        if (r == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (u->handshake_observe) u->handshake_tx_eagain++;
+            return -EAGAIN;
+        }
         int err = errno ? errno : EIO;
         u->tx_terminal = 1;
         u->hup_seen = 1;
@@ -3157,10 +3198,14 @@ static ssize_t ssh_send_cb(libssh2_socket_t sock, const void *buffer, size_t len
     ssize_t r;
     do { r = send(sock, buffer, length, MSG_NOSIGNAL); } while (r < 0 && errno == EINTR);
     if (r > 0) {
+        observe_handshake_tx(u, (size_t)r);
         u->last_activity_ms = now_ms();
         return r;
     }
-    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return -EAGAIN;
+    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+        if (u->handshake_observe) u->handshake_tx_eagain++;
+        return -EAGAIN;
+    }
     if (r < 0) {
         u->tx_terminal = 1;
         u->hup_seen = 1;
@@ -6617,10 +6662,33 @@ static int core_worker_run(int argc, char **argv) {
     {
         long long deadline = now_ms() + HANDSHAKE_TIMEOUT_MS;
         int hs_rc;
+        uctx.handshake_observe = 1;
         while ((hs_rc = libssh2_session_handshake(session, upstream_libssh2_socket)) == LIBSSH2_ERROR_EAGAIN) {
             if (wait_ssh_nb(session, &uctx, deadline) <= 0) { hs_rc = -1; break; }
         }
+        uctx.handshake_observe = 0;
         if (hs_rc != 0) {
+            char *emsg = NULL;
+            char prefix_hex[sizeof(uctx.handshake_rx_prefix) * 2U + 1U];
+            size_t prefix_off = 0U;
+            for (size_t i = 0U; i < uctx.handshake_rx_prefix_len; i++) {
+                int n = snprintf(prefix_hex + prefix_off,
+                                 sizeof(prefix_hex) - prefix_off,
+                                 "%02x", uctx.handshake_rx_prefix[i]);
+                if (n <= 0 || (size_t)n >= sizeof(prefix_hex) - prefix_off)
+                    break;
+                prefix_off += (size_t)n;
+            }
+            prefix_hex[prefix_off] = '\0';
+            log_yellow("SSH handshake stream diagnostics: tx_bytes=%llu tx_eagain=%llu rx_bytes=%llu rx_eagain=%llu rx_eof=%u prebuffer_remaining=%zu first_rx_hex=%s",
+                       (unsigned long long)uctx.handshake_tx_bytes,
+                       (unsigned long long)uctx.handshake_tx_eagain,
+                       (unsigned long long)uctx.handshake_rx_bytes,
+                       (unsigned long long)uctx.handshake_rx_eagain,
+                       uctx.handshake_rx_eof,
+                       uctx.pre_len >= uctx.pre_off
+                           ? uctx.pre_len - uctx.pre_off : 0U,
+                       prefix_hex[0] ? prefix_hex : "none");
             char *emsg = NULL;
             libssh2_session_last_error(session, &emsg, NULL, 0);
             if (upstream_http_response_rejected(&uctx)) {
