@@ -2,6 +2,13 @@ name: Test SSH-Core pipelined direct-tcpip OPEN
 
 on:
   workflow_dispatch:
+  push:
+    branches:
+      - fix/slow-dns-audit
+    paths:
+      - SSH-Core/ssh-core.c
+      - SSH-Core/tests/**
+      - SSH-Core/tools/prepare-libssh2.sh
 
 permissions:
   contents: read
