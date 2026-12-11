@@ -19,6 +19,11 @@ AddressSanitizer and UndefinedBehaviorSanitizer.
 - Partial-send retry and SENT state: the libssh2 send callback limits writes
   to five bytes and injects EAGAIN on every fourth callback. The public query
   must report all initially queued/partially-sent tokens as not SENT.
+- Queued-behind EAGAIN ownership: while the first OPEN holds the partial-send
+  slot and the session reports OUTBOUND blocked, a later request is polled
+  first. It must remain a turn waiter and must not claim the serial operation.
+- Safe unsent cancellation: a queued-behind request can be canceled and its
+  pipeline slot reused; cancellation of the active send owner is refused.
 - In-flight bound: all sixteen request slots are filled; the seventeenth request
   must be refused with LIBSSH2_ERROR_EAGAIN and a null request token.
 - Late confirmation after owner abort: the test marks the application-side
@@ -63,6 +68,9 @@ data path, and shutdown path.
   for non-DNS destinations. The test verifies that only twelve non-DNS OPENs
   are submitted while four pipeline slots remain available, then opens port 53
   and verifies a DNS-target channel can still carry payload.
+- **Orphan capacity recovery:** one orphaned SENT OPEN must not stop the
+  shared session; recovery happens only after all sixteen slots are orphaned
+  and a new request is queued with no pipeline slot available.
 - **Sanitizer instrumentation:** the production daemon is built with
   AddressSanitizer and UndefinedBehaviorSanitizer. The runtime harness checks
   for sanitizer diagnostics; LeakSanitizer is disabled in this process-level
