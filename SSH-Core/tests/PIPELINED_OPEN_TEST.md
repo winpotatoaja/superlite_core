@@ -36,6 +36,10 @@ AddressSanitizer and UndefinedBehaviorSanitizer.
   replaces its socket callbacks with immediate EPIPE/ECONNRESET callbacks and
   frees the session without sending CHANNEL_CLOSE or waiting for the peer.
   ASan/UBSan check that the local channel state is released.
+- Partial OPEN teardown: with sixteen established channels active, the
+  client starts a seventeenth OPEN and forces a partial transport send followed
+  by EAGAIN. Terminal session_free must discard the borrowed request packet
+  before freeing its token and release the established channels locally.
 - Session packet-pump budget: the server sends eight SSH_MSG_IGNORE
   control packets in one burst. One call to libssh2_session_pump() must invoke
   the IGNORE callback eight times, proving zero-return packets are counted and
