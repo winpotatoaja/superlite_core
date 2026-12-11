@@ -20,6 +20,17 @@ static int g_fragment_sends;
 static unsigned int g_send_calls;
 static unsigned int g_partial_calls;
 static unsigned int g_forced_eagain;
+static unsigned int g_ignore_packets;
+
+static void ignore_callback(LIBSSH2_SESSION *session, const char *message,
+                            int message_len, void **abstract)
+{
+    (void)session;
+    (void)message;
+    (void)message_len;
+    (void)abstract;
+    g_ignore_packets++;
+}
 
 static ssize_t terminal_send(libssh2_socket_t fd, const void *buffer,
                              size_t length, int flags, void **abstract)
@@ -428,6 +439,54 @@ static int run_late_abort(unsigned int port)
     return 0;
 }
 
+
+static int run_packet_pump(unsigned int port)
+{
+    int fd = -1;
+    LIBSSH2_SESSION *session = connect_ssh(port, &fd);
+    long long deadline;
+    int rc;
+
+    set_nonblocking(fd);
+    libssh2_session_set_blocking(session, 0);
+    (void)libssh2_session_callback_set2(
+        session, LIBSSH2_CALLBACK_IGNORE,
+        (libssh2_cb_generic *)ignore_callback);
+
+    /* The server sends a burst of eight SSH_MSG_IGNORE packets before this
+     * read. The pump must count rc==0 from _transport_read() as a consumed
+     * packet and continue draining the already-buffered control packets. */
+    deadline = monotonic_ms() + 3000LL;
+    while(monotonic_ms() < deadline) {
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int poll_rc = poll(&pfd, 1, 20);
+        if(poll_rc > 0 && (pfd.revents & POLLIN))
+            break;
+        if(poll_rc < 0 && errno != EINTR) {
+            perror("poll");
+            cleanup_client(session, fd);
+            return 1;
+        }
+    }
+    if(monotonic_ms() >= deadline) {
+        fprintf(stderr, "CLIENT FAIL: no packet-pump test data arrived\n");
+        cleanup_client(session, fd);
+        return 1;
+    }
+
+    usleep(50000);
+    rc = libssh2_session_pump(session);
+    if(rc != 1 || g_ignore_packets != 8U) {
+        fprintf(stderr, "CLIENT FAIL: packet pump consumed %u/8 IGNORE packets in one call (rc=%d)\n",
+                g_ignore_packets, rc);
+        cleanup_client(session, fd);
+        return 1;
+    }
+    fprintf(stderr, "PASS: packet pump drained eight zero-return SSH packets in one bounded call\n");
+    cleanup_client(session, fd);
+    return 0;
+}
+
 static int run_active_timeout(unsigned int port)
 {
     int fd = -1;
@@ -508,7 +567,7 @@ int main(int argc, char **argv)
     unsigned int port;
     int rc;
     if(argc != 3) {
-        fprintf(stderr, "usage: %s reverse|late|timeout PORT\n", argv[0]);
+        fprintf(stderr, "usage: %s reverse|late|timeout|pump PORT\n", argv[0]);
         return 2;
     }
     port = (unsigned int)strtoul(argv[2], NULL, 10);
@@ -524,6 +583,8 @@ int main(int argc, char **argv)
         rc = run_late_abort(port);
     else if(strcmp(argv[1], "timeout") == 0)
         rc = run_active_timeout(port);
+    else if(strcmp(argv[1], "pump") == 0)
+        rc = run_packet_pump(port);
     else
         rc = 2;
     libssh2_exit();
