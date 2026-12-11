@@ -6437,6 +6437,8 @@ static int core_worker_run(int argc, char **argv) {
                  tls_version, tls_cipher, upstream_address, tls_attempt + 1);
     }
 
+    int payload_starts_http_request =
+        raw_payload && starts_with_http_request(raw_payload);
     int has_embedded_banner = 0;
     char *translated = translate_payload(raw_payload, &cfg, is_tls, &has_embedded_banner);
     free(raw_payload);
@@ -6509,6 +6511,62 @@ static int core_worker_run(int argc, char **argv) {
         }
     }
     free(translated);
+
+    /*
+     * HTTP payload transports (notably WebSocket Upgrade) must complete the
+     * HTTP response before libssh2 sends its SSH identification string.
+     * libssh2_session_handshake() sends the client banner first; parsing the
+     * 101 response only from ssh_recv_cb() is therefore too late for servers
+     * which wait for the Upgrade response before accepting SSH stream bytes.
+     */
+    if (payload_starts_http_request && !uctx.tunnel_established) {
+        long long response_deadline = now_ms() + HANDSHAKE_TIMEOUT_MS;
+        while (!uctx.tunnel_established) {
+            int response_rc = consume_one_http_response(&uctx, 0);
+            if (response_rc == -2) {
+                int wait_rc = wait_upstream_event(
+                    &uctx, POLLIN, response_deadline, 0);
+                if (wait_rc > 0)
+                    continue;
+                if (wait_rc == 0) {
+                    log_red("HTTP payload response timed out before SSH handshake (%d ms)",
+                            HANDSHAKE_TIMEOUT_MS);
+                    write_marker(NEED_RESTART_FILE,
+                                 "HTTP response timeout before SSH handshake");
+                } else {
+                    int err = errno ? errno : EIO;
+                    log_red("HTTP payload response wait failed before SSH handshake: %s",
+                            strerror(err));
+                    write_marker(NEED_RESTART_FILE,
+                                 "HTTP response wait failed before SSH handshake");
+                }
+                goto fail_cleanup;
+            }
+            if (response_rc < 0 || upstream_http_response_rejected(&uctx)) {
+                if (upstream_http_response_rejected(&uctx)) {
+                    log_red("HTTP/Proxy Rejected (%d): %s",
+                            uctx.last_http_code, uctx.last_status);
+                    write_marker(NEED_RESTART_FILE,
+                                 uctx.last_status[0] ? uctx.last_status :
+                                 "HTTP payload rejected before SSH handshake");
+                } else {
+                    log_red("Failed to parse HTTP payload response before SSH handshake");
+                    write_marker(NEED_RESTART_FILE,
+                                 "HTTP payload response parse failed");
+                }
+                goto fail_cleanup;
+            }
+            if (!uctx.tunnel_established &&
+                now_ms() >= response_deadline) {
+                log_red("HTTP payload response timed out before SSH handshake (%d ms)",
+                        HANDSHAKE_TIMEOUT_MS);
+                write_marker(NEED_RESTART_FILE,
+                             "HTTP response timeout before SSH handshake");
+                goto fail_cleanup;
+            }
+        }
+        log_blue("HTTP payload tunnel established before SSH handshake");
+    }
 
     session = libssh2_session_init_ex(NULL, NULL, NULL, &uctx);
     if (!session) {
