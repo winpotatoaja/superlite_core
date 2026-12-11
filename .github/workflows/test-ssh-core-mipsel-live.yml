@@ -420,6 +420,7 @@ jobs:
               ]
               if proxy != "-":
                   command[1:1] = ["--proxy", proxy]
+              command.append(url)
               began = time.monotonic()
               proc = subprocess.run(command, text=True, capture_output=True)
               wall = time.monotonic() - began
