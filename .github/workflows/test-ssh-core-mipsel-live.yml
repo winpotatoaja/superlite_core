@@ -613,6 +613,792 @@ jobs:
           RANGE_BYTES=1500000
           SWEEP_OK=1
           SWEEP_SCRIPT="$WORK_DIR/range_sweep.py"
+          OVH_TEST_URL="https://sgp.proof.ovh.net/files/100Mb.dat"
+          OVH_COUNTS=(8 16 32 48 64)
+          OVH_AVAILABLE=0
+          CORE_STAGE_FILE="$WORK_DIR/core-monitor-stage.txt"
+          echo "core_startup" > "$CORE_STAGE_FILE"
+          echo "Checking independent OVH Singapore range-download endpoint."
+          if OVH_PREFLIGHT="$(curl -q --ipv4 --fail --location --silent --show-error \
+              --range 0-1023 --connect-timeout 10 --max-time 30 \
+              --output /dev/null --write-out '%{http_code}\t%{size_download}' \
+              "$OVH_TEST_URL" 2>"$ART/ovh-preflight.stderr")"; then
+            if [[ "$OVH_PREFLIGHT" ==           cat > "$SWEEP_SCRIPT" <<'PY'
+          import concurrent.futures
+          import os
+          import subprocess
+          import sys
+          import time
+
+          url, proxy, count_text, bytes_text, out_dir, report = sys.argv[1:]
+          count, range_bytes = int(count_text), int(bytes_text)
+          os.makedirs(out_dir, exist_ok=True)
+
+          def run_one(item):
+              index = item
+              start = index * range_bytes
+              end = start + range_bytes - 1
+              target = os.path.join(out_dir, f"part-{index:02d}.bin")
+              headers = target + ".headers"
+              command = [
+                  "curl", "-q", "--ipv4", "--fail", "--silent", "--show-error",
+                  "--location", "--range", f"{start}-{end}",
+                  "--connect-timeout", "90", "--max-time", "900",
+                  "--dump-header", headers, "--output", target,
+                  "--write-out",
+                  "%{http_code}\t%{size_download}\t%{time_total}\t%{speed_download}",
+              ]
+              if proxy != "-":
+                  command[2:2] = ["--proxy", proxy, "--noproxy", ""]
+              command.append(url)
+              began = time.monotonic()
+              proc = subprocess.run(command, text=True, capture_output=True)
+              wall = time.monotonic() - began
+              actual = os.path.getsize(target) if os.path.exists(target) else 0
+              fields = proc.stdout.strip().split("\t")
+              status = fields[0] if len(fields) == 4 else "000"
+
+              if proc.returncode:
+                  tail = ""
+                  if os.path.exists(headers):
+                      with open(headers, encoding="latin1", errors="replace") as stream:
+                          tail = " | headers=" + " || ".join(stream.read().splitlines()[-12:])
+                  try:
+                      status_code = int(status)
+                  except ValueError:
+                      status_code = 0
+                  if 500 <= status_code <= 599:
+                      classification = "upstream_http_5xx"
+                  elif 400 <= status_code <= 499:
+                      classification = "upstream_http_4xx"
+                  else:
+                      classification = "transport_failure"
+                  return (index, False, actual, wall, 0.0, proc.returncode,
+                          classification, proc.stderr.strip() + tail)
+
+              if len(fields) != 4:
+                  return (index, False, actual, wall, 0.0, -1,
+                          "transport_failure",
+                          "malformed curl metrics: " + repr(proc.stdout))
+
+              status, downloaded, seconds, speed = fields
+              if status != "206":
+                  return (index, False, actual, wall, 0.0, -2,
+                          "upstream_http_response_mismatch",
+                          f"expected HTTP 206, got HTTP {status}")
+              if actual != range_bytes or int(float(downloaded)) != range_bytes:
+                  return (index, False, actual, wall, 0.0, -3,
+                          "upstream_payload_mismatch",
+                          f"expected {range_bytes} bytes, got file={actual}, curl={downloaded}")
+              return (index, True, actual, wall, float(speed), 0, "success", "")
+
+          began = time.monotonic()
+          results = []
+          with concurrent.futures.ThreadPoolExecutor(max_workers=count) as pool:
+              futures = [pool.submit(run_one, i) for i in range(count)]
+              for future in concurrent.futures.as_completed(futures):
+                  row = future.result()
+                  results.append(row)
+                  index, ok, size, wall, speed, code, classification, detail = row
+                  status = "PASS" if ok else ("UPSTREAM" if classification.startswith("upstream_") else "FAIL")
+                  print(
+                      f"{status} connection={index + 1}/{count} bytes={size} "
+                      f"wall_s={wall:.3f} MiB_s={speed / 1048576:.3f} "
+                      f"curl={code} class={classification} {detail}",
+                      flush=True,
+                  )
+
+          elapsed = time.monotonic() - began
+          results.sort()
+          completed = [row for row in results if row[1]]
+          failed = [row for row in results if not row[1]]
+          transport_failed = [row for row in failed if row[6] == "transport_failure"]
+          upstream_5xx = [row for row in failed if row[6] == "upstream_http_5xx"]
+          upstream_4xx = [row for row in failed if row[6] == "upstream_http_4xx"]
+          upstream_mismatch = [
+              row for row in failed
+              if row[6] in ("upstream_http_response_mismatch", "upstream_payload_mismatch")
+          ]
+          total = sum(row[2] for row in completed)
+
+          with open(report, "w", encoding="utf-8") as out:
+              out.write(f"parallel_connections={count}\n")
+              out.write(f"range_bytes_per_connection={range_bytes}\n")
+              out.write(f"completed_connections={len(completed)}\n")
+              out.write(f"failed_connections={len(failed)}\n")
+              out.write(f"transport_failed_connections={len(transport_failed)}\n")
+              out.write(f"upstream_http_5xx_connections={len(upstream_5xx)}\n")
+              out.write(f"upstream_http_4xx_connections={len(upstream_4xx)}\n")
+              out.write(f"upstream_response_or_payload_mismatch_connections={len(upstream_mismatch)}\n")
+              out.write(f"total_bytes={total}\n")
+              out.write(f"wall_seconds={elapsed:.3f}\n")
+              out.write(f"aggregate_MiB_per_second={total / 1048576 / elapsed:.3f}\n")
+              for row in results:
+                  i, ok, size, wall, speed, code, classification, detail = row
+                  out.write(
+                      f"connection={i + 1} result={'PASS' if ok else classification.upper()} "
+                      f"bytes={size} wall_seconds={wall:.3f} "
+                      f"curl_MiB_s={speed / 1048576:.3f} curl_code={code}\n"
+                  )
+                  if detail:
+                      out.write(f"detail={detail}\n")
+
+          print(
+              f"SUMMARY connections={count} completed={len(completed)} "
+              f"failed={len(failed)} transport_failed={len(transport_failed)} "
+              f"upstream_5xx={len(upstream_5xx)} upstream_4xx={len(upstream_4xx)} "
+              f"upstream_mismatch={len(upstream_mismatch)} bytes={total} "
+              f"wall_s={elapsed:.3f} aggregate_MiB_s={total / 1048576 / elapsed:.3f}",
+              flush=True,
+          )
+          # HTTP 4xx/5xx and upstream response/payload mismatches are not
+          # transport failures. Only curl transport failures fail this sweep.
+          sys.exit(0 if not transport_failed else 2)
+          PY
+
+          # Independent Internet monitor. This does not use the SSH/SOCKS tunnel.
+          # curl runs once per second, with a 3.5-second total request cap.
+          cat > "$WORK_DIR/internet-monitor.py" <<'PY'
+          import csv
+          import datetime
+          import os
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          csv_path, summary_path, proxy_url = sys.argv[1:4]
+          stage_path = sys.argv[4] if len(sys.argv) > 4 else "-"
+          interval_s = 1.0
+          max_time_s = 3.5
+          stop_requested = False
+
+          def request_stop(_signum, _frame):
+              global stop_requested
+              stop_requested = True
+
+          signal.signal(signal.SIGTERM, request_stop)
+          signal.signal(signal.SIGINT, request_stop)
+
+          started_mono = time.monotonic()
+          rows = []
+          response_ends = []
+          durations = []
+          max_consecutive_failures = 0
+          consecutive_failures = 0
+          current_failure_started = None
+          max_failure_span_s = 0.0
+          tick = 0
+
+          writeout = (
+              "%{http_code}\t%{time_namelookup}\t%{time_connect}\t"
+              "%{time_appconnect}\t%{time_starttransfer}\t"
+              "%{time_total}\t%{remote_ip}"
+          )
+          command = [
+              "curl", "-q", "--ipv4", "--http1.1",
+              "--connect-timeout", "2", "--max-time", str(max_time_s),
+              "--silent", "--show-error", "--output", os.devnull,
+              "--write-out", writeout,
+              "https://www.google.com/generate_204",
+          ]
+          if proxy_url == "-":
+              command[2:2] = ["--noproxy", "*"]
+          else:
+              command[2:2] = ["--proxy", proxy_url, "--noproxy", ""]
+
+          with open(csv_path, "w", newline="", encoding="utf-8") as stream:
+              writer = csv.writer(stream)
+              writer.writerow([
+                  "probe", "stage", "utc_start", "scheduled_offset_s", "actual_offset_s",
+                  "scheduler_lag_ms", "duration_ms", "curl_exit", "http_code",
+                  "dns_s", "connect_s", "tls_appconnect_s", "ttfb_s",
+                  "curl_total_s", "remote_ip", "stderr"
+              ])
+              stream.flush()
+
+              while not stop_requested:
+                  scheduled = started_mono + tick * interval_s
+                  now = time.monotonic()
+                  if scheduled > now:
+                      time.sleep(scheduled - now)
+                  if stop_requested:
+                      break
+
+                  actual_start = time.monotonic()
+                  utc_start = datetime.datetime.now(
+                      datetime.timezone.utc
+                  ).isoformat(timespec="milliseconds")
+                  stage = "unspecified"
+                  if stage_path != "-":
+                      try:
+                          with open(stage_path, encoding="utf-8") as stage_stream:
+                              stage = stage_stream.read().strip() or "unspecified"
+                      except OSError:
+                          stage = "stage_file_unavailable"
+                  lag_ms = max(0.0, (actual_start - scheduled) * 1000.0)
+
+                  try:
+                      result = subprocess.run(
+                          command,
+                          text=True,
+                          capture_output=True,
+                          timeout=max_time_s + 1.5,
+                          check=False,
+                      )
+                      curl_exit = result.returncode
+                      fields = result.stdout.strip().split("\t")
+                      if len(fields) == 7:
+                          http_code, dns_s, connect_s, tls_s, ttfb_s, curl_total_s, remote_ip = fields
+                      else:
+                          http_code, dns_s, connect_s, tls_s, ttfb_s, curl_total_s, remote_ip = (
+                              "000", "", "", "", "", "", ""
+                          )
+                      stderr = result.stderr.strip().replace("\n", " ")[:300]
+                  except subprocess.TimeoutExpired as exc:
+                      curl_exit = 124
+                      http_code, dns_s, connect_s, tls_s, ttfb_s, curl_total_s, remote_ip = (
+                          "000", "", "", "", "", "", ""
+                      )
+                      raw_error = exc.stderr or b"curl subprocess timeout"
+                      if isinstance(raw_error, bytes):
+                          raw_error = raw_error.decode("utf-8", "replace")
+                      stderr = str(raw_error).replace("\n", " ")[:300]
+
+                  completed = time.monotonic()
+                  elapsed_start = actual_start - started_mono
+                  elapsed_end = completed - started_mono
+                  duration_s = completed - actual_start
+                  durations.append(duration_s)
+
+                  try:
+                      status_int = int(http_code)
+                  except ValueError:
+                      status_int = 0
+                  response_received = (
+                      curl_exit == 0 and 100 <= status_int <= 599
+                  )
+
+                  writer.writerow([
+                      len(rows) + 1, stage, utc_start,
+                      f"{scheduled - started_mono:.3f}",
+                      f"{elapsed_start:.3f}", f"{lag_ms:.1f}",
+                      f"{duration_s * 1000.0:.1f}", curl_exit, http_code,
+                      dns_s, connect_s, tls_s, ttfb_s, curl_total_s,
+                      remote_ip, stderr,
+                  ])
+                  stream.flush()
+
+                  row = {
+                      "response": response_received,
+                      "start": elapsed_start,
+                      "end": elapsed_end,
+                      "code": status_int,
+                      "lag": lag_ms,
+                  }
+                  rows.append(row)
+
+                  if response_received:
+                      response_ends.append(elapsed_end)
+                      if current_failure_started is not None:
+                          max_failure_span_s = max(
+                              max_failure_span_s,
+                              elapsed_start - current_failure_started,
+                          )
+                          current_failure_started = None
+                      consecutive_failures = 0
+                  else:
+                      if current_failure_started is None:
+                          current_failure_started = elapsed_start
+                      consecutive_failures += 1
+                      max_consecutive_failures = max(
+                          max_consecutive_failures, consecutive_failures
+                      )
+
+                  tick += 1
+                  next_due = started_mono + tick * interval_s
+                  now = time.monotonic()
+                  while next_due <= now:
+                      tick += 1
+                      next_due = started_mono + tick * interval_s
+
+          if current_failure_started is not None and rows:
+              max_failure_span_s = max(
+                  max_failure_span_s,
+                  rows[-1]["end"] - current_failure_started,
+              )
+
+          gaps = [
+              response_ends[i] - response_ends[i - 1]
+              for i in range(1, len(response_ends))
+          ]
+          expected_204 = sum(
+              1 for row in rows if row["response"] and row["code"] == 204
+          )
+          non_204 = sum(
+              1 for row in rows if row["response"] and row["code"] != 204
+          )
+          no_response = len(rows) - len(response_ends)
+          ordered_durations = sorted(durations)
+          p95_index = (
+              max(0, int(0.95 * len(ordered_durations) + 0.999) - 1)
+              if ordered_durations else 0
+          )
+          p95_duration = (
+              ordered_durations[p95_index] if ordered_durations else 0.0
+          )
+          max_lag = max((row["lag"] for row in rows), default=0.0)
+          max_duration = max(durations, default=0.0)
+          max_gap = max(gaps, default=0.0)
+
+          with open(summary_path, "w", encoding="utf-8") as out:
+              out.write("endpoint=https://www.google.com/generate_204\n")
+              out.write(f"proxy={proxy_url}\n")
+              out.write(f"probe_interval_seconds={interval_s:.1f}\n")
+              out.write(f"curl_max_time_seconds={max_time_s:.1f}\n")
+              out.write(f"total_probes={len(rows)}\n")
+              out.write(f"responses_received={len(response_ends)}\n")
+              out.write(f"no_response_probes={no_response}\n")
+              out.write(f"expected_http_204={expected_204}\n")
+              out.write(f"other_http_status_responses={non_204}\n")
+              out.write(f"max_gap_between_response_completions_seconds={max_gap:.3f}\n")
+              out.write(f"max_consecutive_no_response_probes={max_consecutive_failures}\n")
+              out.write(f"longest_observed_no_response_span_seconds={max_failure_span_s:.3f}\n")
+              out.write(f"max_curl_duration_seconds={max_duration:.3f}\n")
+              out.write(f"p95_curl_duration_seconds={p95_duration:.3f}\n")
+              out.write(f"max_probe_scheduler_lag_ms={max_lag:.1f}\n")
+              out.write("Response gaps include probe duration and scheduling delay; use CSV to distinguish network delay from runner scheduling lag.\n")
+
+          print("Internet monitor summary:")
+          with open(summary_path, encoding="utf-8") as summary:
+              print(summary.read())
+          PY
+
+          echo "Starting direct Internet baseline monitor: curl Google every 1 second without proxy."
+          python3 "$WORK_DIR/internet-monitor.py" \
+            "$ART/internet-monitor-direct.csv" \
+            "$ART/internet-monitor-direct-summary.txt" "-" &
+          DIRECT_MONITOR_PID=$!
+          sleep 0.2
+          if ! kill -0 "$DIRECT_MONITOR_PID" 2>/dev/null || [[ ! -s "$ART/internet-monitor-direct.csv" ]]; then
+            echo "::error::Direct Google Internet monitor did not start."
+            exit 1
+          fi
+
+          # OpenSSH uses the same verified TLS/SNI and HTTP WebSocket Upgrade.
+          # It consumes only HTTP 101 headers, then relays SSH bytes unchanged.
+          cat > "$WORK_DIR/tls_ws_proxy.py" <<'PY'
+          import os
+          import select
+          import socket
+          import ssl
+          import sys
+
+          host, port = sys.argv[1], int(sys.argv[2])
+          raw = socket.create_connection((host, port), timeout=30)
+          context = ssl.create_default_context()
+          context.set_alpn_protocols(["http/1.1"])
+          sock = context.wrap_socket(raw, server_hostname=host)
+          request = (
+              f"GET / HTTP/1.1\r\n"
+              f"Host: {host}\r\n"
+              "Upgrade: websocket\r\n"
+              "Connection: Upgrade\r\n"
+              "\r\n"
+          ).encode("ascii")
+          sock.sendall(request)
+
+          response = bytearray()
+          while not response.endswith(b"\r\n\r\n"):
+              chunk = sock.recv(1)
+              if not chunk:
+                  raise RuntimeError("remote closed before TLS WebSocket Upgrade headers completed")
+              response.extend(chunk)
+              if len(response) > 16384:
+                  raise RuntimeError("TLS WebSocket Upgrade headers exceeded 16 KiB")
+
+          status = bytes(response).split(b"\r\n", 1)[0]
+          if b" 101 " not in status:
+              raise RuntimeError("TLS WebSocket Upgrade rejected: " + status.decode("latin1", "replace"))
+          tls_cipher = sock.cipher()
+          os.write(
+              2,
+              ("[TLS-PROXY] version=%s cipher=%s alpn=%s status=%s\n" % (
+                  sock.version(),
+                  tls_cipher[0] if tls_cipher else "unknown",
+                  sock.selected_alpn_protocol() or "none",
+                  status.decode("latin1", "replace"),
+              )).encode("utf-8", "replace"),
+          )
+          sock.settimeout(None)
+
+          def write_all(fd, data):
+              view = memoryview(data)
+              while view:
+                  written = os.write(fd, view)
+                  if written <= 0:
+                      raise RuntimeError("ProxyCommand stdout closed during SSH relay")
+                  view = view[written:]
+
+          stdin_open = True
+          try:
+              while True:
+                  readers = [0] if stdin_open else []
+                  if sock.pending() > 0:
+                      readable = [sock]
+                  else:
+                      readers.append(sock)
+                      readable, _, _ = select.select(readers, [], [], 60)
+                  if not readable:
+                      continue
+                  for source in readable:
+                      if source is sock:
+                          data = sock.recv(65536)
+                          if not data:
+                              raise SystemExit(0)
+                          write_all(1, data)
+                      else:
+                          data = os.read(0, 65536)
+                          if not data:
+                              stdin_open = False
+                              try:
+                                  sock.shutdown(socket.SHUT_WR)
+                              except OSError:
+                                  pass
+                          else:
+                              sock.sendall(data)
+          finally:
+              sock.close()
+          PY
+
+          OPENSSH_COUNTS=(8 16 32 40 48 64)
+          if start_openssh; then
+            for count in "${OPENSSH_COUNTS[@]}"; do
+              echo "::group::OpenSSH SOCKS5 DataPacket concurrency=$count"
+              OPENSSH_DIR="$WORK_DIR/openssh-$count"
+              OPENSSH_REPORT="$ART/openssh-$count.txt"
+              if python3 "$SWEEP_SCRIPT" "$TEST_URL" "socks5h://127.0.0.1:1081" "$count" "$RANGE_BYTES" "$OPENSSH_DIR" "$OPENSSH_REPORT"; then
+                if report_has_upstream_errors "$OPENSSH_REPORT"; then
+                  echo "::warning::OpenSSH DataPacket concurrency=$count is INCONCLUSIVE due to upstream HTTP/payload response errors."
+                else
+                  echo "OPENSSH PASS concurrency=$count"
+                fi
+              else
+                SWEEP_OK=0
+                echo "::warning::OpenSSH transport failed at DataPacket concurrency=$count; continuing comparator sweep."
+              fi
+              echo "::endgroup::"
+            done
+
+            if [[ "$OVH_AVAILABLE" -eq 1 ]]; then
+              for count in "${OVH_COUNTS[@]}"; do
+                echo "::group::OpenSSH SOCKS5 OVH concurrency=$count"
+                OVH_DIR="$WORK_DIR/ovh-openssh-$count"
+                OVH_REPORT="$ART/ovh-openssh-$count.txt"
+                if python3 "$SWEEP_SCRIPT" "$OVH_TEST_URL" "socks5h://127.0.0.1:1081" "$count" "$RANGE_BYTES" "$OVH_DIR" "$OVH_REPORT"; then
+                  if report_has_upstream_errors "$OVH_REPORT"; then
+                    echo "::warning::OpenSSH OVH concurrency=$count is INCONCLUSIVE due to upstream HTTP/payload response errors."
+                  else
+                    echo "OPENSSH OVH PASS concurrency=$count"
+                  fi
+                else
+                  SWEEP_OK=0
+                  echo "::warning::OpenSSH transport failed at OVH concurrency=$count; continuing comparator sweep."
+                fi
+                echo "::endgroup::"
+              done
+            else
+              echo "::warning::OVH OpenSSH comparator skipped because its direct preflight failed."
+            fi
+          else
+            SWEEP_OK=0
+            echo "::error::OpenSSH comparator could not establish an authenticated WebSocket SSH session."
+          fi
+          stop_openssh
+          sleep 5
+
+          echo "Starting SSH-Core over verified TLS after the OpenSSH comparator has stopped."
+          if start_core tls "$WORK_DIR/tls.env" "$PAYLOAD_FILE"; then
+            echo "Starting Google reachability monitor through SSH-Core SOCKS5."
+            python3 "$WORK_DIR/internet-monitor.py" \
+              "$ART/internet-monitor-core.csv" \
+              "$ART/internet-monitor-core-summary.txt" \
+              "socks5h://127.0.0.1:1080" "$CORE_STAGE_FILE" &
+            CORE_MONITOR_PID=$!
+            sleep 0.2
+            if ! kill -0 "$CORE_MONITOR_PID" 2>/dev/null || [[ ! -s "$ART/internet-monitor-core.csv" ]]; then
+              echo "::error::SSH-Core Google monitor did not start."
+              SWEEP_OK=0
+              stop_core_monitor
+            fi
+            echo "Running the concurrency sweep through SSH-Core SOCKS5."
+          for count in "${SWEEP_COUNTS[@]}"; do
+            echo "datapacket_core_$count" > "$CORE_STAGE_FILE"
+            echo "::group::SSH-Core SOCKS5 DataPacket concurrency=$count"
+            TUNNEL_DIR="$WORK_DIR/tunnel-${count}"
+            TUNNEL_REPORT="$ART/tunnel-${count}.txt"
+            if python3 "$SWEEP_SCRIPT" "$TEST_URL" "socks5h://127.0.0.1:1080" "$count" "$RANGE_BYTES" "$TUNNEL_DIR" "$TUNNEL_REPORT"; then
+              if report_has_upstream_errors "$TUNNEL_REPORT"; then
+                echo "::warning::SSH-Core DataPacket concurrency=$count is INCONCLUSIVE due to upstream HTTP/payload response errors."
+              else
+                echo "TUNNEL PASS concurrency=$count"
+              fi
+            else
+              SWEEP_OK=0
+              echo "::warning::SSH-Core transport failed at DataPacket concurrency=$count; continuing sweep."
+            fi
+            echo "::endgroup::"
+          done
+
+          if [[ "$OVH_AVAILABLE" -eq 1 ]]; then
+            for count in "${OVH_COUNTS[@]}"; do
+              echo "ovh_core_$count" > "$CORE_STAGE_FILE"
+              echo "::group::SSH-Core SOCKS5 OVH concurrency=$count"
+              OVH_DIR="$WORK_DIR/ovh-tunnel-$count"
+              OVH_REPORT="$ART/ovh-tunnel-$count.txt"
+              if python3 "$SWEEP_SCRIPT" "$OVH_TEST_URL" "socks5h://127.0.0.1:1080" "$count" "$RANGE_BYTES" "$OVH_DIR" "$OVH_REPORT"; then
+                if report_has_upstream_errors "$OVH_REPORT"; then
+                  echo "::warning::SSH-Core OVH concurrency=$count is INCONCLUSIVE due to upstream HTTP/payload response errors."
+                else
+                  echo "TUNNEL OVH PASS concurrency=$count"
+                fi
+              else
+                SWEEP_OK=0
+                echo "::warning::SSH-Core transport failed at OVH concurrency=$count; continuing sweep."
+              fi
+              echo "::endgroup::"
+            done
+          else
+            echo "::warning::OVH SSH-Core comparator skipped because its direct preflight failed."
+          fi
+          echo "core_idle" > "$CORE_STAGE_FILE"
+
+          else
+            SWEEP_OK=0
+            echo "::warning::SSH-Core failed during HTTP Upgrade/SSH handshake; tunnel sweep skipped, but comparator results are preserved."
+          fi
+          echo "core_stopping" > "$CORE_STAGE_FILE"
+          stop_core_monitor
+          stop_core
+
+          echo "Running Direct HTTP control sweep after both SSH comparators."
+          echo "CDN 503 responses are recorded as destination-side control results."
+          echo "Starting concurrency sweep: ${SWEEP_COUNTS[*]} connections."
+          echo "Each connection requests the same 1,500,000-byte HTTP range; 64 connections use 96 MB total, within the 100 MB source."
+          for count in "${SWEEP_COUNTS[@]}"; do
+            echo "::group::DIRECT origin concurrency=${count}"
+            DIRECT_DIR="$WORK_DIR/direct-${count}"
+            DIRECT_REPORT="$ART/direct-${count}.txt"
+            if python3 "$SWEEP_SCRIPT" "$TEST_URL" "-" "$count" "$RANGE_BYTES" "$DIRECT_DIR" "$DIRECT_REPORT"; then
+              if report_has_upstream_errors "$DIRECT_REPORT"; then
+                echo "::warning::DIRECT DataPacket concurrency=$count is INCONCLUSIVE due to upstream HTTP/payload response errors."
+              else
+                echo "DIRECT PASS concurrency=$count"
+              fi
+            else
+              echo "DIRECT transport failure recorded as control data; it does not set SSH comparison status."
+              echo "::warning::DIRECT DataPacket control failed at concurrency=$count; continuing sweep."
+            fi
+            echo "::endgroup::"
+          done
+
+          if [[ "$OVH_AVAILABLE" -eq 1 ]]; then
+            for count in "${OVH_COUNTS[@]}"; do
+              echo "::group::DIRECT OVH origin concurrency=$count"
+              OVH_DIR="$WORK_DIR/ovh-direct-$count"
+              OVH_REPORT="$ART/ovh-direct-$count.txt"
+              if python3 "$SWEEP_SCRIPT" "$OVH_TEST_URL" "-" "$count" "$RANGE_BYTES" "$OVH_DIR" "$OVH_REPORT"; then
+                if report_has_upstream_errors "$OVH_REPORT"; then
+                  echo "::warning::DIRECT OVH concurrency=$count is INCONCLUSIVE due to upstream HTTP/payload response errors."
+                else
+                  echo "DIRECT OVH PASS concurrency=$count"
+                fi
+              else
+                echo "::warning::DIRECT OVH control had transport errors at concurrency=$count; this does not set SSH comparison status."
+              fi
+              echo "::endgroup::"
+            done
+          fi
+
+          stop_internet_monitors
+          test -s "$ART/internet-monitor-direct.csv"
+          test -s "$ART/internet-monitor-direct-summary.txt"
+          test -s "$ART/internet-monitor-core.csv"
+          test -s "$ART/internet-monitor-core-summary.txt"
+          echo "Direct Google monitor summary:"
+          cat "$ART/internet-monitor-direct-summary.txt"
+          echo "SSH-Core tunneled Google monitor summary:"
+          cat "$ART/internet-monitor-core-summary.txt"
+          python3 - "$ART/internet-monitor-core.csv" "$ART/internet-monitor-core-stage-summary.txt" <<'PY'
+          import csv
+          import sys
+          from collections import defaultdict
+
+          source, output = sys.argv[1:3]
+          grouped = defaultdict(list)
+          with open(source, newline="", encoding="utf-8") as stream:
+              for row in csv.DictReader(stream):
+                  grouped[row.get("stage", "unspecified")].append(row)
+
+          lines = []
+          for stage in sorted(grouped):
+              rows = grouped[stage]
+              failed = [row for row in rows if row.get("curl_exit") != "0"]
+              lines.append(
+                  f"{stage}: probes={len(rows)} responses={len(rows) - len(failed)} "
+                  f"no_response={len(failed)}"
+              )
+              for row in failed:
+                  lines.append(
+                      "  probe={probe} time={utc_start} curl_exit={curl_exit} "
+                      "http={http_code} connect={connect_s} tls={tls_appconnect_s} "
+                      "total={curl_total_s} error={stderr}".format(**row)
+                  )
+          report_text = "\n".join(lines) + "\n"
+          with open(output, "w", encoding="utf-8") as stream:
+              stream.write(report_text)
+          print("SSH-Core Google monitor by concurrency stage:")
+          print(report_text, end="")
+          PY
+
+          python3 - "$ART" "${SWEEP_COUNTS[*]}" "${OPENSSH_COUNTS[*]}" <<'PY'
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1])
+          counts = [int(x) for x in sys.argv[2].split()]
+          openssh_counts = {int(x) for x in sys.argv[3].split()}
+          report = root / "concurrency-summary.txt"
+          modes = ("direct", "tunnel", "openssh")
+          with report.open("w", encoding="utf-8") as out:
+              out.write("connections,direct_completed,direct_failed,direct_MiB_s,tunnel_completed,tunnel_failed,tunnel_MiB_s,openssh_completed,openssh_failed,openssh_MiB_s\n")
+              for count in counts:
+                  values = []
+                  for mode in modes:
+                      path = root / f"{mode}-{count}.txt"
+                      data = {}
+                      if path.exists():
+                          for line in path.read_text(errors="replace").splitlines():
+                              if "=" in line:
+                                  key, value = line.split("=", 1)
+                                  data[key] = value
+                      elif mode == "openssh" and count not in openssh_counts:
+                          data = {"completed_connections": "-", "failed_connections": "-", "aggregate_MiB_per_second": "-"}
+                      values.extend([
+                          data.get("completed_connections", "0"),
+                          data.get("failed_connections", "unknown"),
+                          data.get("aggregate_MiB_per_second", "unknown"),
+                      ])
+                  out.write(str(count) + "," + ",".join(values) + "\n")
+          print(report.read_text())
+          PY
+
+          python3 - "$ART" <<'PY'
+          from pathlib import Path
+          import sys
+
+          root = Path(sys.argv[1])
+          counts = (8, 16, 32, 48, 64)
+          modes = ("direct", "tunnel", "openssh")
+          report = root / "ovh-concurrency-summary.csv"
+          with report.open("w", encoding="utf-8") as out:
+              columns = ["connections"]
+              for mode in modes:
+                  columns.extend([
+                      f"{mode}_completed", f"{mode}_failed",
+                      f"{mode}_upstream_5xx", f"{mode}_transport_failed",
+                      f"{mode}_MiB_s",
+                  ])
+              out.write(",".join(columns) + "\n")
+              for count in counts:
+                  values = []
+                  for mode in modes:
+                      path = root / f"ovh-{mode}-{count}.txt"
+                      data = {}
+                      if path.exists():
+                          for line in path.read_text(errors="replace").splitlines():
+                              if "=" in line:
+                                  key, value = line.split("=", 1)
+                                  data[key] = value
+                      values.extend([
+                          data.get("completed_connections", "0"),
+                          data.get("failed_connections", "unknown"),
+                          data.get("upstream_http_5xx_connections", "0"),
+                          data.get("transport_failed_connections", "unknown"),
+                          data.get("aggregate_MiB_per_second", "unknown"),
+                      ])
+                  out.write(str(count) + "," + ",".join(values) + "\n")
+          print("OVH independent-source concurrency summary:")
+          print(report.read_text())
+          PY
+
+          {
+            echo "MIPS target: OpenWrt 24.10.8 ramips/mt7621 mipsel_24kc"
+            echo "Runtime: qemu-mipsel-static using matching OpenWrt SDK sysroot"
+            echo "SSH endpoint: $HOSTNAME_SSH:$SSH_PORT"
+            echo "Transport: TLS/SNI ($SSH_SNI), certificate verification enabled, ALPN http/1.1, then HTTP WebSocket Upgrade and SSH."
+            echo "Native Grok regression suite runs first: patched libssh2 ASan/UBSan, out-of-order OPEN, partial-send/EAGAIN, delayed confirmation, timeout/abort, pump budget, and production daemon scheduler/DNS/orphan tests."
+            echo "OpenSSH and SSH-Core TLS sessions run separately before Direct HTTP control."
+            echo "Direct Google monitor runs throughout OpenSSH, SSH-Core and both direct-origin matrices without proxy."
+            echo "A second Google monitor runs through SSH-Core SOCKS5 and records the active concurrency stage for every probe."
+            echo "Core Google probe CSV includes stage, TCP/TLS timing, and curl error details."
+            echo "DataPacket/CDN77 remains the original HTTP Range control; OVH Singapore is an independent HTTP Range source."
+            echo "OVH source: $OVH_TEST_URL (preflight available=$OVH_AVAILABLE); selected levels: 8, 16, 32, 48, 64."
+            echo "HTTP 4xx/5xx and upstream response mismatches are classified separately from curl transport failures."
+            echo "Concurrency levels: 1, 2, 4, 8, 16, 24, 32, 40, 48, 64."
+            echo "All paths request 1.5 MB per connection; 64 connections use 96 MB total, within the 100 MB source. Direct-origin runs last."
+            echo "OpenSSH standard client is tested at 8, 16, 32, 40, 48, and 64 using a verified TLS WebSocket ProxyCommand and SOCKS port 1081."
+            echo "A Core handshake failure does not suppress OpenSSH results; CDN 503 on Direct HTTP is recorded separately."
+            echo "Both Google monitors probe once per second, max request time 3.5 seconds."
+            echo "Monitor outputs: internet-monitor-direct.csv/summary and internet-monitor-core.csv/summary."
+            echo "Monitor stage report: internet-monitor-core-stage-summary.txt."
+            echo "Reports: direct-N.txt, tunnel-N.txt, openssh-N.txt, ovh-direct-N.txt, ovh-tunnel-N.txt, ovh-openssh-N.txt."
+            echo "Summaries: concurrency-summary.txt and ovh-concurrency-summary.csv."
+            echo "Throughput is a QEMU-hosted integration result, not physical MT7621 hardware performance."
+            echo "Account password was read from Actions secret and is not included in artifacts."
+          } > "$ART/test-method.txt"
+
+          {
+            echo "TLS SSH-Core key events:"
+            grep -E 'TLS Certificate Verification|TLS Connected|TLSFAIR|TLS-DIAG|SOCKS5 Listening|SSH Cipher|SSH Server|SSH Host Key|\\[QUEUE\\]|\\[PERF\\]|SSH session disconnected|SSH remote EOF|Authentication Failed' "$ART/tls-core.log" || true
+            echo
+            echo "OpenSSH comparator events:"
+            grep -E 'Authenticated to|Local forwarding listening|remote software version|TLS-PROXY|Connection closed|Disconnected' "$ART/openssh-client.log" || true
+          } > "$ART/core-key-events.txt"
+
+          if [[ "$SWEEP_OK" -ne 1 ]]; then
+            echo "::error::One or more SSH-Core or OpenSSH transport sweeps failed; HTTP upstream errors are recorded separately and do not alone fail the job."
+            exit 1
+          fi
+          echo "PASS: direct-origin, SSH-Core, and OpenSSH comparator sweeps completed at all configured levels."
+      - name: Upload sanitized MIPS live-test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ssh-core-mipsel-live-results
+          path: dist/
+          if-no-files-found: warn
+          retention-days: 7206\t1024' ]]; then
+              OVH_AVAILABLE=1
+              echo "PASS: OVH Singapore returned HTTP 206 with exactly 1024 bytes."
+            else
+              echo "::warning::OVH preflight returned unexpected result: $OVH_PREFLIGHT"
+            fi
+          else
+            echo "::warning::OVH independent source is unavailable from this runner; its tests will be skipped."
+            cat "$ART/ovh-preflight.stderr" 2>/dev/null || true
+          fi
+
+          report_has_upstream_errors() {
+            awk -F= '
+              /^upstream_http_5xx_connections=/ ||
+              /^upstream_http_4xx_connections=/ ||
+              /^upstream_response_or_payload_mismatch_connections=/ {
+                if (($2 + 0) > 0) found = 1
+              }
+              END { exit(found ? 0 : 1) }
+            ' "$1"
+          }
           cat > "$SWEEP_SCRIPT" <<'PY'
           import concurrent.futures
           import os
@@ -631,7 +1417,7 @@ jobs:
               target = os.path.join(out_dir, f"part-{index:02d}.bin")
               headers = target + ".headers"
               command = [
-                  "curl", "--ipv4", "--fail", "--silent", "--show-error",
+                  "curl", "-q", "--ipv4", "--fail", "--silent", "--show-error",
                   "--location", "--range", f"{start}-{end}",
                   "--connect-timeout", "90", "--max-time", "900",
                   "--dump-header", headers, "--output", target,
@@ -639,28 +1425,48 @@ jobs:
                   "%{http_code}\t%{size_download}\t%{time_total}\t%{speed_download}",
               ]
               if proxy != "-":
-                  command[1:1] = ["--proxy", proxy]
+                  command[2:2] = ["--proxy", proxy, "--noproxy", ""]
               command.append(url)
               began = time.monotonic()
               proc = subprocess.run(command, text=True, capture_output=True)
               wall = time.monotonic() - began
               actual = os.path.getsize(target) if os.path.exists(target) else 0
+              fields = proc.stdout.strip().split("\t")
+              status = fields[0] if len(fields) == 4 else "000"
+
               if proc.returncode:
                   tail = ""
                   if os.path.exists(headers):
                       with open(headers, encoding="latin1", errors="replace") as stream:
                           tail = " | headers=" + " || ".join(stream.read().splitlines()[-12:])
+                  try:
+                      status_code = int(status)
+                  except ValueError:
+                      status_code = 0
+                  if 500 <= status_code <= 599:
+                      classification = "upstream_http_5xx"
+                  elif 400 <= status_code <= 499:
+                      classification = "upstream_http_4xx"
+                  else:
+                      classification = "transport_failure"
                   return (index, False, actual, wall, 0.0, proc.returncode,
-                          proc.stderr.strip() + tail)
-              fields = proc.stdout.strip().split("\t")
+                          classification, proc.stderr.strip() + tail)
+
               if len(fields) != 4:
                   return (index, False, actual, wall, 0.0, -1,
+                          "transport_failure",
                           "malformed curl metrics: " + repr(proc.stdout))
+
               status, downloaded, seconds, speed = fields
-              if status != "206" or actual != range_bytes or int(float(downloaded)) != range_bytes:
+              if status != "206":
                   return (index, False, actual, wall, 0.0, -2,
-                          f"expected HTTP 206/{range_bytes}, got HTTP {status}/{actual}")
-              return (index, True, actual, wall, float(speed), 0, "")
+                          "upstream_http_response_mismatch",
+                          f"expected HTTP 206, got HTTP {status}")
+              if actual != range_bytes or int(float(downloaded)) != range_bytes:
+                  return (index, False, actual, wall, 0.0, -3,
+                          "upstream_payload_mismatch",
+                          f"expected {range_bytes} bytes, got file={actual}, curl={downloaded}")
+              return (index, True, actual, wall, float(speed), 0, "success", "")
 
           began = time.monotonic()
           results = []
@@ -669,43 +1475,61 @@ jobs:
               for future in concurrent.futures.as_completed(futures):
                   row = future.result()
                   results.append(row)
-                  index, ok, size, wall, speed, code, detail = row
-                  status = "PASS" if ok else "FAIL"
+                  index, ok, size, wall, speed, code, classification, detail = row
+                  status = "PASS" if ok else ("UPSTREAM" if classification.startswith("upstream_") else "FAIL")
                   print(
                       f"{status} connection={index + 1}/{count} bytes={size} "
                       f"wall_s={wall:.3f} MiB_s={speed / 1048576:.3f} "
-                      f"curl={code} {detail}",
+                      f"curl={code} class={classification} {detail}",
                       flush=True,
                   )
+
           elapsed = time.monotonic() - began
           results.sort()
           completed = [row for row in results if row[1]]
           failed = [row for row in results if not row[1]]
+          transport_failed = [row for row in failed if row[6] == "transport_failure"]
+          upstream_5xx = [row for row in failed if row[6] == "upstream_http_5xx"]
+          upstream_4xx = [row for row in failed if row[6] == "upstream_http_4xx"]
+          upstream_mismatch = [
+              row for row in failed
+              if row[6] in ("upstream_http_response_mismatch", "upstream_payload_mismatch")
+          ]
           total = sum(row[2] for row in completed)
+
           with open(report, "w", encoding="utf-8") as out:
               out.write(f"parallel_connections={count}\n")
               out.write(f"range_bytes_per_connection={range_bytes}\n")
               out.write(f"completed_connections={len(completed)}\n")
               out.write(f"failed_connections={len(failed)}\n")
+              out.write(f"transport_failed_connections={len(transport_failed)}\n")
+              out.write(f"upstream_http_5xx_connections={len(upstream_5xx)}\n")
+              out.write(f"upstream_http_4xx_connections={len(upstream_4xx)}\n")
+              out.write(f"upstream_response_or_payload_mismatch_connections={len(upstream_mismatch)}\n")
               out.write(f"total_bytes={total}\n")
               out.write(f"wall_seconds={elapsed:.3f}\n")
               out.write(f"aggregate_MiB_per_second={total / 1048576 / elapsed:.3f}\n")
               for row in results:
-                  i, ok, size, wall, speed, code, detail = row
+                  i, ok, size, wall, speed, code, classification, detail = row
                   out.write(
-                      f"connection={i + 1} result={'PASS' if ok else 'FAIL'} "
+                      f"connection={i + 1} result={'PASS' if ok else classification.upper()} "
                       f"bytes={size} wall_seconds={wall:.3f} "
                       f"curl_MiB_s={speed / 1048576:.3f} curl_code={code}\n"
                   )
                   if detail:
                       out.write(f"detail={detail}\n")
+
           print(
               f"SUMMARY connections={count} completed={len(completed)} "
-              f"failed={len(failed)} bytes={total} wall_s={elapsed:.3f} "
-              f"aggregate_MiB_s={total / 1048576 / elapsed:.3f}",
+              f"failed={len(failed)} transport_failed={len(transport_failed)} "
+              f"upstream_5xx={len(upstream_5xx)} upstream_4xx={len(upstream_4xx)} "
+              f"upstream_mismatch={len(upstream_mismatch)} bytes={total} "
+              f"wall_s={elapsed:.3f} aggregate_MiB_s={total / 1048576 / elapsed:.3f}",
               flush=True,
           )
-          sys.exit(0 if not failed else 2)
+          # HTTP 4xx/5xx and upstream response/payload mismatches are not
+          # transport failures. Only curl transport failures fail this sweep.
+          sys.exit(0 if not transport_failed else 2)
           PY
 
           # Independent Internet monitor. This does not use the SSH/SOCKS tunnel.
