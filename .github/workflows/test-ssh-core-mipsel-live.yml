@@ -360,6 +360,69 @@ jobs:
             done
           }
 
+          echo "Running independent TCP/WebSocket-to-SSH banner probe (no credentials)."
+          python3 - "$HOSTNAME_SSH" <<'PY'
+          import socket
+          import sys
+          import time
+
+          host = sys.argv[1]
+          request = (
+              b"GET / HTTP/1.1\r\n"
+              + b"Host: " + host.encode("ascii") + b"\r\n"
+              + b"Upgrade: websocket\r\n\r\n"
+          )
+          received = bytearray()
+          try:
+              with socket.create_connection((host, 80), timeout=10) as sock:
+                  sock.settimeout(10)
+                  sock.sendall(request)
+                  deadline = time.monotonic() + 10
+                  while b"\r\n\r\n" not in received and time.monotonic() < deadline:
+                      chunk = sock.recv(4096)
+                      if not chunk:
+                          break
+                      received.extend(chunk)
+                  marker = received.find(b"\r\n\r\n")
+                  if marker < 0:
+                      print("PROBE: no complete HTTP response headers")
+                      print("PROBE: received_bytes=", len(received))
+                      print("PROBE: response_prefix_hex=", bytes(received[:96]).hex())
+                  else:
+                      header = bytes(received[:marker]).decode("latin1", "replace")
+                      tail = bytes(received[marker + 4:])
+                      print("PROBE: HTTP status =", header.splitlines()[0] if header else "(empty)")
+                      print("PROBE: response_headers:")
+                      for line in header.splitlines()[1:]:
+                          if line.lower().startswith(("upgrade:", "connection:", "sec-websocket-")):
+                              print("  " + line[:180])
+                      if header.startswith("HTTP/1.1 101") or header.startswith("HTTP/1.0 101"):
+                          sock.sendall(b"SSH-2.0-OpenSSH_9.6\r\n")
+                          ssh_data = bytearray(tail)
+                          deadline = time.monotonic() + 6
+                          while b"\n" not in ssh_data and time.monotonic() < deadline:
+                              sock.settimeout(max(0.1, deadline - time.monotonic()))
+                              try:
+                                  chunk = sock.recv(4096)
+                              except socket.timeout:
+                                  break
+                              if not chunk:
+                                  break
+                              ssh_data.extend(chunk)
+                          print("PROBE: bytes_after_client_identification =", len(ssh_data))
+                          if ssh_data:
+                              first_line = bytes(ssh_data).split(b"\n", 1)[0][:160]
+                              print("PROBE: first_server_data_hex =", bytes(ssh_data[:96]).hex())
+                              if first_line.startswith(b"SSH-"):
+                                  print("PROBE: server_ssh_banner =", first_line.decode("ascii", "replace").rstrip("\r"))
+                              else:
+                                  print("PROBE: server_data_is_not_plain_ssh_banner")
+                      else:
+                          print("PROBE: upgrade was not accepted; no SSH banner test")
+          except Exception as exc:
+              print("PROBE: socket diagnostic failed:", type(exc).__name__, str(exc)[:200])
+          PY
+
           echo "Starting TCP/WebSocket account endpoint (port 80)."
           start_core tcp "$WORK_DIR/tcp.env"
           python3 - "$TEST_URL" "$WORK_DIR/tcp-ranges" "$ART/tcp-ranges.txt" 40 0 <<'PY'
