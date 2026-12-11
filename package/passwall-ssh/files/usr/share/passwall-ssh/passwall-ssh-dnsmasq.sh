@@ -182,7 +182,7 @@ recover_orphaned_dnsmasq() {
     _removed=0
     _local_listener=0
     if { netstat -ln 2>/dev/null; ss -ln 2>/dev/null; } |
-       grep -Eq '127\\.0\\.0\\.1:(5335|5353)([[:space:]]|$)'; then
+       grep -Eq '127\.0\.0\.1:(5335|5353)([[:space:]]|$)'; then
         _local_listener=1
     fi
 
