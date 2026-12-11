@@ -39,13 +39,13 @@ jobs:
           host = os.environ["HOSTNAME_SSH"]
           port = int(os.environ["SSH_PORT"])
           result_dir = Path("probe-results")
-          client_banner = b"SSH-2.0-OpenSSH_9.6\\r\\n"
+          client_banner = b"SSH-2.0-OpenSSH_9.6\r\n"
           request = (
-              f"GET / HTTP/1.1\\r\\n"
-              f"Host: {host}\\r\\n"
-              "Upgrade: websocket\\r\\n"
-              "Connection: Upgrade\\r\\n"
-              "\\r\\n"
+              f"GET / HTTP/1.1\r\n"
+              f"Host: {host}\r\n"
+              "Upgrade: websocket\r\n"
+              "Connection: Upgrade\r\n"
+              "\r\n"
           ).encode("ascii")
 
           print(f"Target: {host}:{port}")
@@ -60,7 +60,7 @@ jobs:
                   print(f"HTTP_UPGRADE_SENT bytes={len(request)}")
 
                   response = bytearray()
-                  while not response.endswith(b"\\r\\n\\r\\n"):
+                  while not response.endswith(b"\r\n\r\n"):
                       part = sock.recv(1)
                       if not part:
                           raise RuntimeError("remote closed before the HTTP response headers completed")
@@ -95,7 +95,7 @@ jobs:
                           peer_eof = True
                           break
                       received.extend(chunk)
-                      if b"\\n" in received:
+                      if b"\n" in received:
                           break
 
                   received_bytes = bytes(received)
@@ -103,7 +103,7 @@ jobs:
                   print(f"POST_UPGRADE_RX_BYTES={len(received_bytes)}")
                   print(f"POST_UPGRADE_PEER_EOF={int(peer_eof)}")
                   if received_bytes:
-                      first_line = received_bytes.split(b"\\n", 1)[0].rstrip(b"\\r")
+                      first_line = received_bytes.split(b"\n", 1)[0].rstrip(b"\\r")
                       print(f"POST_UPGRADE_FIRST_LINE={first_line.decode('ascii', errors='backslashreplace')}")
                       print(f"POST_UPGRADE_FIRST_BYTES_HEX={received_bytes[:64].hex()}")
                   else:
