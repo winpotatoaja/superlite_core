@@ -4263,9 +4263,12 @@ static void handle_client_io(int epfd, client_conn_t *c, uint32_t events) {
         c->req_len = 0;
         c->state = ST_SSH_OPENING;
         enqueue_open_client(c);
-        /* The request deadline includes time spent queued behind another
-         * direct-tcpip OPEN on this single libssh2 session. */
-        c->open_started_ms = now_ms();
+        /*
+         * The local scheduler may intentionally hold this request behind the
+         * per-target/global OPEN admission limits. Start its OPEN timer only
+         * after libssh2 has accepted an OPEN token; local admission wait is
+         * not a remote connection timeout.
+         */
         if (eof_hit) {
             c->client_eof = 1;
             c->need_send_eof = 1;
@@ -5362,6 +5365,12 @@ static int start_queued_open_clients(int epfd, LIBSSH2_SESSION *session,
             u, open_rc == LIBSSH2_ERROR_EAGAIN && c->open_request != NULL);
 
         if (c->open_request) {
+            /*
+             * This request has entered libssh2's OPEN pipeline. Only now
+             * should the soft send-turn and hard remote-confirmation deadlines
+             * begin; time spent in the daemon's FIFO admission queue is free.
+             */
+            if (c->open_started_ms == 0) c->open_started_ms = now_ms();
             dequeue_open_client(c);
             any_progress = 1;
             if (open_rc == LIBSSH2_ERROR_EAGAIN &&
