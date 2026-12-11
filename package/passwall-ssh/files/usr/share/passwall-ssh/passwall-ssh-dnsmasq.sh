@@ -180,11 +180,24 @@ recover_orphaned_dnsmasq() {
     _noresolv="$(uci -q get "$DNSMASQ_SECTION.noresolv" 2>/dev/null || true)"
     _kept=""
     _removed=0
+    _local_listener=0
+    if { netstat -ln 2>/dev/null; ss -ln 2>/dev/null; } |
+       grep -Eq '127\\.0\\.0\\.1:(5335|5353)([[:space:]]|$)'; then
+        _local_listener=1
+    fi
 
     for _server in $_servers; do
         case "$_server" in
             127.0.0.1#5335|127.0.0.1#5353)
-                _removed=1
+                if [ "$_local_listener" = "1" ]; then
+                    if [ -n "$_kept" ]; then
+                        _kept="$_kept $_server"
+                    else
+                        _kept="$_server"
+                    fi
+                else
+                    _removed=1
+                fi
                 ;;
             *)
                 if [ -n "$_kept" ]; then
@@ -215,7 +228,7 @@ recover_orphaned_dnsmasq() {
     return 0
 }
 
-restore_all() {
+restore_backups() {
     dnsmasq_configured || return 0
 
     if [ -f "$BACKUP_FILE" ]; then
@@ -238,7 +251,7 @@ restore_all() {
         return $?
     fi
 
-    recover_orphaned_dnsmasq
+    return 0
 }
 
 apply_smartdns() {
@@ -258,7 +271,7 @@ apply_smartdns() {
         if [ -f "$LEGACY_SLOWDNS_BACKUP" ] ||
            [ -f "$LEGACY_SERVERS_BACKUP" ] ||
            [ -f "$LEGACY_NORESOLV_BACKUP" ]; then
-            restore_all || return 1
+            restore_backups || return 1
         else
             recover_orphaned_dnsmasq || return 1
         fi
@@ -291,8 +304,18 @@ case "$1" in
     apply)
         apply_smartdns "$2" "$3"
         ;;
-    restore|recover)
-        restore_all
+    restore)
+        restore_backups
+        ;;
+    recover)
+        if [ -f "$BACKUP_FILE" ] ||
+           [ -f "$LEGACY_SLOWDNS_BACKUP" ] ||
+           [ -f "$LEGACY_SERVERS_BACKUP" ] ||
+           [ -f "$LEGACY_NORESOLV_BACKUP" ]; then
+            restore_backups
+        else
+            recover_orphaned_dnsmasq
+        fi
         ;;
     status)
         printf 'backup=%s\n' "$BACKUP_FILE"
