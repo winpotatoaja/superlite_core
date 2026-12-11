@@ -36,6 +36,10 @@ AddressSanitizer and UndefinedBehaviorSanitizer.
   replaces its socket callbacks with immediate EPIPE/ECONNRESET callbacks and
   frees the session without sending CHANNEL_CLOSE or waiting for the peer.
   ASan/UBSan check that the local channel state is released.
+- Session packet-pump budget: the server sends eight SSH_MSG_IGNORE
+  control packets in one burst. One call to libssh2_session_pump() must invoke
+  the IGNORE callback eight times, proving zero-return packets are counted and
+  drained instead of stopping after the first packet.
 - Session packet-pump budget: the test server sends eight SSH_MSG_IGNORE
   control packets in one burst. One call to libssh2_session_pump() must invoke
   the IGNORE callback eight times, proving zero-return packets are counted and
