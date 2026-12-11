@@ -59,8 +59,8 @@
 #define S2C_RELAY_BUF_SIZE     SSH_CORE_S2C_RELAY_BUF_SIZE
 #define SSH_CORE_C2S_WRITE_QUANTUM (16U * 1024U)
 #define SSH_CORE_S2C_SEND_QUANTUM  (32U * 1024U)
-/* Keep the 16 KiB initial window in sync with libssh2 patch 15. */
-#define S2C_SSH_WINDOW_INITIAL_SIZE 16384U
+/* Keep the 2 MiB initial window in sync with libssh2 patch 15. */
+#define S2C_SSH_WINDOW_INITIAL_SIZE (2U * 1024U * 1024U)
 #define S2C_SSH_WINDOW_BUDGET_MIN_BYTES (1024U * 1024U)
 #define S2C_SSH_WINDOW_PER_CLIENT_MIN_BYTES (24U * 1024U)
 #define S2C_SSH_READ_QUANTUM_MIN_BYTES 8192U
@@ -5304,8 +5304,16 @@ static size_t s2c_read_quantum_for_clients(void) {
     }
     if (active_relays == 0U) active_relays = 1U;
 
+    /*
+     * Each active direct-tcpip channel starts with its own 2 MiB SSH receive
+     * window. Keep the existing 1 MiB aggregate read-buffer budget on top,
+     * rather than letting the old 1 MiB total incorrectly suppress the
+     * per-channel read quantum after increasing the initial window.
+     */
+    budget += active_relays * S2C_SSH_WINDOW_INITIAL_SIZE;
     uint64_t minimum_budget =
-        active_relays * S2C_SSH_WINDOW_PER_CLIENT_MIN_BYTES;
+        active_relays * (S2C_SSH_WINDOW_INITIAL_SIZE +
+                         S2C_SSH_WINDOW_PER_CLIENT_MIN_BYTES);
     if (budget < minimum_budget) budget = minimum_budget;
 
     uint64_t per_relay = budget / active_relays;
