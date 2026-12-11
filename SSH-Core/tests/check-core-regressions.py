@@ -73,6 +73,16 @@ require("libssh2_channel_direct_tcpip_open_is_waiting_send_turn" in opening and
         opening.find("is_waiting_send_turn") <
         opening.find("libssh2_session_block_directions(session)"),
         "queued-behind OPEN EAGAIN can still become PENDING_OPEN from stale directions")
+
+opening_wait_turn = section(
+    opening,
+    "} else if (open_rc == LIBSSH2_ERROR_EAGAIN) {",
+    "} else {\\n                    if (g_opening_client == c)"
+)
+require("if (!libssh2_channel_direct_tcpip_open_is_waiting_send_turn" in opening_wait_turn and
+        "not a" not in opening_wait_turn and
+        "must not close its SOCKS socket" in opening_wait_turn,
+        "queued-behind OPEN EAGAIN can still fall through to the SOCKS failure path")
 require("libssh2_channel_direct_tcpip_open_is_waiting_send_turn" in patch23 and
         "libssh2_channel_direct_tcpip_open_is_send_owner" in patch23 and
         "libssh2_channel_direct_tcpip_open_cancel_queued" in patch23,
