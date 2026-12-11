@@ -210,8 +210,27 @@ jobs:
           readelf -h "$BIN" | grep -F 'MIPS'
           readelf -d "$BIN" | grep -F '/usr/lib/passwall-ssh'
 
-          mkdir -p "$STAGING/usr/lib/passwall-ssh"
+          # OpenWrt SDK target staging omits the C runtime interpreter.
+          # Merge the matching MIPS toolchain runtime into the QEMU sysroot.
+          TOOLCHAIN_STAGING="$(find sdk/staging_dir -maxdepth 1 -type d -name 'toolchain-*' -print -quit)"
+          test -n "$TOOLCHAIN_STAGING"
+          LOADER_PATH="$(find "$TOOLCHAIN_STAGING" -name 'ld-musl-mipsel-sf.so.1' -print -quit)"
+          if [[ -z "$LOADER_PATH" ]]; then
+            echo "::error::MIPS musl loader not found in the matching OpenWrt toolchain."
+            find "$TOOLCHAIN_STAGING" -maxdepth 4 -type f -name 'ld-musl*' -print || true
+            exit 1
+          fi
+
+          mkdir -p "$STAGING/lib" "$STAGING/usr/lib/passwall-ssh"
+          cp -a "$(dirname "$LOADER_PATH")/." "$STAGING/lib/"
+          if [[ -d "$TOOLCHAIN_STAGING/usr/lib" ]]; then
+            cp -an "$TOOLCHAIN_STAGING/usr/lib/." "$STAGING/usr/lib/"
+          fi
           cp -a "$ROOT/usr/lib/passwall-ssh/." "$STAGING/usr/lib/passwall-ssh/"
+
+          test -e "$STAGING/lib/ld-musl-mipsel-sf.so.1"
+          echo "MIPS interpreter: $STAGING/lib/ld-musl-mipsel-sf.so.1"
+          readelf -d "$BIN" | grep 'NEEDED'
           qemu-mipsel-static -L "$STAGING" "$BIN" --help | tee dist/QEMU-HELP.txt
           grep -F -- '-payload-file FILE' dist/QEMU-HELP.txt
           echo "PASS: MIPS ELF and OpenWrt target shared-library runtime execute under QEMU."
