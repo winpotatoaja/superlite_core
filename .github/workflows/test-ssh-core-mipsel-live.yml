@@ -441,9 +441,7 @@ jobs:
             done
           }
 
-          echo "Starting SSH-over-WebSocket non-TLS account endpoint (port $SSH_PORT)."
-          echo "Core sends HTTP Upgrade and waits for HTTP 101 before SSH KEX."
-          start_core tcp "$WORK_DIR/tcp.env" "$PAYLOAD_FILE"
+          echo "Direct HTTP benchmark will run first; SSH comparisons follow sequentially."
 
           # Each connection transfers the same 2.5 MB range at every level.
           # This keeps per-connection workload constant while concurrency rises.
@@ -561,22 +559,6 @@ jobs:
             echo "::endgroup::"
           done
 
-          echo "Running the same concurrency sweep through SSH-Core SOCKS5."
-          for count in "${SWEEP_COUNTS[@]}"; do
-            echo "::group::SSH-Core SOCKS5 concurrency=${count}"
-            TUNNEL_DIR="$WORK_DIR/tunnel-${count}"
-            TUNNEL_REPORT="$ART/tunnel-${count}.txt"
-            if python3 "$SWEEP_SCRIPT" "$TEST_URL" "socks5h://127.0.0.1:1080" "$count" "$RANGE_BYTES" "$TUNNEL_DIR" "$TUNNEL_REPORT"; then
-              echo "TUNNEL PASS concurrency=${count}"
-            else
-              SWEEP_OK=0
-              echo "::warning::SSH-Core tunnel failed at concurrency=${count}; continuing sweep."
-            fi
-            echo "::endgroup::"
-          done
-
-          stop_core
-
           # OpenSSH uses the same raw TCP endpoint and HTTP Upgrade. The small
           # ProxyCommand consumes only HTTP 101 headers, then relays SSH bytes.
           cat > "$WORK_DIR/ws_proxy.py" <<'PY'
@@ -665,6 +647,28 @@ jobs:
           fi
           stop_openssh
 
+          echo "Starting SSH-Core after the OpenSSH comparator has stopped."
+          if start_core tcp "$WORK_DIR/tcp.env" "$PAYLOAD_FILE"; then
+            echo "Running the same concurrency sweep through SSH-Core SOCKS5."
+          for count in "${SWEEP_COUNTS[@]}"; do
+            echo "::group::SSH-Core SOCKS5 concurrency=${count}"
+            TUNNEL_DIR="$WORK_DIR/tunnel-${count}"
+            TUNNEL_REPORT="$ART/tunnel-${count}.txt"
+            if python3 "$SWEEP_SCRIPT" "$TEST_URL" "socks5h://127.0.0.1:1080" "$count" "$RANGE_BYTES" "$TUNNEL_DIR" "$TUNNEL_REPORT"; then
+              echo "TUNNEL PASS concurrency=${count}"
+            else
+              SWEEP_OK=0
+              echo "::warning::SSH-Core tunnel failed at concurrency=${count}; continuing sweep."
+            fi
+            echo "::endgroup::"
+          done
+
+          else
+            SWEEP_OK=0
+            echo "::warning::SSH-Core failed during HTTP Upgrade/SSH handshake; tunnel sweep skipped, but comparator results are preserved."
+          fi
+          stop_core
+
           python3 - "$ART" "${SWEEP_COUNTS[*]}" "${OPENSSH_COUNTS[*]}" <<'PY'
           from pathlib import Path
           import sys
@@ -702,11 +706,11 @@ jobs:
             echo "Runtime: qemu-mipsel-static using matching OpenWrt SDK sysroot"
             echo "SSH endpoint: $HOSTNAME_SSH:$SSH_PORT"
             echo "Transport: non-TLS SSH-over-WebSocket HTTP Upgrade; HTTP 101 precedes SSH KEX."
-            echo "One authenticated SSH session is kept active for the entire sweep."
+            echo "Direct-origin runs first, then OpenSSH and SSH-Core run sequentially as separate SSH sessions."
             echo "Concurrency levels: 1, 2, 4, 8, 16, 24, 32, 40."
             echo "At each level, direct-origin and SSH-Core SOCKS5 tests request identical 2.5 MB ranges per connection."
             echo "OpenSSH standard client is tested at 8, 16, 32, and 40 using the HTTP 101 ProxyCommand and SOCKS port 1081."
-            echo "All SSH tests use the same account and endpoint; OpenSSH and SSH-Core sessions run sequentially."
+            echo "OpenSSH handshake and transfer tests run before SSH-Core; a Core handshake failure does not suppress comparator results."
             echo "Reports: direct-N.txt, tunnel-N.txt, openssh-N.txt, and concurrency-summary.txt."
             echo "Throughput is a QEMU-hosted integration result, not physical MT7621 hardware performance."
             echo "Account password was read from Actions secret and is not included in artifacts."
