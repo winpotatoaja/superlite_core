@@ -60,7 +60,7 @@ jobs:
           grep -Fq 'restore_backups()' "$DNS_HELPER"
           grep -Fq '    restore)' "$DNS_HELPER"
           grep -Fq '    recover)' "$DNS_HELPER"
-          grep -Fq 'grep -Eq '\''127\\.0\\.0\\.1:(5335|5353)' "$DNS_HELPER"
+          grep -Fq '_local_listener=1' "$DNS_HELPER"
           grep -Fq '"$DNSMASQ_HELPER" apply 5335 "$MODE"' "$SSH"
           grep -Fq '"$DNSMASQ_HELPER" apply "$SMARTDNS_PORT" slowdns' "$SLOWDNS"
           grep -Fq '"$DNSMASQ_HELPER" recover' "$INIT"
