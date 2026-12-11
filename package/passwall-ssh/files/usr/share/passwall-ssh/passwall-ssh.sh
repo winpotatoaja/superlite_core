@@ -556,7 +556,12 @@ start_smartdns() {
         return 1
     fi
 
-    backup_and_set_dnsmasq || return 1
+    if ! backup_and_set_dnsmasq; then
+        if [ "$MODE" != "udpcustom" ]; then
+            stop
+        fi
+        return 1
+    fi
 
     if [ "$MODE" = "udpcustom" ]; then
         if command -v curl >/dev/null 2>&1; then
