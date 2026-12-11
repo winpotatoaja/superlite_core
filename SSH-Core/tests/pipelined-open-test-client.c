@@ -474,7 +474,10 @@ static int run_packet_pump(unsigned int port)
         return 1;
     }
 
-    usleep(50000);
+    {
+        const struct timespec settle = { .tv_sec = 0, .tv_nsec = 50000000L };
+        (void)nanosleep(&settle, NULL);
+    }
     rc = libssh2_session_pump(session);
     if(rc != 1 || g_ignore_packets != 8U) {
         fprintf(stderr, "CLIENT FAIL: packet pump consumed %u/8 IGNORE packets in one call (rc=%d)\n",
