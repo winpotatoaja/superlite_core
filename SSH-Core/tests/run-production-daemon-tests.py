@@ -46,6 +46,23 @@ def wait_for_log(path, needle, process, timeout=12.0):
     )
 
 
+def wait_for_log_count(path, needle, count, process, timeout=12.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if file_text(path).count(needle) >= count:
+            return
+        if process.poll() is not None:
+            raise RuntimeError(
+                "process exited before log marker count " + repr(needle) +
+                " x" + str(count) + "\\n" + file_text(path)
+            )
+        time.sleep(0.05)
+    raise RuntimeError(
+        "timed out waiting for " + repr(needle) + " x" + str(count) +
+        "\\n" + file_text(path)
+    )
+
+
 def wait_for_port(port, process, log_path, timeout=15.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -323,21 +340,22 @@ def phase_orphan_capacity(server_bin, daemon_bin, hostkey, work_dir):
     try:
         daemon = start_daemon(daemon_bin, 22453, 1083, daemon_log, work_dir)
 
-        # A single orphan must not stop the shared session. Then continue
-        # filling the pipeline with independent targets and orphan each owner.
+        # The policy reserves four global slots for DNS: fill twelve unique
+        # non-DNS targets and four DNS OPENs to reach all sixteen in-flight slots.
         for index in range(16):
-            destination_port = 51000 + index
+            destination_port = 51000 + index if index < 12 else 53
             sock = open_socks(1083, destination_port, wait_open=False)
             wait_for_log(
                 server_log, "holding OPEN #" + str(index + 1), server, timeout=8.0
             )
             close_with_reset(sock)
-            wait_for_log(
-                daemon_log,
-                "target=127.0.0.1:" + str(destination_port),
-                daemon,
-                timeout=5.0,
-            )
+            target_marker = "target=127.0.0.1:" + str(destination_port)
+            if destination_port == 53:
+                wait_for_log_count(
+                    daemon_log, target_marker, index - 11, daemon, timeout=5.0
+                )
+            else:
+                wait_for_log(daemon_log, target_marker, daemon, timeout=5.0)
             if index == 0 and daemon.poll() is not None:
                 raise RuntimeError("one orphan OPEN incorrectly stopped SSH-Core")
             time.sleep(0.05)
