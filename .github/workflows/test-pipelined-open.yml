@@ -2,9 +2,6 @@ name: Test SSH-Core pipelined direct-tcpip OPEN
 
 on:
   workflow_dispatch:
-  push:
-    branches:
-      - fix/slow-dns-audit
 
 permissions:
   contents: read
