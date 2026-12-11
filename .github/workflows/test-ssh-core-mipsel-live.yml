@@ -289,7 +289,7 @@ jobs:
               printf 'HOSTKEY_FILE=%s/%s-hostkey.pin\n' "$WORK_DIR" "$transport"
               printf 'MAX_CLIENTS=128\n'
               printf 'LOG_PERF=1\n'
-              printf 'LOG_BACKPRESSURE=0\n'
+              printf 'LOG_BACKPRESSURE=1\n'
               printf 'CHACHA_WORKERS=3\n'
               printf 'CHACHA_THRESHOLD_KIB=16\n'
             } > "$path"
@@ -426,7 +426,8 @@ jobs:
 
           echo "Starting TCP/WebSocket account endpoint (port 80)."
           start_core tcp "$WORK_DIR/tcp.env"
-          python3 - "$TEST_URL" "$WORK_DIR/tcp-ranges" "$ART/tcp-ranges.txt" 40 0 <<'PY'
+          TCP_OK=1
+          if ! python3 - "$TEST_URL" "$WORK_DIR/tcp-ranges" "$ART/tcp-ranges.txt" 40 0 <<'PY'
           import concurrent.futures
           import os
           import re
@@ -512,8 +513,15 @@ jobs:
           results = []
           with concurrent.futures.ThreadPoolExecutor(max_workers=count) as executor:
               futures = [executor.submit(fetch, item) for item in enumerate(ranges)]
+              failures = []
               for future in concurrent.futures.as_completed(futures):
-                  result = future.result()
+                  try:
+                      result = future.result()
+                  except Exception as exc:
+                      message = f"{type(exc).__name__}: {exc}"
+                      failures.append(message)
+                      print(f"FAIL: {message}", flush=True)
+                      continue
                   results.append(result)
                   index, start, end, size, seconds, speed, wall = result
                   print(
@@ -526,7 +534,7 @@ jobs:
           results.sort()
           total_bytes = sum(row[3] for row in results)
 
-          if not fixed_size:
+          if not fixed_size and not failures and len(results) == count:
               assembled = os.path.join(out_dir, "100mb-assembled.bin")
               with open(assembled, "wb") as destination:
                   for index, *_ in results:
@@ -537,12 +545,13 @@ jobs:
                                   break
                               destination.write(block)
               if os.path.getsize(assembled) != total_size:
-                  raise RuntimeError("Reassembled 100 MB transfer has the wrong file size.")
+                  failures.append("Reassembled 100 MB transfer has the wrong file size.")
 
           with open(report, "w", encoding="utf-8") as output:
               output.write(f"remote_file_bytes={total_size}\n")
               output.write(f"parallel_connections={count}\n")
               output.write(f"completed_ranges={len(results)}\n")
+              output.write(f"failed_ranges={len(failures)}\n")
               output.write(f"total_bytes={total_bytes}\n")
               output.write(f"wall_seconds={elapsed:.3f}\n")
               output.write(f"aggregate_MiB_per_second={total_bytes / 1048576 / elapsed:.3f}\n")
@@ -552,17 +561,32 @@ jobs:
                       f"range={index:02d} bytes={size} curl_seconds={seconds:.3f} "
                       f"curl_MiB_s={speed / 1048576:.3f} wall_seconds={wall:.3f}\n"
                   )
+              for failure in failures:
+                  output.write(f"failure={failure}\n")
 
+          if failures:
+              print(f"FAIL: {len(failures)} of {count} TCP ranges failed; {len(results)} completed.")
+              print(f"Partial aggregate: {total_bytes / 1048576 / elapsed:.3f} MiB/s")
+              sys.exit(2)
           print(f"PASS: {len(results)} parallel ranges transferred {total_bytes} bytes.")
           print(f"Aggregate throughput: {total_bytes / 1048576 / elapsed:.3f} MiB/s")
           PY
-          TCP_BYTES="$(awk -F= '$1=="total_bytes"{print $2}' "$ART/tcp-ranges.txt")"
-          echo "PASS: TCP/WebSocket port 80 downloaded and reassembled $TCP_BYTES bytes using 40 channels."
+          then
+            TCP_OK=0
+            echo "::warning::TCP/WebSocket 40-range test failed; continuing to TLS diagnostics."
+          fi
+          TCP_BYTES="$(awk -F= '$1=="total_bytes"{print $2}' "$ART/tcp-ranges.txt" 2>/dev/null || echo 0)"
+          if [[ "$TCP_OK" -eq 1 ]]; then
+            echo "PASS: TCP/WebSocket port 80 downloaded and reassembled $TCP_BYTES bytes using 40 channels."
+          else
+            echo "FAIL: TCP/WebSocket port 80 completed only $TCP_BYTES bytes; see tcp-ranges.txt."
+          fi
           stop_core
 
           echo "Starting TLS/WebSocket account endpoint (port 443)."
           start_core tls "$WORK_DIR/tls.env"
-          python3 - "$TEST_URL" "$WORK_DIR/tls-ranges" "$ART/tls-ranges.txt" 40 262144 <<'PY'
+          TLS_OK=1
+          if ! python3 - "$TEST_URL" "$WORK_DIR/tls-ranges" "$ART/tls-ranges.txt" 40 262144 <<'PY'
           import concurrent.futures
           import os
           import re
@@ -631,8 +655,15 @@ jobs:
           results = []
           with concurrent.futures.ThreadPoolExecutor(max_workers=count) as executor:
               futures = [executor.submit(fetch, item) for item in enumerate(ranges)]
+              failures = []
               for future in concurrent.futures.as_completed(futures):
-                  result = future.result()
+                  try:
+                      result = future.result()
+                  except Exception as exc:
+                      message = f"{type(exc).__name__}: {exc}"
+                      failures.append(message)
+                      print(f"TLS FAIL: {message}", flush=True)
+                      continue
                   results.append(result)
                   index, size, seconds, speed, wall = result
                   print(
@@ -648,6 +679,7 @@ jobs:
           with open(report, "w", encoding="utf-8") as output:
               output.write(f"parallel_connections={count}\n")
               output.write(f"completed_ranges={len(results)}\n")
+              output.write(f"failed_ranges={len(failures)}\n")
               output.write(f"total_bytes={total_bytes}\n")
               output.write(f"wall_seconds={elapsed:.3f}\n")
               output.write(f"aggregate_MiB_per_second={total_bytes / 1048576 / elapsed:.3f}\n")
@@ -657,19 +689,33 @@ jobs:
                       f"range={index:02d} bytes={size} curl_seconds={seconds:.3f} "
                       f"curl_MiB_s={speed / 1048576:.3f} wall_seconds={wall:.3f}\n"
                   )
+              for failure in failures:
+                  output.write(f"failure={failure}\n")
 
+          if failures:
+              print(f"TLS FAIL: {len(failures)} of {count} ranges failed; {len(results)} completed.")
+              print(f"TLS partial aggregate: {total_bytes / 1048576 / elapsed:.3f} MiB/s")
+              sys.exit(2)
           print(f"PASS: TLS completed {len(results)} simultaneous channels / {total_bytes} bytes.")
           print(f"TLS aggregate throughput: {total_bytes / 1048576 / elapsed:.3f} MiB/s")
           PY
-          TLS_BYTES="$(awk -F= '$1=="total_bytes"{print $2}' "$ART/tls-ranges.txt")"
-          echo "PASS: TLS/WebSocket port 443 completed 40 simultaneous Range requests: $TLS_BYTES bytes."
+          then
+            TLS_OK=0
+            echo "::warning::TLS/WebSocket 40-range test failed."
+          fi
+          TLS_BYTES="$(awk -F= '$1=="total_bytes"{print $2}' "$ART/tls-ranges.txt" 2>/dev/null || echo 0)"
+          if [[ "$TLS_OK" -eq 1 ]]; then
+            echo "PASS: TLS/WebSocket port 443 completed 40 simultaneous Range requests: $TLS_BYTES bytes."
+          else
+            echo "FAIL: TLS/WebSocket port 443 completed only $TLS_BYTES bytes; see tls-ranges.txt."
+          fi
           stop_core
 
           {
             echo "MIPS target: OpenWrt 24.10.8 ramips/mt7621 mipsel_24kc"
             echo "Runtime: qemu-mipsel-static using the matching OpenWrt SDK sysroot"
-            echo "TCP test: complete HTTP 100 MB object split into 40 simultaneous Range requests"
-            echo "TLS test: 40 simultaneous 256 KiB HTTP Range requests"
+            echo "TCP test: complete HTTP 100 MB object split into 40 simultaneous Range requests; success=$TCP_OK bytes=$TCP_BYTES"
+            echo "TLS test: 40 simultaneous 256 KiB HTTP Range requests; success=$TLS_OK bytes=$TLS_BYTES"
             echo "One SSH session per transport; each concurrent transfer is a SOCKS5 direct-tcpip channel."
             echo "Throughput is a QEMU-hosted integration result, not a physical MT7621 speed benchmark."
             echo "Account password was read from Actions secret and was not included in artifacts."
@@ -681,6 +727,10 @@ jobs:
             echo "TLS core log key events:"
             grep -E 'SOCKS5 Listening|TLS Connected|SSH Cipher|SSH Server|SSH Host Key|\\[QUEUE\\]|\\[PERF\\]|SSH session disconnected|Authentication Failed' "$ART/tls-core.log" || true
           } > "$ART/core-key-events.txt"
+          if [[ "$TCP_OK" -ne 1 || "$TLS_OK" -ne 1 ]]; then
+            echo "::error::One or more live multi-channel transfer tests failed; both transport logs and partial range reports were preserved."
+            exit 1
+          fi
           echo "PASS: OpenWrt MIPS live SSH/TCP/TLS multi-channel tests completed."
 
       - name: Upload sanitized MIPS live-test results
