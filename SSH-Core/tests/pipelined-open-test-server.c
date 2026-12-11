@@ -187,7 +187,8 @@ int main(int argc, char **argv)
        (strcmp(mode, "reverse") != 0 && strcmp(mode, "late") != 0 &&
         strcmp(mode, "hold") != 0 && strcmp(mode, "echo") != 0 &&
         strcmp(mode, "dns-reserve") != 0 &&
-        strcmp(mode, "orphan-hold") != 0))
+        strcmp(mode, "orphan-hold") != 0 &&
+        strcmp(mode, "pump") != 0))
         return 2;
 
     if(ssh_init() != SSH_OK)
@@ -209,6 +210,16 @@ int main(int argc, char **argv)
     if(ssh_handle_key_exchange(session) != SSH_OK)
         fail("key exchange", session);
     authenticate(session);
+
+    if(strcmp(mode, "pump") == 0) {
+        for(unsigned int pump_index = 0U; pump_index < 8U; pump_index++) {
+            if(ssh_send_ignore(session, "session-pump-test") != SSH_OK)
+                fail("sending session packet-pump test packet", session);
+        }
+        sleep_ms(500U);
+        rc = 0;
+        goto cleanup;
+    }
 
     if(strcmp(mode, "echo") == 0 || strcmp(mode, "dns-reserve") == 0 ||
        strcmp(mode, "orphan-hold") == 0) {
