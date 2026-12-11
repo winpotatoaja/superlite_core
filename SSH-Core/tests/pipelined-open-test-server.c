@@ -347,7 +347,8 @@ int main(int argc, char **argv)
     }
 
     fprintf(stderr, "PASS: server observed all sixteen tokens on their matching OPEN channels\n");
-    sleep_ms(250U);
+    /* Keep the peer alive for the client's partial-OPEN teardown scenario. */
+    sleep_ms(1500U);
     rc = 0;
 
 cleanup:
