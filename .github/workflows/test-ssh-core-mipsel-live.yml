@@ -18,7 +18,7 @@ concurrency:
 
 jobs:
   live-test:
-    name: MIPS runtime + direct SSH port 80 + 40 SOCKS channels
+    name: MIPS runtime + SSH WS non-TLS port 80 + 40 SOCKS channels
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     env:
@@ -291,8 +291,12 @@ jobs:
             chmod 600 "$path"
           }
 
-          echo "Using only $HOSTNAME_SSH:$SSH_PORT with TCP transport."
-          echo "SNI is omitted; no TLS, HTTP request, WebSocket Upgrade, or payload is sent."
+          PAYLOAD_FILE="$WORK_DIR/ws-upgrade.payload"
+          printf '%s' 'GET / HTTP/1.1[crlf]Host: sg-public1.sshws.net[crlf]Upgrade: websocket[crlf]Connection: Upgrade[crlf][crlf]' > "$PAYLOAD_FILE"
+          chmod 600 "$PAYLOAD_FILE"
+
+          echo "Using SSH-over-WebSocket non-TLS at $HOSTNAME_SSH:$SSH_PORT."
+          echo "No SNI or TLS is used. The HTTP 101 Upgrade response must complete before SSH KEX."
           write_env "$WORK_DIR/tcp.env" TCP "$SSH_PORT"
           unset SSH_TEST_PASSWORD
 
@@ -311,6 +315,7 @@ jobs:
           start_core() {
             local name="$1"
             local envfile="$2"
+            local payload_file="$3"
             local log="$ART/$name-core.log"
             local console="$ART/$name-console.log"
             if [[ -n "$CORE_PID" ]]; then
@@ -319,6 +324,7 @@ jobs:
             fi
             qemu-mipsel-static -L "$STAGING" "$BIN" \
               -env "$envfile" \
+              -payload-file "$payload_file" \
               -socks 127.0.0.1:1080 \
               -max-clients 128 \
               -log-perf 1 \
@@ -327,6 +333,27 @@ jobs:
             CORE_PID=$!
             for attempt in $(seq 1 90); do
               if grep -Fq 'SOCKS5 Listening :' "$log" 2>/dev/null; then
+                python3 - "$log" <<'PY'
+          import sys
+          from pathlib import Path
+
+          log = Path(sys.argv[1]).read_text(errors="replace")
+          markers = [
+              "HTTP/1.1 101 Switching Protocols",
+              "HTTP payload tunnel established before SSH handshake",
+              "Starting Key Exchange",
+              "SOCKS5 Listening :",
+          ]
+          positions = [log.find(marker) for marker in markers]
+          if any(position < 0 for position in positions):
+              missing = [marker for marker, position in zip(markers, positions) if position < 0]
+              print("FAIL: missing protocol milestones: " + "; ".join(missing))
+              sys.exit(1)
+          if positions != sorted(positions):
+              print("FAIL: HTTP Upgrade / SSH KEX / SOCKS startup order is invalid.")
+              sys.exit(1)
+          print("PASS: HTTP 101 -> tunnel established -> SSH KEX -> SOCKS5 listener.")
+          PY
                 echo "PASS: $name SSH session authenticated and SOCKS5 listener is ready."
                 return 0
               fi
@@ -356,10 +383,9 @@ jobs:
             done
           }
 
-          echo "No HTTP request or WebSocket upgrade is sent by this test."
-          
-          echo "Starting direct SSH TCP account endpoint (port $SSH_PORT)."
-          start_core tcp "$WORK_DIR/tcp.env"
+          echo "Starting SSH-over-WebSocket non-TLS account endpoint (port $SSH_PORT)."
+          echo "Core sends the HTTP Upgrade request and waits for the complete 101 response before starting SSH KEX."
+          start_core tcp "$WORK_DIR/tcp.env" "$PAYLOAD_FILE"
           TCP_OK=1
           if ! python3 - "$TEST_URL" "$WORK_DIR/tcp-ranges" "$ART/tcp-ranges.txt" 40 0 <<'PY'
           import concurrent.futures
@@ -521,7 +547,8 @@ jobs:
             echo "MIPS target: OpenWrt 24.10.8 ramips/mt7621 mipsel_24kc"
             echo "Runtime: qemu-mipsel-static using the matching OpenWrt SDK sysroot"
             echo "SSH endpoint: $HOSTNAME_SSH:$SSH_PORT"
-            echo "Transport: raw TCP SSH only; no SNI field, TLS, HTTP request, WebSocket Upgrade, or HTTP payload."
+            echo "Transport: non-TLS SSH-over-WebSocket Upgrade on raw TCP port 80; no SNI and no TLS."
+            echo "The core must consume the HTTP 101 response before libssh2 SSH handshake; SSH tunnel data is not WebSocket-framed."
             echo "One SSH session; 40 concurrent SOCKS5 direct-tcpip channels transfer the HTTP test object."
             echo "Throughput is a QEMU-hosted integration result, not a physical MT7621 speed benchmark."
             echo "Account password was read from Actions secret and was not included in artifacts."
@@ -536,7 +563,7 @@ jobs:
             echo "::error::SSH port 80 multi-channel transfer test failed; see tcp-core.log and tcp-ranges.txt."
             exit 1
           fi
-          echo "PASS: raw TCP SSH port 80 authenticated and completed 40 simultaneous SOCKS channels."
+          echo "PASS: SSH-over-WebSocket non-TLS port 80 authenticated and completed 40 simultaneous SOCKS channels."
 
       - name: Upload sanitized MIPS live-test results
         if: always()
