@@ -386,6 +386,60 @@ jobs:
             done
           }
 
+          start_openssh() {
+            local log="$ART/openssh-client.log"
+            local console="$ART/openssh-console.log"
+            echo "OpenSSH client: $(ssh -V 2>&1)"
+            echo "Starting standard OpenSSH through the same non-TLS HTTP WebSocket Upgrade."
+            SSHPASS="$SSH_TEST_PASSWORD" sshpass -e ssh -vv -N \
+              -D 127.0.0.1:1081 \
+              -p "$SSH_PORT" \
+              -o "ProxyCommand=python3 $WORK_DIR/ws_proxy.py %h %p" \
+              -o PreferredAuthentications=password,keyboard-interactive \
+              -o PubkeyAuthentication=no \
+              -o NumberOfPasswordPrompts=1 \
+              -o StrictHostKeyChecking=accept-new \
+              -o "UserKnownHostsFile=$WORK_DIR/openssh_known_hosts" \
+              -o GlobalKnownHostsFile=/dev/null \
+              -o ConnectTimeout=30 \
+              -o ServerAliveInterval=15 \
+              -o ServerAliveCountMax=3 \
+              -o ExitOnForwardFailure=yes \
+              "$SSH_USERNAME@$HOSTNAME_SSH" > "$console" 2> "$log" &
+            OPENSSH_PID=$!
+            unset SSH_TEST_PASSWORD
+            for attempt in $(seq 1 60); do
+              if grep -Fq "Authenticated to " "$log" 2>/dev/null &&
+                 grep -Fq "Local forwarding listening on 127.0.0.1 port 1081" "$log" 2>/dev/null; then
+                echo "PASS: OpenSSH authenticated and SOCKS5 listener 127.0.0.1:1081 is ready."
+                return 0
+              fi
+              if ! kill -0 "$OPENSSH_PID" 2>/dev/null; then
+                echo "::error::OpenSSH exited before authentication/SOCKS readiness."
+                tail -n 120 "$console" "$log" 2>/dev/null || true
+                return 1
+              fi
+              sleep 1
+            done
+            echo "::error::Timed out waiting for OpenSSH authentication and SOCKS readiness."
+            tail -n 120 "$console" "$log" 2>/dev/null || true
+            return 1
+          }
+
+          stop_openssh() {
+            if [[ -n "$OPENSSH_PID" ]]; then
+              kill -TERM "$OPENSSH_PID" 2>/dev/null || true
+              wait "$OPENSSH_PID" 2>/dev/null || true
+              OPENSSH_PID=""
+            fi
+            for attempt in $(seq 1 20); do
+              if ! ss -lnt | grep -q '127.0.0.1:1081'; then
+                break
+              fi
+              sleep 1
+            done
+          }
+
           echo "Starting SSH-over-WebSocket non-TLS account endpoint (port $SSH_PORT)."
           echo "Core sends HTTP Upgrade and waits for HTTP 101 before SSH KEX."
           start_core tcp "$WORK_DIR/tcp.env" "$PAYLOAD_FILE"
