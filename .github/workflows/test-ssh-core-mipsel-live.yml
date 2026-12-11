@@ -154,7 +154,7 @@ jobs:
 
   live-test:
     needs: native-regression
-    name: MIPS runtime + TrueGamers SSH TLS WebSocket 443 + concurrency sweep
+    name: MIPS runtime + TrueGamers TLS WebSocket + 64-connection sweep
     runs-on: ubuntu-24.04
     timeout-minutes: 110
     env:
@@ -384,7 +384,7 @@ jobs:
             echo "Note: QEMU validates MIPS ABI/runtime behavior; throughput is not MT7621 hardware performance."
           } > dist/LIVE-TEST-INFO.txt
 
-      - name: Test real SSH account and 100 MB / 40-connection transfer
+      - name: Test real SSH account and 64-connection transfer with Internet monitor
         shell: bash
         env:
           SSH_TEST_PASSWORD: ${{ secrets.SSH_TEST_PASSWORD }}
@@ -441,8 +441,17 @@ jobs:
           write_env "$WORK_DIR/tls.env" TLS "$SSH_PORT"
           CORE_PID=""
           OPENSSH_PID=""
+          MONITOR_PID=""
+          stop_internet_monitor() {
+            if [[ -n "$MONITOR_PID" ]]; then
+              kill -TERM "$MONITOR_PID" 2>/dev/null || true
+              wait "$MONITOR_PID" 2>/dev/null || true
+              MONITOR_PID=""
+            fi
+          }
           cleanup() {
             set +e
+            stop_internet_monitor
             if [[ -n "$OPENSSH_PID" ]] && kill -0 "$OPENSSH_PID" 2>/dev/null; then
               kill -TERM "$OPENSSH_PID" 2>/dev/null
               wait "$OPENSSH_PID" 2>/dev/null
@@ -476,7 +485,7 @@ jobs:
             CORE_PID=$!
             for attempt in $(seq 1 90); do
               if grep -Fq 'SOCKS5 Listening :' "$log" 2>/dev/null; then
-                python3 - "$log" <<'PY'
+                python3 - "$log" <<'PY' || return 1
           import sys
           from pathlib import Path
 
@@ -484,7 +493,7 @@ jobs:
           markers = [
               "TLS Certificate Verification: Enabled",
               "TLS Connected:",
-              "HTTP/1.1 101 Switching Protocols",
+              "HTTP/1.1 101 ",
               "HTTP payload tunnel established before SSH handshake",
               "Starting Key Exchange",
               "Session Keys Established",
@@ -588,8 +597,8 @@ jobs:
 
           # Each connection transfers the same 2.5 MB range at every level.
           # This keeps per-connection workload constant while concurrency rises.
-          SWEEP_COUNTS=(1 2 4 8 16 24 32 40)
-          RANGE_BYTES=2500000
+          SWEEP_COUNTS=(1 2 4 8 16 24 32 40 48 64)
+          RANGE_BYTES=1500000
           SWEEP_OK=1
           SWEEP_SCRIPT="$WORK_DIR/range_sweep.py"
           cat > "$SWEEP_SCRIPT" <<'PY'
@@ -687,6 +696,224 @@ jobs:
           sys.exit(0 if not failed else 2)
           PY
 
+          # Independent Internet monitor. This does not use the SSH/SOCKS tunnel.
+          # curl runs once per second, with a 3.5-second total request cap.
+          cat > "$WORK_DIR/internet-monitor.py" <<'PY'
+          import csv
+          import datetime
+          import os
+          import signal
+          import subprocess
+          import sys
+          import time
+
+          csv_path, summary_path = sys.argv[1:3]
+          interval_s = 1.0
+          max_time_s = 3.5
+          stop_requested = False
+
+          def request_stop(_signum, _frame):
+              global stop_requested
+              stop_requested = True
+
+          signal.signal(signal.SIGTERM, request_stop)
+          signal.signal(signal.SIGINT, request_stop)
+
+          started_mono = time.monotonic()
+          rows = []
+          response_ends = []
+          durations = []
+          max_consecutive_failures = 0
+          consecutive_failures = 0
+          current_failure_started = None
+          max_failure_span_s = 0.0
+          tick = 0
+
+          writeout = (
+              "%{http_code}\t%{time_namelookup}\t%{time_connect}\t"
+              "%{time_appconnect}\t%{time_starttransfer}\t"
+              "%{time_total}\t%{remote_ip}"
+          )
+          command = [
+              "curl", "-q", "--noproxy", "*", "--ipv4", "--http1.1",
+              "--connect-timeout", "2", "--max-time", str(max_time_s),
+              "--silent", "--show-error", "--output", os.devnull,
+              "--write-out", writeout,
+              "https://www.google.com/generate_204",
+          ]
+
+          with open(csv_path, "w", newline="", encoding="utf-8") as stream:
+              writer = csv.writer(stream)
+              writer.writerow([
+                  "probe", "utc_start", "scheduled_offset_s", "actual_offset_s",
+                  "scheduler_lag_ms", "duration_ms", "curl_exit", "http_code",
+                  "dns_s", "connect_s", "tls_appconnect_s", "ttfb_s",
+                  "curl_total_s", "remote_ip", "stderr"
+              ])
+              stream.flush()
+
+              while not stop_requested:
+                  scheduled = started_mono + tick * interval_s
+                  now = time.monotonic()
+                  if scheduled > now:
+                      time.sleep(scheduled - now)
+                  if stop_requested:
+                      break
+
+                  actual_start = time.monotonic()
+                  utc_start = datetime.datetime.now(
+                      datetime.timezone.utc
+                  ).isoformat(timespec="milliseconds")
+                  lag_ms = max(0.0, (actual_start - scheduled) * 1000.0)
+
+                  try:
+                      result = subprocess.run(
+                          command,
+                          text=True,
+                          capture_output=True,
+                          timeout=max_time_s + 1.5,
+                          check=False,
+                      )
+                      curl_exit = result.returncode
+                      fields = result.stdout.strip().split("\t")
+                      if len(fields) == 7:
+                          http_code, dns_s, connect_s, tls_s, ttfb_s, curl_total_s, remote_ip = fields
+                      else:
+                          http_code, dns_s, connect_s, tls_s, ttfb_s, curl_total_s, remote_ip = (
+                              "000", "", "", "", "", "", ""
+                          )
+                      stderr = result.stderr.strip().replace("\n", " ")[:300]
+                  except subprocess.TimeoutExpired as exc:
+                      curl_exit = 124
+                      http_code, dns_s, connect_s, tls_s, ttfb_s, curl_total_s, remote_ip = (
+                          "000", "", "", "", "", "", ""
+                      )
+                      raw_error = exc.stderr or b"curl subprocess timeout"
+                      if isinstance(raw_error, bytes):
+                          raw_error = raw_error.decode("utf-8", "replace")
+                      stderr = str(raw_error).replace("\n", " ")[:300]
+
+                  completed = time.monotonic()
+                  elapsed_start = actual_start - started_mono
+                  elapsed_end = completed - started_mono
+                  duration_s = completed - actual_start
+                  durations.append(duration_s)
+
+                  try:
+                      status_int = int(http_code)
+                  except ValueError:
+                      status_int = 0
+                  response_received = (
+                      curl_exit == 0 and 100 <= status_int <= 599
+                  )
+
+                  writer.writerow([
+                      len(rows) + 1, utc_start,
+                      f"{scheduled - started_mono:.3f}",
+                      f"{elapsed_start:.3f}", f"{lag_ms:.1f}",
+                      f"{duration_s * 1000.0:.1f}", curl_exit, http_code,
+                      dns_s, connect_s, tls_s, ttfb_s, curl_total_s,
+                      remote_ip, stderr,
+                  ])
+                  stream.flush()
+
+                  row = {
+                      "response": response_received,
+                      "start": elapsed_start,
+                      "end": elapsed_end,
+                      "code": status_int,
+                      "lag": lag_ms,
+                  }
+                  rows.append(row)
+
+                  if response_received:
+                      response_ends.append(elapsed_end)
+                      if current_failure_started is not None:
+                          max_failure_span_s = max(
+                              max_failure_span_s,
+                              elapsed_start - current_failure_started,
+                          )
+                          current_failure_started = None
+                      consecutive_failures = 0
+                  else:
+                      if current_failure_started is None:
+                          current_failure_started = elapsed_start
+                      consecutive_failures += 1
+                      max_consecutive_failures = max(
+                          max_consecutive_failures, consecutive_failures
+                      )
+
+                  tick += 1
+                  next_due = started_mono + tick * interval_s
+                  now = time.monotonic()
+                  while next_due <= now:
+                      tick += 1
+                      next_due = started_mono + tick * interval_s
+
+          if current_failure_started is not None and rows:
+              max_failure_span_s = max(
+                  max_failure_span_s,
+                  rows[-1]["end"] - current_failure_started,
+              )
+
+          gaps = [
+              response_ends[i] - response_ends[i - 1]
+              for i in range(1, len(response_ends))
+          ]
+          expected_204 = sum(
+              1 for row in rows if row["response"] and row["code"] == 204
+          )
+          non_204 = sum(
+              1 for row in rows if row["response"] and row["code"] != 204
+          )
+          no_response = len(rows) - len(response_ends)
+          ordered_durations = sorted(durations)
+          p95_index = (
+              max(0, int(0.95 * len(ordered_durations) + 0.999) - 1)
+              if ordered_durations else 0
+          )
+          p95_duration = (
+              ordered_durations[p95_index] if ordered_durations else 0.0
+          )
+          max_lag = max((row["lag"] for row in rows), default=0.0)
+          max_duration = max(durations, default=0.0)
+          max_gap = max(gaps, default=0.0)
+
+          with open(summary_path, "w", encoding="utf-8") as out:
+              out.write("endpoint=https://www.google.com/generate_204\n")
+              out.write("proxy=disabled (direct runner Internet path)\n")
+              out.write(f"probe_interval_seconds={interval_s:.1f}\n")
+              out.write(f"curl_max_time_seconds={max_time_s:.1f}\n")
+              out.write(f"total_probes={len(rows)}\n")
+              out.write(f"responses_received={len(response_ends)}\n")
+              out.write(f"no_response_probes={no_response}\n")
+              out.write(f"expected_http_204={expected_204}\n")
+              out.write(f"other_http_status_responses={non_204}\n")
+              out.write(f"max_gap_between_response_completions_seconds={max_gap:.3f}\n")
+              out.write(f"max_consecutive_no_response_probes={max_consecutive_failures}\n")
+              out.write(f"longest_observed_no_response_span_seconds={max_failure_span_s:.3f}\n")
+              out.write(f"max_curl_duration_seconds={max_duration:.3f}\n")
+              out.write(f"p95_curl_duration_seconds={p95_duration:.3f}\n")
+              out.write(f"max_probe_scheduler_lag_ms={max_lag:.1f}\n")
+              out.write("Response gaps include probe duration and scheduling delay; use CSV to distinguish network delay from runner scheduling lag.\n")
+
+          print("Internet monitor summary:")
+          with open(summary_path, encoding="utf-8") as summary:
+              print(summary.read())
+          PY
+
+          echo "Starting direct Internet monitor: curl Google generate_204 every 1 second."
+          echo "It bypasses SOCKS/SSH proxy and stays active through OpenSSH, SSH-Core and Direct HTTP tests."
+          python3 "$WORK_DIR/internet-monitor.py" \
+            "$ART/internet-monitor.csv" \
+            "$ART/internet-monitor-summary.txt" &
+          MONITOR_PID=$!
+          sleep 0.2
+          if ! kill -0 "$MONITOR_PID" 2>/dev/null || [[ ! -s "$ART/internet-monitor.csv" ]]; then
+            echo "::error::Google Internet monitor did not start."
+            exit 1
+          fi
+
           # OpenSSH uses the same verified TLS/SNI and HTTP WebSocket Upgrade.
           # It consumes only HTTP 101 headers, then relays SSH bytes unchanged.
           cat > "$WORK_DIR/tls_ws_proxy.py" <<'PY'
@@ -773,7 +1000,7 @@ jobs:
               sock.close()
           PY
 
-          OPENSSH_COUNTS=(8 16 32 40)
+          OPENSSH_COUNTS=(8 16 32 40 48 64)
           if start_openssh; then
             for count in "${OPENSSH_COUNTS[@]}"; do
               echo "::group::OpenSSH SOCKS5 concurrency=${count}"
@@ -819,7 +1046,7 @@ jobs:
           echo "Running Direct HTTP control sweep after both SSH comparators."
           echo "CDN 503 responses are recorded as destination-side control results."
           echo "Starting concurrency sweep: ${SWEEP_COUNTS[*]} connections."
-          echo "Each connection requests the same 2,500,000-byte HTTP range."
+          echo "Each connection requests the same 1,500,000-byte HTTP range; 64 connections use 96 MB total, within the 100 MB source."
           for count in "${SWEEP_COUNTS[@]}"; do
             echo "::group::DIRECT origin concurrency=${count}"
             DIRECT_DIR="$WORK_DIR/direct-${count}"
@@ -832,6 +1059,12 @@ jobs:
             fi
             echo "::endgroup::"
           done
+
+          stop_internet_monitor
+          test -s "$ART/internet-monitor.csv"
+          test -s "$ART/internet-monitor-summary.txt"
+          echo "Google Internet monitor stopped; summary:"
+          cat "$ART/internet-monitor-summary.txt"
 
           python3 - "$ART" "${SWEEP_COUNTS[*]}" "${OPENSSH_COUNTS[*]}" <<'PY'
           from pathlib import Path
@@ -872,10 +1105,13 @@ jobs:
             echo "Transport: TLS/SNI ($SSH_SNI), certificate verification enabled, ALPN http/1.1, then HTTP WebSocket Upgrade and SSH."
             echo "Native Grok regression suite runs first: patched libssh2 ASan/UBSan, out-of-order OPEN, partial-send/EAGAIN, delayed confirmation, timeout/abort, pump budget, and production daemon scheduler/DNS/orphan tests."
             echo "OpenSSH and SSH-Core TLS sessions run separately before Direct HTTP control."
-            echo "Concurrency levels: 1, 2, 4, 8, 16, 24, 32, 40."
-            echo "Direct-origin and SSH-Core SOCKS5 tests request identical 2.5 MB ranges per connection; Direct-origin runs last."
-            echo "OpenSSH standard client is tested at 8, 16, 32, and 40 using a verified TLS WebSocket ProxyCommand and SOCKS port 1081."
+            echo "Google reachability monitor spans OpenSSH, SSH-Core and Direct HTTP tests and bypasses all local SOCKS proxies."
+            echo "Concurrency levels: 1, 2, 4, 8, 16, 24, 32, 40, 48, 64."
+            echo "All paths request 1.5 MB per connection; 64 connections use 96 MB total, within the 100 MB source. Direct-origin runs last."
+            echo "OpenSSH standard client is tested at 8, 16, 32, 40, 48, and 64 using a verified TLS WebSocket ProxyCommand and SOCKS port 1081."
             echo "A Core handshake failure does not suppress OpenSSH results; CDN 503 on Direct HTTP is recorded separately."
+            echo "Background Internet monitor: direct curl to https://www.google.com/generate_204 every 1 second, max request time 3.5 seconds."
+            echo "Monitor outputs: internet-monitor.csv and internet-monitor-summary.txt."
             echo "Reports: direct-N.txt, tunnel-N.txt, openssh-N.txt, and concurrency-summary.txt."
             echo "Throughput is a QEMU-hosted integration result, not physical MT7621 hardware performance."
             echo "Account password was read from Actions secret and is not included in artifacts."
