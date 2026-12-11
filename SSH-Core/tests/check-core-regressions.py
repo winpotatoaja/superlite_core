@@ -26,7 +26,7 @@ def section(source, start, end):
 
 # 1. OPEN timeout states: only the actual send owner can pin the session;
 # queued-behind tokens are canceled locally; orphan recovery is capacity-based.
-require(re.search(r"g_pending_op\\s*==\\s*PENDING_OPEN\\s*&&\\s*g_pending_client\\s*==\\s*c", core) is not None and
+require(re.search(r"g_pending_op\s*==\s*PENDING_OPEN\s*&&\s*g_pending_client\s*==\s*c", core) is not None and
         "|| send_owner" in core,
         "transport-blocked OPEN timeout is not scoped to the exact send owner")
 require("libssh2_channel_direct_tcpip_open_is_sent(c->open_request)" in core,
