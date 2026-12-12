@@ -1,5 +1,5 @@
 name: Build Passwall-SSH CORE (main -> CORE/)
-# Build the four runtime components and publish all 18 architecture outputs under CORE/ on main.
+# Build the three runtime components and publish all 18 architecture outputs under CORE/ on main.
 # SlowDNS is built from the Go source in Slow-Dns/ only.
 
 on:
