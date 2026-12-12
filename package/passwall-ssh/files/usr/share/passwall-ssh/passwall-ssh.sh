@@ -466,7 +466,7 @@ setup_nft() {
     else
         RULES="$RULES
         add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set 1
-        add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set 1
+        add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set 1"
     fi
 
     echo "$RULES" | nft -f - || { fatal "Failed to apply nftables rules"; return 1; }
