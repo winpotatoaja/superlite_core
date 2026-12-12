@@ -9,7 +9,6 @@ on:
       - package/passwall-ssh/Makefile
       - package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
       - package/passwall-ssh/files/usr/share/passwall-ssh/watchdog.sh
-      - package/passwall-ssh/src/passwall-ssh-udpgw-forward.c
   workflow_dispatch:
 
 permissions:
@@ -34,19 +33,6 @@ jobs:
             sh -n "$file"
           done
 
-      - name: Build UDPGW bridge
-        shell: bash
-        run: |
-          set -euo pipefail
-          SRC=package/passwall-ssh/src/passwall-ssh-udpgw-forward.c
-          cc -std=c11 -O2 -Wall -Wextra -Werror "$SRC" -o /tmp/passwall-ssh-udpgw-forward
-          set +e
-          /tmp/passwall-ssh-udpgw-forward 0 1080 7300 >/tmp/udpgw-usage.txt 2>&1
-          status=$?
-          set -e
-          test "$status" -eq 2
-          grep -Fq 'Usage:' /tmp/udpgw-usage.txt
-
       - name: Check HEV and UDPGW routing
         shell: bash
         run: |
@@ -59,13 +45,13 @@ jobs:
           grep -Fq 'start_badvpn_udpcustom' "$SSH"
           grep -Fq -- '--socks5-udp' "$SSH"
           grep -Fq 'start_badvpn_udpgw' "$SSH"
-          grep -Fq -- '--udpgw-remote-server-addr' "$SSH"
-          grep -Fq 'passwall-ssh-udpgw-forward' "$SSH"
+          grep -Fq -- '--socks-server-addr 127.0.0.1:1080' "$SSH"
+          grep -Fq -- '--udpgw-remote-server-addr "127.0.0.1:$UDPGW_PORT"' "$SSH"
+          grep -Fq 'create_udp_tun' "$SSH"
           grep -Fq 'UDP_ROUTE_TABLE="101"' "$SSH"
           grep -Fq 'meta l4proto udp meta mark set 2' "$SSH"
           grep -Fq 'meta nfproto ipv6 drop' "$SSH"
           ! grep -Fq 'meta l4proto udp drop' "$SSH"
           grep -Fq 'UDP_TUN2SOCKS_PID' "$WATCHDOG"
-          grep -Fq 'UDPGW_FORWARD_PID' "$WATCHDOG"
           grep -Fq '+hev-socks5-tunnel' "$MAKEFILE"
           grep -Fq 'passwall-ssh-udpgw-forward' "$MAKEFILE"
