@@ -45,6 +45,18 @@
 #include "chacha_runtime_config.h"
 #include "client_capacity.h"
 
+#ifdef SSH_CORE_PARSER_TEST
+static int udpgw_bridge_start_association(int control_fd) {
+    (void)control_fd;
+    return -1;
+}
+#else
+extern int udpgw_bridge_init(const char *listen_host, unsigned int listen_port,
+                             unsigned int udpgw_port);
+extern int udpgw_bridge_start_association(int control_fd);
+extern void udpgw_bridge_stop(void);
+#endif
+
 #define DEFAULT_LOG_PATH       "/tmp/etc/passwall-ssh.log"
 #define AUTH_FAILED_FILE       "/tmp/etc/passwall-ssh.auth_failed"
 #define KEX_FAILED_FILE        "/tmp/etc/passwall-ssh.kex_failed"
@@ -1330,6 +1342,7 @@ typedef struct {
     char hostkey_file[256]; /* Runtime TOFU pin file */
     int  hostkey_auto_pin;
     int  max_clients;
+    int  udpgw_port;
     int  log_backpressure;
     int  log_perf;
     int  chacha_workers;       /* -1 = auto, 0..3 */
@@ -1458,6 +1471,14 @@ static int load_env(const char *path, app_cfg_t *cfg) {
         else if (!strcmp(k,"PROXY_PORT")) snprintf(cfg->proxy_port,sizeof(cfg->proxy_port),"%s",v);
         else if (!strcmp(k,"SNI")) snprintf(cfg->sni,sizeof(cfg->sni),"%s",v);
         else if (!strcmp(k,"SOCKS_ADDR")) snprintf(cfg->socks_addr,sizeof(cfg->socks_addr),"%s",v);
+        else if (!strcmp(k,"UDPGW_PORT")) {
+            if (parse_int_range(v, 0, 65535, &n) == 0) cfg->udpgw_port = n;
+            else {
+                log_red("UDPGW_PORT must be between 0 and 65535");
+                fclose(f);
+                return -1;
+            }
+        }
         else if (!strcmp(k,"HOSTKEY")) snprintf(cfg->hostkey_fp,sizeof(cfg->hostkey_fp),"%s",v);
         else if (!strcmp(k,"HOSTKEY_FILE")) {
             if (strlen(v) >= sizeof(cfg->hostkey_file)) {
@@ -4261,10 +4282,12 @@ static void handle_client_io(int epfd, client_conn_t *c, uint32_t events) {
             if (eof_hit || (events & (EPOLLERR | EPOLLHUP | EPOLLRDHUP))) remove_client(epfd, c);
             return;
         }
-        if (c->req_buf[0] != 0x05 || c->req_buf[1] != 0x01) {
+        if (c->req_buf[0] != 0x05 ||
+            (c->req_buf[1] != 0x01 && c->req_buf[1] != 0x03)) {
             send_socks_err_and_close(epfd, c, 0x07);
             return;
         }
+        uint8_t command = c->req_buf[1];
         if (!socks5_reserved_valid(c->req_buf, c->req_len)) {
             send_socks_err_and_close(epfd, c, 0x01);
             return;
@@ -4318,8 +4341,22 @@ static void handle_client_io(int epfd, client_conn_t *c, uint32_t events) {
             c->target_port = (uint16_t)(((unsigned)c->req_buf[20] << 8) | (unsigned)c->req_buf[21]);
         }
 
-        if (c->target_port == 0) {
+        if (command == 0x01 && c->target_port == 0) {
             send_socks_err_and_close(epfd, c, 0x01);
+            return;
+        }
+
+        if (command == 0x03) {
+            if (c->req_len != need) {
+                send_socks_err_and_close(epfd, c, 0x01);
+                return;
+            }
+            if (udpgw_bridge_start_association(c->fd) < 0) {
+                send_socks_err_and_close(epfd, c, 0x01);
+                return;
+            }
+            /* The bridge owns a duplicate of the control socket. */
+            remove_client(epfd, c);
             return;
         }
 
@@ -6209,6 +6246,7 @@ static int core_worker_run(int argc, char **argv) {
         .fix_crlf = 1,
         .socks_addr = "127.0.0.1:1080",
         .keepalive_sec = 15,
+        .udpgw_port = 7300,
         .verify_tls = 1,
         .tls_diag = 0,
         .tcp_diag = 0,
@@ -6280,6 +6318,12 @@ static int core_worker_run(int argc, char **argv) {
         else if (strcmp(argv[i], "-proxy-port") == 0 && i + 1 < argc) snprintf(cfg.proxy_port, sizeof(cfg.proxy_port), "%s", argv[++i]);
         else if (strcmp(argv[i], "-sni") == 0 && i + 1 < argc) snprintf(cfg.sni, sizeof(cfg.sni), "%s", argv[++i]);
         else if (strcmp(argv[i], "-socks") == 0 && i + 1 < argc) snprintf(cfg.socks_addr, sizeof(cfg.socks_addr), "%s", argv[++i]);
+        else if (strcmp(argv[i], "-udpgw-port") == 0 && i + 1 < argc) {
+            if (parse_int_range(argv[++i], 0, 65535, &cfg.udpgw_port) < 0) {
+                log_red("UDPGW_PORT must be between 0 and 65535");
+                return 1;
+            }
+        }
         else if (strcmp(argv[i], "-delay") == 0 && i + 1 < argc) { if(parse_int_range(argv[++i],0,600000,&cfg.delay_ms)<0){log_red("Invalid -delay value");return 1;} }
         else if (strcmp(argv[i], "-keepalive") == 0 && i + 1 < argc) { if(parse_int_range(argv[++i],0,3600,&cfg.keepalive_sec)<0){log_red("Invalid -keepalive value");return 1;} }
         else if (strcmp(argv[i], "-fix-crlf") == 0 && i + 1 < argc) { if(parse_int_range(argv[++i],0,1,&cfg.fix_crlf)<0){log_red("Invalid -fix-crlf value");return 1;} }
@@ -6878,6 +6922,15 @@ static int core_worker_run(int argc, char **argv) {
         goto fail_cleanup;
     }
     log_blue("SOCKS5 Listening : %s:%d", listen_ip, listen_port);
+    if (udpgw_bridge_init(listen_ip, (unsigned int)listen_port,
+                          (unsigned int)cfg.udpgw_port) < 0) {
+        log_red("Unable to initialize UDPGW bridge");
+        goto fail_cleanup;
+    }
+    if (cfg.udpgw_port > 0)
+        log_blue("UDPGW bridge enabled on remote port %d (shared channel)", cfg.udpgw_port);
+    else
+        log_yellow("UDPGW bridge disabled (UDPGW_PORT=0)");
 
     epfd = epoll_create1(0);
     if (epfd < 0) {
@@ -7472,6 +7525,8 @@ static int core_worker_run(int argc, char **argv) {
         perf_log_interval(now_ms(), session, &uctx);
     }
 
+    udpgw_bridge_stop();
+
     if (!g_skip_libssh2_cleanup && shutdown_io_pending(&uctx)) {
         g_skip_libssh2_cleanup = 1;
     }
@@ -7583,6 +7638,7 @@ static int core_worker_run(int argc, char **argv) {
     return exit_code;
 
 fail_cleanup:
+    udpgw_bridge_stop();
     if (raw_payload) free(raw_payload);
     if (io_pool) {
         (void)io_worker_pool_request_stop(io_pool, 1);
@@ -7709,7 +7765,7 @@ static void *worker_thread_main(void *opaque) {
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            printf("Usage: %s [-workers 1..%d] [-env FILE] [-payload-file FILE] [-socks 127.0.0.1:1080] [-verify-tls 0|1] [-tls-diag 0|1] [-tcp-diag 0|1] [-ssh-diag 0|1] [-allow-remote-socks 0|1] [-http-200-tunnel 0|1] [-idle-timeout SEC] [-hostkey SHA256:...] [-max-clients 1..1024] [-log-backpressure 0|1] [-log-perf 0|1] [-log FILE|-]\n", argv[0], MAX_WORKERS);
+            printf("Usage: %s [-workers 1..%d] [-env FILE] [-payload-file FILE] [-socks 127.0.0.1:1080] [-udpgw-port 0..65535] [-verify-tls 0|1] [-tls-diag 0|1] [-tcp-diag 0|1] [-ssh-diag 0|1] [-allow-remote-socks 0|1] [-http-200-tunnel 0|1] [-idle-timeout SEC] [-hostkey SHA256:...] [-max-clients 1..1024] [-log-backpressure 0|1] [-log-perf 0|1] [-log FILE|-]\n", argv[0], MAX_WORKERS);
             return 0;
         }
     }

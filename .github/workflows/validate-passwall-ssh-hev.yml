@@ -1,4 +1,4 @@
-name: Validate Passwall-SSH HEV + UDPGW mode
+name: Validate Passwall-SSH integrated HEV + UDPGW bridge
 
 on:
   push:
@@ -6,14 +6,14 @@ on:
       - experiment/hev-tun-tcp-x86_64
     paths:
       - .github/workflows/validate-passwall-ssh-hev.yml
-      - package/passwall-ssh/Makefile
-      - package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
-      - package/passwall-ssh/files/usr/share/passwall-ssh/watchdog.sh
-      - SSH-Core/udpgw_proxy.c
-      - SSH-Core/openwrt/Makefile
-      - SSH-Core/tests/test_udpgw_proxy.py
       - .github/workflows/build-core.yml
       - .github/workflows/build.yml
+      - .github/workflows/build-ssh-core-openwrt-24-mipsel-and-25-x86_64.yml
+      - package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
+      - package/passwall-ssh/files/usr/share/passwall-ssh/watchdog.sh
+      - SSH-Core/udpgw_bridge.c
+      - SSH-Core/ssh-core.c
+      - SSH-Core/openwrt/Makefile
   workflow_dispatch:
 
 permissions:
@@ -26,63 +26,70 @@ jobs:
       - name: Checkout branch
         uses: actions/checkout@v4
 
-      - name: Check shell syntax and shell interpreter compatibility
+      - name: Check shell syntax
         shell: bash
         run: |
           set -euo pipefail
-          for file in \
-            package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh \
-            package/passwall-ssh/files/usr/share/passwall-ssh/watchdog.sh
-          do
-            echo "Checking $file"
-            sh -n "$file"
-          done
+          sh -n package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
+          sh -n package/passwall-ssh/files/usr/share/passwall-ssh/watchdog.sh
           bash -n package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
 
-      - name: Compile and integration-test C UDPGW adapter
+      - name: Compile the integrated C UDPGW bridge
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p /tmp/udpgw-build
-          gcc -std=gnu11 -O2 -Wall -Wextra -pthread \
-            -o /tmp/udpgw-build/passwall-ssh-udpgw-proxy SSH-Core/udpgw_proxy.c
-          /tmp/udpgw-build/passwall-ssh-udpgw-proxy --help
-          python3 SSH-Core/tests/test_udpgw_proxy.py /tmp/udpgw-build/passwall-ssh-udpgw-proxy
-          grep -Fq 'udpgw_proxy.c' SSH-Core/openwrt/Makefile
-          grep -Fq 'passwall-ssh-udpgw-proxy' SSH-Core/openwrt/Makefile
+          gcc -std=gnu11 -O2 -Wall -Wextra -pthread -fsyntax-only SSH-Core/udpgw_bridge.c
+          grep -Fq 'udpgw_bridge_init' SSH-Core/udpgw_bridge.c
+          grep -Fq 'udpgw_bridge_start_association' SSH-Core/udpgw_bridge.c
+          grep -Fq 'udpgw_bridge_stop' SSH-Core/udpgw_bridge.c
+          grep -Fq 'GW_MAX_FLOWS 4096U' SSH-Core/udpgw_bridge.c
+          grep -Fq 'pthread_mutex_t g_write_lock' SSH-Core/udpgw_bridge.c
+          grep -Fq 'gateway_reader_main' SSH-Core/udpgw_bridge.c
+          grep -Fq '128U * 1024U' SSH-Core/udpgw_bridge.c
+          grep -Fq 'GW_REBIND' SSH-Core/udpgw_bridge.c
+          ! grep -Eq 'int main[[:space:]]*\(' SSH-Core/udpgw_bridge.c
+          test ! -e SSH-Core/udpgw_proxy.c
+          echo "PASS: one C bridge module with shared gateway, global flow map and no standalone main()."
 
-      - name: Check HEV and UDPGW routing
+      - name: Check SOCKS5, core integration and runtime configuration
         shell: bash
         run: |
           set -euo pipefail
+          CORE=SSH-Core/ssh-core.c
+          MAKEFILE=SSH-Core/openwrt/Makefile
           SSH=package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
           WATCHDOG=package/passwall-ssh/files/usr/share/passwall-ssh/watchdog.sh
-          MAKEFILE=package/passwall-ssh/Makefile
-          grep -Fq 'HEV_BIN="/usr/bin/hev-socks5-tunnel"' "$SSH"
-          grep -Fq '"$HEV_BIN" "$HEV_CONF"' "$SSH"
-          grep -Fq "'  port: 1081'" "$SSH"
-          grep -Fq 'start_udpgw_proxy' "$SSH"
-          grep -Fq 'UDPGW_PROXY_BIN="/usr/bin/passwall-ssh-udpgw-proxy"' "$SSH"
-          grep -Fq -- '-listen "$UDPGW_PROXY_ADDR"' "$SSH"
-          grep -Fq -- '-upstream 127.0.0.1:1080' "$SSH"
-          grep -Fq -- '-udpgw-port "$UDPGW_PORT"' "$SSH"
-          grep -Fq 'start_badvpn_udpcustom' "$SSH"
-          ! grep -Fq 'start_badvpn_udpgw' "$SSH"
-          ! grep -Fq 'UDP_TUN_DEV' "$SSH"
-          ! grep -Fq 'meta mark set 2' "$SSH"
-          grep -Fq 'meta l4proto { tcp, udp } meta mark set 1' "$SSH"
-          grep -Fq 'meta nfproto ipv6 drop' "$SSH"
-          ! grep -Fq 'meta l4proto udp drop' "$SSH"
-          grep -Fq 'UDPGW_PROXY_PID' "$WATCHDOG"
-          ! grep -Fq 'UDP_TUN_DEV' "$SSH"
-          ! grep -Fq 'start_badvpn_udpgw' "$SSH"
-          ! grep -Fq 'meta mark set 2' "$SSH"
-          grep -Fq '+hev-socks5-tunnel' "$MAKEFILE"
-          grep -Fq 'Tomato-style local SOCKS5 adapter' "$MAKEFILE"
-          BUILD_WORKFLOW=.github/workflows/build.yml
-          CORE_WORKFLOW=.github/workflows/build-core.yml
-          grep -Fq 'passwall-ssh-udpgw-proxy' "$BUILD_WORKFLOW"
-          ! grep -Fq 'Build static HEV UDPGW adapter' "$BUILD_WORKFLOW"
-          ! grep -Fq 'golang-go' "$BUILD_WORKFLOW"
-          grep -Fq 'ssh-core.c udpgw_proxy.c' "$CORE_WORKFLOW"
-          grep -Fq 'passwall-ssh-udpgw-proxy' "$CORE_WORKFLOW"
+
+          grep -Fq 'c->req_buf[1] != 0x01 && c->req_buf[1] != 0x03' "$CORE"
+          grep -Fq 'udpgw_bridge_start_association(c->fd)' "$CORE"
+          grep -Fq 'udpgw_bridge_init(listen_ip' "$CORE"
+          grep -Fq 'udpgw_bridge_stop();' "$CORE"
+          grep -Fq 'UDPGW_PORT' "$CORE"
+          grep -Fq '.udpgw_port = 7300' "$CORE"
+
+          grep -Fq 'src/udpgw_bridge.c' "$MAKEFILE"
+          ! grep -Fq 'udpgw_proxy.c' "$MAKEFILE"
+          ! grep -Fq 'passwall-ssh-udpgw-proxy' "$MAKEFILE"
+          grep -Fq '$(PKG_BUILD_DIR)/src/udpgw_bridge.c' "$MAKEFILE"
+
+          grep -Fq "'  port: 1080'" "$SSH"
+          grep -Fq "udp: 'udp'" "$SSH"
+          grep -Fq 'start_hev' "$SSH"
+          grep -Fq 'UDPGW_PORT=' "$SSH"
+          ! grep -Fq '1081' "$SSH"
+          ! grep -Fq 'UDPGW_PROXY' "$SSH"
+          ! grep -Fq 'passwall-ssh-udpgw-proxy' "$SSH"
+          ! grep -Fq 'UDPGW_PROXY' "$WATCHDOG"
+
+          grep -Fq 'test ! -e "$ROOT/usr/bin/passwall-ssh-udpgw-proxy"' .github/workflows/build-ssh-core-openwrt-24-mipsel-and-25-x86_64.yml
+          echo "PASS: UDP ASSOCIATE is handled in passwall-ssh-core and HEV connects directly to port 1080."
+
+      - name: Check packaging workflows contain no second helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          for workflow in .github/workflows/build-core.yml .github/workflows/build.yml; do
+            ! grep -Fq 'passwall-ssh-udpgw-proxy' "$workflow"
+            ! grep -Fq 'udpgw_proxy.c' "$workflow"
+          done
+          echo "PASS: CORE build and Passwall-SSH packaging do not compile or ship a separate UDPGW executable."

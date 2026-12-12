@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=passwall-ssh-core
 PKG_VERSION:=1.0.1
-PKG_RELEASE:=7
+PKG_RELEASE:=8
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 PKG_BUILD_PARALLEL:=1
@@ -26,13 +26,13 @@ endef
 define Package/passwall-ssh-core/description
  A non-blocking libssh2 SSH relay that multiplexes local SOCKS5 clients
  over a single SSH session, with a dedicated TLS engine and bounded I/O workers.
- Also includes a local SOCKS5 adapter that transports UDP ASSOCIATE through
- the server UDPGW protocol using the existing SSH SOCKS5 CONNECT tunnel.
+ Handles SOCKS5 UDP ASSOCIATE inside the core executable and multiplexes
+ all UDP flows over one shared SSH direct-tcpip channel to the server UDPGW.
 endef
 
 define Build/Prepare
 	test -s ./src/ssh-core.c
-	test -s ./src/udpgw_proxy.c
+	test -s ./src/udpgw_bridge.c
 	test -s ./src/client_capacity.h
 	test -s ./src/chacha_runtime_config.h
 	test -s ./src/client_event_token.h
@@ -57,21 +57,18 @@ define Build/Compile
 		$(PKG_BUILD_DIR)/src/ssh-core.c $(PKG_BUILD_DIR)/src/tls_engine.c \
 		$(PKG_BUILD_DIR)/src/io_worker_pool.c $(PKG_BUILD_DIR)/src/client_lifetime.c \
 		$(PKG_BUILD_DIR)/src/io_worker_completion_tracker.c \
+		$(PKG_BUILD_DIR)/src/udpgw_bridge.c \
 		-L$(STAGING_DIR)/usr/lib $(TARGET_LDFLAGS) \
 		-Wl,-rpath-link,$(STAGING_DIR)/usr/lib \
 		-Wl,-rpath,/usr/lib/passwall-ssh \
 		-pthread -Wl,--as-needed -lssh2 -lssl -lcrypto $(CORE_ARCH_LDLIBS)
 	test -x $(PKG_BUILD_DIR)/passwall-ssh-core
-	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) -std=gnu11 -pthread -Wall -Wextra \
-		-o $(PKG_BUILD_DIR)/passwall-ssh-udpgw-proxy $(PKG_BUILD_DIR)/src/udpgw_proxy.c -pthread
-	test -x $(PKG_BUILD_DIR)/passwall-ssh-udpgw-proxy
 endef
 
 define Package/passwall-ssh-core/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_DIR) $(1)/usr/lib/passwall-ssh
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/passwall-ssh-core $(1)/usr/bin/passwall-ssh-core
-	$(INSTALL_BIN) $(PKG_BUILD_DIR)/passwall-ssh-udpgw-proxy $(1)/usr/bin/passwall-ssh-udpgw-proxy
 	# Keep the patched libssh2 private to this core; the executable RUNPATH points here.
 	test -e $(STAGING_DIR)/usr/lib/libssh2.so.1
 	$(CP) $(STAGING_DIR)/usr/lib/libssh2.so.1* $(1)/usr/lib/passwall-ssh/

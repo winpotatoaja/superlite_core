@@ -10,10 +10,7 @@ BYPASS_PREF="11520"
 ROUTE_PREF="11530"
 BADVPN_BIN="/usr/bin/badvpn-tun2socks"
 BADVPN_LOG="/var/run/passwall-ssh-udpcustom/badvpn.log"
-UDPGW_PROXY_BIN="/usr/bin/passwall-ssh-udpgw-proxy"
-UDPGW_PROXY_PID="/var/run/passwall-ssh-udpgw-proxy.pid"
-UDPGW_PROXY_LOG="/var/run/passwall-ssh-udpgw-proxy.log"
-UDPGW_PROXY_ADDR="127.0.0.1:1081"
+CORE_SOCKS_ADDR="127.0.0.1:1080"
 HEV_BIN="/usr/bin/hev-socks5-tunnel"
 HEV_CONF="/var/run/passwall-ssh-hev.yml"
 HEV_LOG="/var/run/passwall-ssh-hev.log"
@@ -218,7 +215,7 @@ write_hev_config() {
             "  icmp: 'off'" \
             'socks5:' \
             '  address: 127.0.0.1' \
-            '  port: 1081' \
+            '  port: 1080' \
             "  udp: 'udp'" \
             'misc:' \
             '  log-file: stderr' \
@@ -276,7 +273,7 @@ start_hev() {
 
         if ip link show "$TUN_DEV" 2>/dev/null | grep -q "UP"; then
             relax_rp_filter
-            log "HEV is ready on $TUN_DEV (TCP + UDPGW via SOCKS5 $UDPGW_PROXY_ADDR)."
+            log "HEV is ready on $TUN_DEV (TCP + UDPGW integrated in passwall-ssh-core at $CORE_SOCKS_ADDR)."
             return 0
         fi
 
@@ -344,54 +341,13 @@ start_badvpn_udpcustom() {
 }
 
 
-start_udpgw_proxy() {
-    local _wait=0
-    local _pid=""
-
-    [ -x "$UDPGW_PROXY_BIN" ] || {
-        fatal "HEV UDPGW adapter not found at $UDPGW_PROXY_BIN."
-        return 1
-    }
-
-    rm -f "$UDPGW_PROXY_PID"
-    : > "$UDPGW_PROXY_LOG"
-    "$UDPGW_PROXY_BIN" \
-        -listen "$UDPGW_PROXY_ADDR" \
-        -upstream 127.0.0.1:1080 \
-        -udpgw-port "$UDPGW_PORT" \
-        >> "$UDPGW_PROXY_LOG" 2>&1 &
-    _pid=$!
-    printf '%s\n' "$_pid" > "$UDPGW_PROXY_PID"
-
-    while [ "$_wait" -lt 5 ]; do
-        _pid=$(cat "$UDPGW_PROXY_PID" 2>/dev/null)
-        if [ -z "$_pid" ] || ! pid_is_running "$_pid"; then
-            [ -s "$UDPGW_PROXY_LOG" ] && tail -n 12 "$UDPGW_PROXY_LOG" >> "$LOG"
-            fatal "HEV UDPGW adapter exited during startup."
-            return 1
-        fi
-        if { netstat -lnt 2>/dev/null; ss -lnt 2>/dev/null; } |
-            grep -qE "[:.]1081([[:space:]]|$)"; then
-            log "UDPGW adapter ready on $UDPGW_PROXY_ADDR -> SSH SOCKS5 127.0.0.1:1080 -> server 127.0.0.1:$UDPGW_PORT."
-            return 0
-        fi
-        sleep 1
-        _wait=$((_wait + 1))
-    done
-
-    [ -s "$UDPGW_PROXY_LOG" ] && tail -n 12 "$UDPGW_PROXY_LOG" >> "$LOG"
-    fatal "HEV UDPGW adapter did not listen on $UDPGW_PROXY_ADDR."
-    return 1
-}
-
 start_tun_engine() {
     if [ "$MODE" = "udpcustom" ]; then
         # UDP Custom keeps its direct SOCKS5 UDP ASSOCIATE path.
         create_tun || return 1
         start_badvpn_udpcustom
     else
-        # HEV handles TCP and UDP; the local SOCKS5 adapter maps UDP ASSOCIATE to UDPGW.
-        start_udpgw_proxy || return 1
+        # HEV uses the core's own SOCKS5 listener for TCP CONNECT and UDP ASSOCIATE.
         start_hev
     fi
 }
@@ -721,7 +677,7 @@ start_smartdns() {
         fi
         return 0
     else
-        log "HEV TCP + UDPGW adapter mode active; no BadVPN TUN process is used. IPv6 remains blocked."
+        log "HEV TCP + integrated shared-channel UDPGW mode active; no BadVPN TUN process is used. IPv6 remains blocked."
     fi
 }
 
@@ -761,7 +717,7 @@ start() {
 stop() {
     log "Stopping service and cleaning rules..."
 
-    for PID_FILE in "$TUN2SOCKS_PID" "$UDPGW_PROXY_PID"; do
+    for PID_FILE in "$TUN2SOCKS_PID"; do
         if [ -f "$PID_FILE" ]; then
             PID=$(cat "$PID_FILE" 2>/dev/null)
             if [ -n "$PID" ]; then
@@ -772,7 +728,7 @@ stop() {
             rm -f "$PID_FILE"
         fi
     done
-    rm -f "$BADVPN_LOG" "$HEV_CONF" "$HEV_LOG" "$UDPGW_PROXY_LOG"
+    rm -f "$BADVPN_LOG" "$HEV_CONF" "$HEV_LOG"
 
     ip link del "$TUN_DEV" 2>/dev/null
     # Remove leftovers from the earlier two-TUN experiment.

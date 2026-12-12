@@ -6,7 +6,6 @@ PAYLOAD_FILE="/usr/share/passwall-ssh/passwall-ssh.payload"
 CORE_BIN="/usr/bin/passwall-ssh-core"
 CORE_PID_FILE="/var/run/passwall-ssh-core.pid"
 TUN2SOCKS_PID="/var/run/passwall-ssh-tun2socks.pid"
-UDPGW_PROXY_PID="/var/run/passwall-ssh-udpgw-proxy.pid"
 RETRY_FILE="/tmp/etc/passwall-ssh.retry"
 STATE_FILE="/tmp/etc/passwall-ssh.state"
 AUTH_FAILED_FILE="/tmp/etc/passwall-ssh.auth_failed"
@@ -238,13 +237,6 @@ while true; do
         TUN_PID="$(cat "$TUN2SOCKS_PID" 2>/dev/null)"
         if ! pid_is_running "$TUN_PID"; then
             trigger_restart "FATAL: HEV/BadVPN TCP TUN engine crashed or died!"
-        fi
-    fi
-
-    if [ -f "$UDPGW_PROXY_PID" ]; then
-        UDPGW_PID="$(cat "$UDPGW_PROXY_PID" 2>/dev/null)"
-        if ! pid_is_running "$UDPGW_PID"; then
-            trigger_restart "FATAL: HEV UDPGW adapter crashed or died!"
         fi
     fi
 

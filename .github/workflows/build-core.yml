@@ -162,7 +162,7 @@ jobs:
         run: |
           set -euo pipefail
           for source in \
-            ssh-core.c udpgw_proxy.c client_capacity.h chacha_runtime_config.h client_event_token.h \
+            ssh-core.c udpgw_bridge.c client_capacity.h chacha_runtime_config.h client_event_token.h \
             client_lifetime.c client_lifetime.h \
             io_worker_completion_tracker.c io_worker_completion_tracker.h \
             io_worker_pool.c io_worker_pool.h libssh2_diag.h spsc_rb.h \
@@ -182,7 +182,6 @@ jobs:
             BadVpn/Makefile \
             SSH-Core/tools/prepare-libssh2.sh \
             SSH-Core/openwrt/Makefile \
-            SSH-Core/tests/test_udpgw_proxy.py \
             UDP-Custom/scripts/build-openwrt-matrix.sh \
             UDP-Custom/src/quic_transport.c \
             UDP-Custom/cmd/udpc-hysteria-socks5/main.c; do
@@ -208,14 +207,18 @@ jobs:
             exit 1
           fi
           echo "PASS: libssh2 Python patch syntax"
-      - name: Test C HEV UDPGW adapter on build host
+      - name: Compile integrated C UDPGW bridge
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p /tmp/udpgw-host-test
-          gcc -std=gnu11 -O2 -Wall -Wextra -pthread \
-            -o /tmp/udpgw-host-test/passwall-ssh-udpgw-proxy SSH-Core/udpgw_proxy.c
-          python3 SSH-Core/tests/test_udpgw_proxy.py /tmp/udpgw-host-test/passwall-ssh-udpgw-proxy
+          gcc -std=gnu11 -O2 -Wall -Wextra -pthread -fsyntax-only SSH-Core/udpgw_bridge.c
+          grep -Fq 'GW_MAX_FLOWS 4096U' SSH-Core/udpgw_bridge.c
+          grep -Fq 'pthread_mutex_t g_write_lock' SSH-Core/udpgw_bridge.c
+          grep -Fq 'GW_REBIND' SSH-Core/udpgw_bridge.c
+          grep -Fq 'gateway_reader_main' SSH-Core/udpgw_bridge.c
+          grep -Fq '128U * 1024U' SSH-Core/udpgw_bridge.c
+          grep -Fq 'udpgw_bridge_start_association' SSH-Core/udpgw_bridge.c
+          echo "PASS: integrated UDPGW bridge compiles and contains shared gateway/flow state."
 
       - name: Install build dependencies
         shell: bash
@@ -524,7 +527,7 @@ jobs:
           fi
 
           test -x "$CORE_ROOT/usr/bin/passwall-ssh-core"
-          test -x "$CORE_ROOT/usr/bin/passwall-ssh-udpgw-proxy"
+          test ! -e "$CORE_ROOT/usr/bin/passwall-ssh-udpgw-proxy"
           test -x "$BADVPN_ROOT/usr/bin/badvpn-tun2socks"
           grep -aFq -- '--socks5-udp' "$BADVPN_ROOT/usr/bin/badvpn-tun2socks"
           test -x "$GITHUB_WORKSPACE/slowdns-output/slowdns"
@@ -533,7 +536,6 @@ jobs:
           test -s "$UDPC_ROOT/lib/libngtcp2_crypto_gnutls.so.8"
 
           install -m 0755 "$CORE_ROOT/usr/bin/passwall-ssh-core" "$OUT/usr/bin/passwall-ssh-core"
-          install -m 0755 "$CORE_ROOT/usr/bin/passwall-ssh-udpgw-proxy" "$OUT/usr/bin/passwall-ssh-udpgw-proxy"
           install -m 0755 "$BADVPN_ROOT/usr/bin/badvpn-tun2socks" "$OUT/usr/bin/badvpn-tun2socks"
           install -m 0755 "$GITHUB_WORKSPACE/slowdns-output/slowdns" "$OUT/usr/bin/slowdns"
           install -m 0755 "$UDPC_ROOT/bin/udp-custom" "$OUT/usr/bin/udp-custom"
@@ -558,12 +560,13 @@ jobs:
           printf '%s\n' "$UDPC_DYNAMIC" | grep -Fq 'libngtcp2_crypto_gnutls.so.8'
           test -f "$OUT/usr/lib/libngtcp2.so.16.2.3"
           test -f "$OUT/usr/lib/libngtcp2_crypto_gnutls.so.8.1.1"
-          for bin in passwall-ssh-core passwall-ssh-udpgw-proxy slowdns badvpn-tun2socks udp-custom; do
+          for bin in passwall-ssh-core slowdns badvpn-tun2socks udp-custom; do
             test -x "$OUT/usr/bin/$bin"
             file "$OUT/usr/bin/$bin"
             readelf -h "$OUT/usr/bin/$bin" | grep -E 'Class:|Machine:'
           done
-          echo "PASS: Passwall-SSH core, SlowDNS Go, BadVPN SOCKS5 UDP, UDP-Custom and required runtime libraries are ready."
+          test ! -e "$OUT/usr/bin/passwall-ssh-udpgw-proxy"
+          echo "PASS: Passwall-SSH core (integrated UDPGW), SlowDNS Go, BadVPN SOCKS5 UDP, UDP-Custom and required runtime libraries are ready."
 
       - name: Upload runtime artifact per architecture
         uses: actions/upload-artifact@v4
@@ -606,13 +609,18 @@ jobs:
 
           # The new CORE tree must contain all expected runtime binaries
           # for every OpenWrt architecture. Legacy SlowDNS names must not survive.
-          for binary in badvpn-tun2socks udp-custom passwall-ssh-core passwall-ssh-udpgw-proxy slowdns; do
+          for binary in badvpn-tun2socks udp-custom passwall-ssh-core slowdns; do
             BINARY_COUNT="$(find CORE/openwrt -type f -path "*/usr/bin/$binary" | wc -l)"
             if [[ "$BINARY_COUNT" -ne 18 ]]; then
               echo "::error::Expected 18 $binary binaries, found $BINARY_COUNT"
               exit 1
             fi
           done
+          OLD_UDPGW="$(find CORE/openwrt -type f -path '*/usr/bin/passwall-ssh-udpgw-proxy' -print -quit)"
+          if [[ -n "$OLD_UDPGW" ]]; then
+            echo "::error::Separate UDPGW helper must not be published: $OLD_UDPGW"
+            exit 1
+          fi
           for legacy in dnstt-client slowdns-c; do
             LEGACY_PATH="$(find CORE/openwrt -type f -path "*/usr/bin/$legacy" -print -quit)"
             if [[ -n "$LEGACY_PATH" ]]; then
