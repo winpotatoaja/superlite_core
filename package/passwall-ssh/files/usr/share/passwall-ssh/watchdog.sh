@@ -90,8 +90,8 @@ trigger_restart() {
 
         if [ "$RETRY_COUNT" -ge 30 ]; then
             log "$REASON"
-            echo "<font color=\"#FF0000\">[$(date '+%Y-%m-%d %H:%M:%S')] WARNING: Service has been forcefully stopped to prevent excessive CPU and RAM usage.</font>" >> "$LOG"
-            echo "<font color=\"#FF0000\">[$(date '+%Y-%m-%d %H:%M:%S')] Please check your network connection, upstream connectivity, server availability, and VPN/SSH configuration before restarting the service.</font>" >> "$LOG"
+            echo "<font color=\"#FFA500\">[$(date '+%Y-%m-%d %H:%M:%S')] WARNING: Service has been forcefully stopped to prevent excessive CPU and RAM usage.</font>" >> "$LOG"
+            echo "<font color=\"#FFA500\">[$(date '+%Y-%m-%d %H:%M:%S')] Please check your network connection, upstream connectivity, server availability, and VPN/SSH configuration before restarting the service.</font>" >> "$LOG"
             rm -f "$RETRY_FILE"
             trigger_stop
         fi
@@ -124,7 +124,7 @@ handle_startup_events() {
     fi
 
     if [ -f "$AUTH_FAILED_FILE" ]; then
-        echo "<font color=\"#FF0000\">[$(date '+%Y-%m-%d %H:%M:%S')] FAILED: Check Username/Password</font>" >> "$LOG"
+        echo "<font color=\"#FFA500\">[$(date '+%Y-%m-%d %H:%M:%S')] FAILED: Check Username/Password</font>" >> "$LOG"
         rm -f "$AUTH_FAILED_FILE"
         trigger_stop
     fi
@@ -146,8 +146,8 @@ check_ipv6() {
     HAS_IPV6_ROUTE=$(ip -6 route show default dev "$UPSTREAM_IF" 2>/dev/null)
 
     if [ -n "$HAS_IPV6_IP" ] || [ -n "$HAS_IPV6_ROUTE" ]; then
-        echo "<font color=\"#FF0000\">[$(date '+%Y-%m-%d %H:%M:%S')] FATAL: Public IPv6 detected on ($UPSTREAM_IF)!</font>" >> "$LOG"
-        echo "<font color=\"#FF0000\">[$(date '+%Y-%m-%d %H:%M:%S')] Service stopped. Please Disable IPv6!</font>" >> "$LOG"
+        echo "<font color=\"#FFA500\">[$(date '+%Y-%m-%d %H:%M:%S')] FATAL: Public IPv6 detected on ($UPSTREAM_IF)!</font>" >> "$LOG"
+        echo "<font color=\"#FFA500\">[$(date '+%Y-%m-%d %H:%M:%S')] Service stopped. Please Disable IPv6!</font>" >> "$LOG"
         trigger_stop
     fi
 }
