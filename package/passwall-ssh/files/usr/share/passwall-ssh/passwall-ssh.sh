@@ -611,7 +611,7 @@ start_smartdns() {
         if nslookup github.com 1.1.1.1 >/dev/null 2>&1; then
             echo "<font color=\"#00FFFF\">[$(date '+%Y-%m-%d %H:%M:%S')] NICE! Server supports UDP</font>" >> "$LOG"
         else
-            log "WARNING: Server does not support UDP, or check the UDPGW port (default: 7300)."
+            echo "<font color=\"#FFFF00\">[$(date '+%Y-%m-%d %H:%M:%S')] WARNING: Server does not support UDP, or check the UDPGW port (default: 7300).</font>" >> "$LOG"
         fi
     fi
 }
