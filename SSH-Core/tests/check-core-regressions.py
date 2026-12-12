@@ -241,4 +241,15 @@ require('log_red("Upstream forced teardown:' in core and
         "stalled_channels" in core and "incomplete_channels" in core,
         "aggregate upstream teardown diagnostics are missing")
 
-print("PASS: ten SSH-Core regression guard groups")
+# 11. Runtime uses 3-second SSH probes with a bounded 12-second reply timeout.
+apply_script = (ROOT.parent / "package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-apply.sh").read_text()
+timeout_helper = section(core, "static long long keepalive_reply_timeout_ms",
+                         "static void note_keepalive_probe_sent")
+require('write_env KEEPALIVE "3"' in apply_script,
+        "runtime SSH keepalive interval is not three seconds")
+require("interval * 3000LL" in timeout_helper and
+        "timeout_ms < 12000LL" in timeout_helper and
+        "timeout_ms = 12000LL" in timeout_helper,
+        "3-second keepalive reply timeout is not bounded at twelve seconds")
+
+print("PASS: eleven SSH-Core regression guard groups")
