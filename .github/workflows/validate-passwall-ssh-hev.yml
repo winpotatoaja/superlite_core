@@ -1,4 +1,4 @@
-name: Validate Passwall-SSH HEV TCP mode
+name: Validate Passwall-SSH HEV + UDPGW mode
 
 on:
   push:
@@ -9,6 +9,7 @@ on:
       - package/passwall-ssh/Makefile
       - package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
       - package/passwall-ssh/files/usr/share/passwall-ssh/watchdog.sh
+      - package/passwall-ssh/src/passwall-ssh-udpgw-forward.c
   workflow_dispatch:
 
 permissions:
@@ -33,18 +34,38 @@ jobs:
             sh -n "$file"
           done
 
-      - name: Check HEV TCP-only wiring
+      - name: Build UDPGW bridge
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC=package/passwall-ssh/src/passwall-ssh-udpgw-forward.c
+          cc -std=c11 -O2 -Wall -Wextra -Werror "$SRC" -o /tmp/passwall-ssh-udpgw-forward
+          set +e
+          /tmp/passwall-ssh-udpgw-forward 0 1080 7300 >/tmp/udpgw-usage.txt 2>&1
+          status=$?
+          set -e
+          test "$status" -eq 2
+          grep -Fq 'Usage:' /tmp/udpgw-usage.txt
+
+      - name: Check HEV and UDPGW routing
         shell: bash
         run: |
           set -euo pipefail
           SSH=package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
+          WATCHDOG=package/passwall-ssh/files/usr/share/passwall-ssh/watchdog.sh
           MAKEFILE=package/passwall-ssh/Makefile
           grep -Fq 'HEV_BIN="/usr/bin/hev-socks5-tunnel"' "$SSH"
           grep -Fq '"$HEV_BIN" "$HEV_CONF"' "$SSH"
           grep -Fq 'start_badvpn_udpcustom' "$SSH"
           grep -Fq -- '--socks5-udp' "$SSH"
-          grep -Fq 'meta l4proto udp drop' "$SSH"
+          grep -Fq 'start_badvpn_udpgw' "$SSH"
+          grep -Fq -- '--udpgw-remote-server-addr' "$SSH"
+          grep -Fq 'passwall-ssh-udpgw-forward' "$SSH"
+          grep -Fq 'UDP_ROUTE_TABLE="101"' "$SSH"
+          grep -Fq 'meta l4proto udp meta mark set 2' "$SSH"
           grep -Fq 'meta nfproto ipv6 drop' "$SSH"
-          grep -Fq 'DNS_PROTO="TCP"' "$SSH"
+          ! grep -Fq 'meta l4proto udp drop' "$SSH"
+          grep -Fq 'UDP_TUN2SOCKS_PID' "$WATCHDOG"
+          grep -Fq 'UDPGW_FORWARD_PID' "$WATCHDOG"
           grep -Fq '+hev-socks5-tunnel' "$MAKEFILE"
-          ! grep -Fq -- '--udpgw-remote-server-addr' "$SSH"
+          grep -Fq 'passwall-ssh-udpgw-forward' "$MAKEFILE"
