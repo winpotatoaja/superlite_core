@@ -47,6 +47,8 @@ jobs:
           grep -Fq 'gateway_reader_main' SSH-Core/udpgw_bridge.c
           grep -Fq '128U * 1024U' SSH-Core/udpgw_bridge.c
           grep -Fq 'GW_REBIND' SSH-Core/udpgw_bridge.c
+          grep -Fq 'pthread_mutex_lock(&g_write_lock);' SSH-Core/udpgw_bridge.c
+          grep -Fq 'assoc->udp_fd = udp;' SSH-Core/udpgw_bridge.c
           ! grep -Eq 'int main[[:space:]]*\(' SSH-Core/udpgw_bridge.c
           test ! -e SSH-Core/udpgw_proxy.c
           echo "PASS: one C bridge module with shared gateway, global flow map and no standalone main()."

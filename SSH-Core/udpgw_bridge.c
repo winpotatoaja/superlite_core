@@ -68,6 +68,7 @@ static bridge_assoc_t *g_associations;
 static bridge_flow_t g_flows[GW_MAX_FLOWS];
 
 static int send_frame(const unsigned char *frame, size_t length);
+static int start_gateway_locked(void);
 
 static int start_detached_worker(pthread_t *thread,
                                  void *(*entry)(void *), void *argument)
@@ -424,8 +425,20 @@ static int dispatch_datagram(bridge_assoc_t *assoc,
                         &payload, &payload_len) < 0)
         return -1;
     (void)dst_len;
-    if (get_flow_id(assoc, &dst, client, client_len, &id, &rebind) < 0)
+    /*
+     * Serialize flow-ID assignment with its frame write. Otherwise a full
+     * table could LRU-rebind this conid from another association between
+     * get_flow_id() and send(), sending the older datagram after the REBIND.
+     */
+    pthread_mutex_lock(&g_write_lock);
+    if (start_gateway_locked() < 0) {
+        pthread_mutex_unlock(&g_write_lock);
         return -1;
+    }
+    if (get_flow_id(assoc, &dst, client, client_len, &id, &rebind) < 0) {
+        pthread_mutex_unlock(&g_write_lock);
+        return -1;
+    }
 
     if (dst.ss_family == AF_INET) {
         const struct sockaddr_in *a = (const struct sockaddr_in *)&dst;
@@ -459,7 +472,8 @@ static int dispatch_datagram(bridge_assoc_t *assoc,
         memcpy(frame + 3U + ip_len + 2U, payload, payload_len);
 
     {
-        int rc = send_frame(frame, frame_len);
+        int rc = send_gateway_frame_locked(frame, frame_len);
+        pthread_mutex_unlock(&g_write_lock);
         free(frame);
         return rc;
     }
@@ -715,7 +729,9 @@ static void *association_worker_main(void *opaque)
         (void)write_control_reply(assoc->control_fd, reply, sizeof(reply));
         goto done;
     }
+    pthread_mutex_lock(&g_lock);
     assoc->udp_fd = udp;
+    pthread_mutex_unlock(&g_lock);
     memcpy(reply + 8, &bound.sin_port, 2);
     if (write_control_reply(assoc->control_fd, reply, sizeof(reply)) < 0)
         goto done;
