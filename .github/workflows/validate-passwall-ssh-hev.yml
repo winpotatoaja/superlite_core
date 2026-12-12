@@ -13,6 +13,7 @@ on:
       - SSH-Core/openwrt/Makefile
       - SSH-Core/tests/test_udpgw_proxy.py
       - .github/workflows/build-core.yml
+      - .github/workflows/build.yml
   workflow_dispatch:
 
 permissions:
@@ -78,3 +79,10 @@ jobs:
           ! grep -Fq 'meta mark set 2' "$SSH"
           grep -Fq '+hev-socks5-tunnel' "$MAKEFILE"
           grep -Fq 'Tomato-style local SOCKS5 adapter' "$MAKEFILE"
+          BUILD_WORKFLOW=.github/workflows/build.yml
+          CORE_WORKFLOW=.github/workflows/build-core.yml
+          grep -Fq 'passwall-ssh-udpgw-proxy' "$BUILD_WORKFLOW"
+          ! grep -Fq 'Build static HEV UDPGW adapter' "$BUILD_WORKFLOW"
+          ! grep -Fq 'golang-go' "$BUILD_WORKFLOW"
+          grep -Fq 'ssh-core.c udpgw_proxy.c' "$CORE_WORKFLOW"
+          grep -Fq 'passwall-ssh-udpgw-proxy' "$CORE_WORKFLOW"
