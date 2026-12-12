@@ -252,4 +252,16 @@ require("interval * 3000LL" in timeout_helper and
         "timeout_ms = 12000LL" in timeout_helper,
         "3-second keepalive reply timeout is not bounded at twelve seconds")
 
-print("PASS: eleven SSH-Core regression guard groups")
+# 12. TLS endpoint fallback covers the address pool with a bounded total budget.
+require("#define TCP_CONNECT_MAX_ADDRS 32" in core and
+        "#define TLS_CONNECT_MAX_ADDR_ATTEMPTS TCP_CONNECT_MAX_ADDRS" in core,
+        "TLS fallback does not cover the full TCP candidate address limit")
+require("#define TLS_CONNECT_TOTAL_TIMEOUT_MS 25000" in core and
+        "#define TLS_HANDSHAKE_ATTEMPT_TIMEOUT_MS 4000" in core and
+        "long long overall_deadline_ms" in core and
+        "tls_connect_deadline_ms" in core,
+        "TLS fallback lacks a shared deadline and bounded per-address handshake")
+require('log_red("[TLS] TLS Engine handshake failed error=' not in core,
+        "per-address TLS handshake failure details still flood the main log")
+
+print("PASS: twelve SSH-Core regression guard groups")
