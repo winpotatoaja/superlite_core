@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=passwall-ssh-core
 PKG_VERSION:=1.0.1
-PKG_RELEASE:=6
+PKG_RELEASE:=7
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
 PKG_BUILD_PARALLEL:=1
@@ -26,6 +26,8 @@ endef
 define Package/passwall-ssh-core/description
  A non-blocking libssh2 SSH relay that multiplexes local SOCKS5 clients
  over a single SSH session, with a dedicated TLS engine and bounded I/O workers.
+ Also includes a local SOCKS5 adapter that transports UDP ASSOCIATE through
+ the server UDPGW protocol using the existing SSH SOCKS5 CONNECT tunnel.
 endef
 
 define Build/Prepare
