@@ -252,8 +252,8 @@ start_hev() {
 
     write_hev_config || return 1
 
-    # Match the previous BadVPN lifecycle: discard only a stale tun0 left by
-    # an earlier Passwall-SSH start. HEV creates and configures tun0 itself.
+    # Discard only a stale tun0 left by an earlier Passwall-SSH start.
+    # HEV creates and configures tun0 itself.
     if ip link show "$TUN_DEV" >/dev/null 2>&1; then
         ip link del "$TUN_DEV" >/dev/null 2>&1 || {
             fatal "Failed to remove stale $TUN_DEV before starting HEV."
@@ -467,8 +467,6 @@ setup_nft() {
         RULES="$RULES
         add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set 1
         add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set 1
-        add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv4 meta l4proto udp meta mark set 1
-        add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto udp meta mark set 1"
     fi
 
     echo "$RULES" | nft -f - || { fatal "Failed to apply nftables rules"; return 1; }
