@@ -104,7 +104,7 @@ log_warning() {
 }
 
 log_error() {
-    printf '<font color="#FF5555">[%s] ERROR: %s</font>\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"
+    printf '<font color="#FFA500">[%s] ERROR: %s</font>\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG"
 }
 
 route_log() {
@@ -1390,5 +1390,5 @@ write_status "$END_STATUS"
 if [ "$END_STATUS" = "ERROR" ]; then
     log_error "Service stopped due to invalid SlowDNS configuration or startup failure."
 else
-    printf '<font color="#FF0000">[%s] Service Stopped</font>\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG"
+    printf '<font color="#FFA500">[%s] Service Stopped</font>\n' "$(date '+%Y-%m-%d %H:%M:%S')" >> "$LOG"
 fi
