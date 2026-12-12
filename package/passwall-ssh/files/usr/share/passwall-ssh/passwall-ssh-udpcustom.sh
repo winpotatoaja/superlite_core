@@ -44,7 +44,7 @@ log() {
 }
 
 log_error() {
-    printf '<font color="#FF5555">[%s] UDP Custom ERROR: %s</font>\n' \
+    printf '<font color="#FFA500">[%s] UDP Custom ERROR: %s</font>\n' \
         "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
 }
 
