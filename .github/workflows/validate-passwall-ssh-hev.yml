@@ -9,7 +9,10 @@ on:
       - package/passwall-ssh/Makefile
       - package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
       - package/passwall-ssh/files/usr/share/passwall-ssh/watchdog.sh
-      - package/passwall-ssh/udpgw-proxy/**
+      - SSH-Core/udpgw_proxy.c
+      - SSH-Core/openwrt/Makefile
+      - SSH-Core/tests/test_udpgw_proxy.py
+      - .github/workflows/build-core.yml
   workflow_dispatch:
 
 permissions:
@@ -35,37 +38,17 @@ jobs:
           done
           bash -n package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
 
-      - name: Install Go
-        uses: actions/setup-go@v5
-        with:
-          go-version: '1.23.x'
-
-      - name: Test SOCKS5 UDPGW adapter
+      - name: Compile and integration-test C UDPGW adapter
         shell: bash
         run: |
           set -euo pipefail
-          cd package/passwall-ssh/udpgw-proxy
-          GO111MODULE=off go test -count=1 -v
-          GO111MODULE=off go vet
-
-      - name: Cross-compile adapter for supported OpenWrt architectures
-        shell: bash
-        run: |
-          set -euo pipefail
-          SRC=./package/passwall-ssh/udpgw-proxy
           mkdir -p /tmp/udpgw-build
-          build() {
-            name="$1"; shift
-            echo "Building $name"
-            env GO111MODULE=off CGO_ENABLED=0 GOOS=linux "$@" go build -trimpath -ldflags="-s -w -buildid=" -o "/tmp/udpgw-build/$name" "$SRC"
-            file "/tmp/udpgw-build/$name"
-          }
-          build amd64 GOARCH=amd64
-          build 386 GOARCH=386
-          build arm64 GOARCH=arm64
-          build armv7 GOARCH=arm GOARM=7
-          build mips GOARCH=mips GOMIPS=softfloat
-          build mipsle GOARCH=mipsle GOMIPS=softfloat
+          gcc -std=gnu11 -O2 -Wall -Wextra -pthread \
+            -o /tmp/udpgw-build/passwall-ssh-udpgw-proxy SSH-Core/udpgw_proxy.c
+          /tmp/udpgw-build/passwall-ssh-udpgw-proxy --help
+          python3 SSH-Core/tests/test_udpgw_proxy.py /tmp/udpgw-build/passwall-ssh-udpgw-proxy
+          grep -Fq 'udpgw_proxy.c' SSH-Core/openwrt/Makefile
+          grep -Fq 'passwall-ssh-udpgw-proxy' SSH-Core/openwrt/Makefile
 
       - name: Check HEV and UDPGW routing
         shell: bash
