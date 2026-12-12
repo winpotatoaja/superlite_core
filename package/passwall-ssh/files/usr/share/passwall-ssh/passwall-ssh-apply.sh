@@ -13,7 +13,7 @@ get_uci() {
 
 log_error() {
     mkdir -p /tmp/etc
-    printf '<font color="#FF0000">[%s] %s</font>\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
+    printf '<font color="#FFA500">[%s] %s</font>\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" >> "$LOG_FILE"
 }
 
 SELECTED="$(get_uci passwall-ssh.main.selected_profile)"
