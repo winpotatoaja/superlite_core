@@ -262,11 +262,6 @@ start_hev() {
 
         if ip link show "$TUN_DEV" 2>/dev/null | grep -q "UP"; then
             relax_rp_filter
-            if [ "$MODE" = "udpcustom" ]; then
-                log "HEV is ready on $TUN_DEV (TCP + UDP ASSOCIATE via UDP Custom SOCKS5 at $CORE_SOCKS_ADDR)."
-            else
-                log "HEV is ready on $TUN_DEV (TCP + integrated SSH-Core UDPGW at $CORE_SOCKS_ADDR)."
-            fi
             return 0
         fi
 
@@ -612,7 +607,12 @@ start_smartdns() {
         fi
         return 0
     else
-        log "HEV TCP + integrated shared-channel UDPGW mode active. IPv6 remains blocked."
+        log "Checking UDP Support | Port : $UDPGW_PORT"
+        if nslookup github.com 1.1.1.1 >/dev/null 2>&1; then
+            echo "<font color=\"#00FFFF\">[$(date '+%Y-%m-%d %H:%M:%S')] NICE! Server supports UDP</font>" >> "$LOG"
+        else
+            log "WARNING: Server does not support UDP, or check the UDPGW port (default: 7300)."
+        fi
     fi
 }
 
