@@ -22,7 +22,7 @@ jobs:
       - name: Checkout branch
         uses: actions/checkout@v4
 
-      - name: Check shell syntax
+      - name: Check shell syntax and shell interpreter compatibility
         shell: bash
         run: |
           set -euo pipefail
@@ -88,5 +88,8 @@ jobs:
           grep -Fq 'meta nfproto ipv6 drop' "$SSH"
           ! grep -Fq 'meta l4proto udp drop' "$SSH"
           grep -Fq 'UDPGW_PROXY_PID' "$WATCHDOG"
+          ! grep -Fq 'UDP_TUN_DEV' "$SSH"
+          ! grep -Fq 'start_badvpn_udpgw' "$SSH"
+          ! grep -Fq 'meta mark set 2' "$SSH"
           grep -Fq '+hev-socks5-tunnel' "$MAKEFILE"
           grep -Fq 'Tomato-style local SOCKS5 adapter' "$MAKEFILE"
