@@ -45,7 +45,6 @@ jobs:
       EXPECTED_ELF_DATA: ${{ matrix.expected_elf_data }}
       EXPECTED_ELF_MACHINE: ${{ matrix.expected_elf_machine }}
       SOURCE_REF: ${{ github.ref_name }}
-      CORE_PACKAGE_VERSION: "1.0.1-r8"
 
     steps:
       - name: Checkout requested SSH-Core source branch
@@ -77,10 +76,14 @@ jobs:
           ! grep -Fq 'passwall-ssh-udpgw-proxy' SSH-Core/openwrt/Makefile
           SOURCE_PACKAGE_VERSION="$(sed -n 's/^PKG_VERSION:=//p' SSH-Core/openwrt/Makefile)"
           SOURCE_PACKAGE_RELEASE="$(sed -n 's/^PKG_RELEASE:=//p' SSH-Core/openwrt/Makefile)"
-          if [[ "${SOURCE_PACKAGE_VERSION}-r${SOURCE_PACKAGE_RELEASE}" != "$CORE_PACKAGE_VERSION" ]]; then
-            echo "::error::SSH-Core Makefile version ${SOURCE_PACKAGE_VERSION}-r${SOURCE_PACKAGE_RELEASE} does not match requested $CORE_PACKAGE_VERSION."
+          if [[ -z "$SOURCE_PACKAGE_VERSION" || -z "$SOURCE_PACKAGE_RELEASE" ]]; then
+            echo "::error::Unable to read PKG_VERSION and PKG_RELEASE from SSH-Core/openwrt/Makefile."
             exit 1
           fi
+
+          CORE_PACKAGE_VERSION="${SOURCE_PACKAGE_VERSION}-r${SOURCE_PACKAGE_RELEASE}"
+          echo "CORE_PACKAGE_VERSION=$CORE_PACKAGE_VERSION" >> "$GITHUB_ENV"
+          echo "Resolved SSH-Core package version from Makefile: $CORE_PACKAGE_VERSION"
           sh -n SSH-Core/tools/prepare-libssh2.sh
           python3 -m py_compile SSH-Core/tools/libssh2/patches/*.py
           echo "PASS: SSH-Core source, package version $CORE_PACKAGE_VERSION and patch scripts."
