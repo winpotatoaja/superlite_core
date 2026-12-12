@@ -6927,11 +6927,6 @@ static int core_worker_run(int argc, char **argv) {
         log_red("Unable to initialize UDPGW bridge");
         goto fail_cleanup;
     }
-    if (cfg.udpgw_port > 0)
-        log_blue("UDPGW bridge enabled on remote port %d (shared channel)", cfg.udpgw_port);
-    else
-        log_yellow("UDPGW bridge disabled (UDPGW_PORT=0)");
-
     epfd = epoll_create1(0);
     if (epfd < 0) {
         log_red("epoll_create1 failed: %s", strerror(errno));
