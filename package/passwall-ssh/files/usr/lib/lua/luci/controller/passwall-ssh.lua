@@ -248,7 +248,7 @@ cleanup_temp() {
 }
 
 abort_before_stop() {
-    echo "<font color=\"#FF0000\">$*</font>" >> "$LOG_FILE"
+    echo "<font color=\"#FFA500\">$*</font>" >> "$LOG_FILE"
     rm -f /tmp/passwall-ssh.bak /tmp/passwall-ssh-slowdns.bak
     cleanup_temp
     exit 1
@@ -464,7 +464,7 @@ else
 fi
 
 if [ $INSTALL_STATUS -ne 0 ]; then
-    echo "<font color=\"#FF0000\">ERROR: Offline package installation failed (exit code $INSTALL_STATUS).</font>" >> "$LOG_FILE"
+    echo "<font color=\"#FFA500\">ERROR: Offline package installation failed (exit code $INSTALL_STATUS).</font>" >> "$LOG_FILE"
     [ -f /tmp/passwall-ssh.bak ] && cp -f /tmp/passwall-ssh.bak /etc/config/passwall-ssh
     [ -f /tmp/passwall-ssh-slowdns.bak ] && cp -f /tmp/passwall-ssh-slowdns.bak /etc/config/passwall-ssh-slowdns
     rm -f /tmp/passwall-ssh.bak /tmp/passwall-ssh-slowdns.bak
