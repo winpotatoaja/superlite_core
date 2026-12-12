@@ -715,7 +715,7 @@ stop() {
     restore_dnsmasq
     rm -f "$SMARTDNS_CONF"
     log "SmartDNS Stopped - DNS Restored"
-    echo "<font color=\"#FF0000\">[$(date '+%Y-%m-%d %H:%M:%S')] Service Stopped</font>" >> "$LOG"
+    echo "<font color=\"#FFA500\">[$(date '+%Y-%m-%d %H:%M:%S')] Service Stopped</font>" >> "$LOG"
 }
 
 case "$1" in
