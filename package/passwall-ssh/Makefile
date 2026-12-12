@@ -16,10 +16,9 @@ endef
 
 define Package/passwall-ssh/description
  LuCI application with SSH, SlowDNS and UDP Custom transport.
- Uses the official OpenWrt HEV SOCKS5 Tunnel package for TCP and UDP routing.
- A Tomato-style local SOCKS5 adapter forwards UDP ASSOCIATE through the existing
- SSH-Core SOCKS5 CONNECT session to the server UDPGW endpoint. BadVPN is not
- used in regular SSH mode; it remains available for UDP Custom mode.
+ Uses the official OpenWrt HEV SOCKS5 Tunnel package as the shared TUN frontend.
+ SSH-Core handles UDP ASSOCIATE through its integrated shared-channel UDPGW bridge.
+ UDP Custom handles UDP ASSOCIATE directly through its own QUIC SOCKS5 backend.
  Uses the official OpenWrt SmartDNS package for DNS forwarding. UDP Custom binaries and ngtcp2 GnuTLS libraries are bundled for supported
  OpenWrt 24.10 and 25.12 architectures. GnuTLS and OpenSSL remain normal
  OpenWrt runtime dependencies.

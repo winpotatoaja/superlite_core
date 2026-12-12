@@ -14,6 +14,7 @@ on:
       - SSH-Core/udpgw_bridge.c
       - SSH-Core/ssh-core.c
       - SSH-Core/openwrt/Makefile
+      - package/passwall-ssh/Makefile
   workflow_dispatch:
 
 permissions:
@@ -99,6 +100,11 @@ jobs:
           grep -Fq 'udpc_hysteria_udp_session_open_start' UDP-Custom/src/socks5.c
 
           grep -Fq 'test ! -e "$ROOT/usr/bin/passwall-ssh-udpgw-proxy"' .github/workflows/build-ssh-core-openwrt-24-mipsel-and-25-x86_64.yml
+          grep -Fq 'shared TUN frontend' package/passwall-ssh/Makefile
+          grep -Fq 'integrated shared-channel UDPGW bridge' package/passwall-ssh/Makefile
+          grep -Fq 'QUIC SOCKS5 backend' package/passwall-ssh/Makefile
+          ! grep -Fq 'BadVPN' package/passwall-ssh/Makefile
+          ! grep -Fq 'Tomato-style local SOCKS5 adapter' package/passwall-ssh/Makefile
           echo "PASS: HEV is the common TUN frontend; SSH-Core and UDP-Custom own their respective UDP ASSOCIATE transports."
 
       - name: Check packaging workflows contain no second helper
