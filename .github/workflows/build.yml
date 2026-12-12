@@ -72,7 +72,7 @@ jobs:
               i386_pentium4 mips_24kc mipsel_24kc x86_64; do
               RUNTIME_DIR="CORE/openwrt/$owrt/$arch"
               test -d "$RUNTIME_DIR"
-              for binary in passwall-ssh-core dnstt-client slowdns-c badvpn-tun2socks; do
+              for binary in passwall-ssh-core passwall-ssh-udpgw-proxy dnstt-client slowdns-c badvpn-tun2socks; do
                 test -s "$RUNTIME_DIR/usr/bin/$binary"
                 test -x "$RUNTIME_DIR/usr/bin/$binary"
               done
