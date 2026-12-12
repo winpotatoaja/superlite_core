@@ -32,6 +32,7 @@ jobs:
           set -euo pipefail
           sh -n package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
           sh -n package/passwall-ssh/files/usr/share/passwall-ssh/watchdog.sh
+          sh -n package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-udpcustom.sh
           bash -n package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
 
       - name: Compile the integrated C UDPGW bridge
@@ -82,9 +83,23 @@ jobs:
           ! grep -Fq 'UDPGW_PROXY' "$SSH"
           ! grep -Fq 'passwall-ssh-udpgw-proxy' "$SSH"
           ! grep -Fq 'UDPGW_PROXY' "$WATCHDOG"
+          ! grep -Eiq 'badvpn|--socks5-udp|start_badvpn' "$SSH"
+          grep -Fq 'start_tun_engine()' "$SSH"
+          grep -Fq 'start_hev' "$SSH"
+          ! grep -Fq 'start_badvpn_udpcustom' "$SSH"
+
+          UDPCUSTOM=package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh-udpcustom.sh
+          ! grep -Eiq 'badvpn|--socks5-udp' "$UDPCUSTOM"
+          grep -Fq 'TUN_ENGINE_PID=' "$UDPCUSTOM"
+          grep -Fq 'HEV TUN engine or tun0 stopped unexpectedly' "$UDPCUSTOM"
+          ! grep -Eiq 'badvpn|--socks5-udp' "$WATCHDOG"
+
+          # UDP-Custom itself implements SOCKS5 UDP ASSOCIATE and opens its own QUIC UDP session.
+          grep -Fq 'command == S5_UDP_ASSOC' UDP-Custom/src/socks5.c
+          grep -Fq 'udpc_hysteria_udp_session_open_start' UDP-Custom/src/socks5.c
 
           grep -Fq 'test ! -e "$ROOT/usr/bin/passwall-ssh-udpgw-proxy"' .github/workflows/build-ssh-core-openwrt-24-mipsel-and-25-x86_64.yml
-          echo "PASS: UDP ASSOCIATE is handled in passwall-ssh-core and HEV connects directly to port 1080."
+          echo "PASS: HEV is the common TUN frontend; SSH-Core and UDP-Custom own their respective UDP ASSOCIATE transports."
 
       - name: Check packaging workflows contain no second helper
         shell: bash

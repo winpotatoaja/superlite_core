@@ -5,7 +5,8 @@ ENV_FILE="/usr/share/passwall-ssh/passwall-ssh.env"
 PAYLOAD_FILE="/usr/share/passwall-ssh/passwall-ssh.payload"
 CORE_BIN="/usr/bin/passwall-ssh-core"
 CORE_PID_FILE="/var/run/passwall-ssh-core.pid"
-TUN2SOCKS_PID="/var/run/passwall-ssh-tun2socks.pid"
+# Historical PID path; this now tracks the HEV tunnel process.
+TUN_ENGINE_PID="/var/run/passwall-ssh-tun2socks.pid"
 RETRY_FILE="/tmp/etc/passwall-ssh.retry"
 STATE_FILE="/tmp/etc/passwall-ssh.state"
 AUTH_FAILED_FILE="/tmp/etc/passwall-ssh.auth_failed"
@@ -233,10 +234,10 @@ while true; do
         trigger_restart "FATAL: passwall-ssh-core PID file disappeared!"
     fi
 
-    if [ -f "$TUN2SOCKS_PID" ]; then
-        TUN_PID="$(cat "$TUN2SOCKS_PID" 2>/dev/null)"
+    if [ -f "$TUN_ENGINE_PID" ]; then
+        TUN_PID="$(cat "$TUN_ENGINE_PID" 2>/dev/null)"
         if ! pid_is_running "$TUN_PID"; then
-            trigger_restart "FATAL: HEV/BadVPN TCP TUN engine crashed or died!"
+            trigger_restart "FATAL: HEV TUN engine crashed or died!"
         fi
     fi
 

@@ -11,7 +11,8 @@ CONFIG_FILE="$RUN_DIR/udp-custom.conf"
 PID_FILE="$RUN_DIR/udp-custom.pid"
 CORE_LOG="$RUN_DIR/udp-custom.log"
 SERVER_IPS_FILE="$RUN_DIR/server.ips"
-TUN2SOCKS_PID="/var/run/passwall-ssh-tun2socks.pid"
+# HEV now owns tun0; keep the historical PID-file path for init compatibility.
+TUN_ENGINE_PID="/var/run/passwall-ssh-tun2socks.pid"
 SMARTDNS_PID="/var/run/passwall-ssh-smartdns.pid"
 STATUS_FILE="/tmp/etc/passwall-ssh.state"
 LOG_FILE="/tmp/etc/passwall-ssh.log"
@@ -258,7 +259,7 @@ stop_core() {
 }
 
 stop_all() {
-    if [ -f "$TUN2SOCKS_PID" ] || [ -f "$SMARTDNS_PID" ] || ip link show tun0 >/dev/null 2>&1; then
+    if [ -f "$TUN_ENGINE_PID" ] || [ -f "$SMARTDNS_PID" ] || ip link show tun0 >/dev/null 2>&1; then
         sh "$ROUTING_SCRIPT" stop >/dev/null 2>&1 || true
     fi
     stop_core
@@ -556,9 +557,9 @@ supervise_loop() {
                     break
                 fi
 
-                _tun_pid=$(cat "$TUN2SOCKS_PID" 2>/dev/null || true)
+                _tun_pid=$(cat "$TUN_ENGINE_PID" 2>/dev/null || true)
                 if ! pid_running "$_tun_pid" || ! ip link show tun0 >/dev/null 2>&1; then
-                    log_error "badvpn-tun2socks or tun0 stopped unexpectedly!"
+                    log_error "HEV TUN engine or tun0 stopped unexpectedly!"
                     break
                 fi
 

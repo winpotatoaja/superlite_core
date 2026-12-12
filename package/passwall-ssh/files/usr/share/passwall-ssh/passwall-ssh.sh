@@ -1,22 +1,20 @@
 #!/bin/sh
 #⚡⚡⚡
 TUN_DEV="tun0"
-TUN_IP="172.25.0.1/30"
 TUN_NET="172.25.0.0/30"
 LOG="/tmp/etc/passwall-ssh.log"
 NFT_TABLE="tunfw"
 ROUTE_TABLE="100"
 BYPASS_PREF="11520"
 ROUTE_PREF="11530"
-BADVPN_BIN="/usr/bin/badvpn-tun2socks"
-BADVPN_LOG="/var/run/passwall-ssh-udpcustom/badvpn.log"
 CORE_SOCKS_ADDR="127.0.0.1:1080"
 HEV_BIN="/usr/bin/hev-socks5-tunnel"
 HEV_CONF="/var/run/passwall-ssh-hev.yml"
 HEV_LOG="/var/run/passwall-ssh-hev.log"
 UDPCUSTOM_IPS_FILE="/var/run/passwall-ssh-udpcustom/server.ips"
 UDPCUSTOM_CORE_LOG="/var/run/passwall-ssh-udpcustom/udp-custom.log"
-TUN2SOCKS_PID="/var/run/passwall-ssh-tun2socks.pid"
+# Kept at the historical path so init cleanup remains backward-compatible.
+TUN_ENGINE_PID="/var/run/passwall-ssh-tun2socks.pid"
 # Historical PID path is retained for passwall-ssh init cleanup.
 SMARTDNS_PID="/var/run/passwall-ssh-smartdns.pid"
 SMARTDNS_CONF="/var/run/passwall-ssh-smartdns.conf"
@@ -188,15 +186,6 @@ resolve_server() {
     NFT_IP_LIST=$(echo "$ALL_BYPASS_IPS" | tr '\n' ',' | sed 's/,$//')
 }
 
-create_tun() {
-    ip link show "$TUN_DEV" >/dev/null 2>&1 && ip link del "$TUN_DEV"
-    ip tuntap add mode tun dev "$TUN_DEV" || { fatal "Failed to create TUN interface $TUN_DEV"; return 1; }
-    ip addr add "$TUN_IP" dev "$TUN_DEV" || { fatal "Failed to assign an IP address to $TUN_DEV"; return 1; }
-    ip link set "$TUN_DEV" up || { fatal "Failed to bring interface $TUN_DEV up"; return 1; }
-    relax_rp_filter
-}
-
-
 write_hev_config() {
     local TMP_CONF="${HEV_CONF}.tmp.$$"
 
@@ -240,7 +229,7 @@ start_hev() {
     local _wait=0
     local _pid=""
 
-    rm -f "$TUN2SOCKS_PID"
+    rm -f "$TUN_ENGINE_PID"
 
     [ -x "$HEV_BIN" ] || {
         fatal "HEV runtime not found at $HEV_BIN. Install the official hev-socks5-tunnel package."
@@ -261,10 +250,10 @@ start_hev() {
     : > "$HEV_LOG"
     "$HEV_BIN" "$HEV_CONF" >> "$HEV_LOG" 2>&1 </dev/null &
     _pid=$!
-    printf '%s\n' "$_pid" > "$TUN2SOCKS_PID"
+    printf '%s\n' "$_pid" > "$TUN_ENGINE_PID"
 
     while [ "$_wait" -lt 10 ]; do
-        _pid=$(cat "$TUN2SOCKS_PID" 2>/dev/null)
+        _pid=$(cat "$TUN_ENGINE_PID" 2>/dev/null)
         if [ -z "$_pid" ] || ! pid_is_running "$_pid"; then
             [ -s "$HEV_LOG" ] && tail -n 12 "$HEV_LOG" >> "$LOG"
             fatal "HEV exited or failed to create its TUN interface."
@@ -273,7 +262,11 @@ start_hev() {
 
         if ip link show "$TUN_DEV" 2>/dev/null | grep -q "UP"; then
             relax_rp_filter
-            log "HEV is ready on $TUN_DEV (TCP + UDPGW integrated in passwall-ssh-core at $CORE_SOCKS_ADDR)."
+            if [ "$MODE" = "udpcustom" ]; then
+                log "HEV is ready on $TUN_DEV (TCP + UDP ASSOCIATE via UDP Custom SOCKS5 at $CORE_SOCKS_ADDR)."
+            else
+                log "HEV is ready on $TUN_DEV (TCP + integrated SSH-Core UDPGW at $CORE_SOCKS_ADDR)."
+            fi
             return 0
         fi
 
@@ -286,70 +279,12 @@ start_hev() {
     return 1
 }
 
-start_badvpn_udpcustom() {
-    local _wait=0
-    local _pid=""
-
-    rm -f "$TUN2SOCKS_PID"
-
-    if [ ! -x "$BADVPN_BIN" ]; then
-        fatal "badvpn-tun2socks not found at $BADVPN_BIN."
-        return 1
-    fi
-
-    # UDP Custom specifically requires the UDP-associate support in BadVPN.
-    if ! "$BADVPN_BIN" --socks5-udp --help 2>&1 | grep -Fq -- "[--socks5-udp]"; then
-        fatal "Installed badvpn-tun2socks does not support --socks5-udp. Replace the binary with the updated CORE build."
-        return 1
-    fi
-
-    mkdir -p /var/run/passwall-ssh-udpcustom
-    : > "$BADVPN_LOG"
-
-    "$BADVPN_BIN" \
-        --tundev "$TUN_DEV" \
-        --netif-ipaddr 172.25.0.2 \
-        --netif-netmask 255.255.255.252 \
-        --socks-server-addr 127.0.0.1:1080 \
-        --socks5-udp \
-        --logger stdout \
-        --loglevel warning \
-        >> "$BADVPN_LOG" 2>&1 &
-
-    _pid=$!
-    printf '%s\n' "$_pid" > "$TUN2SOCKS_PID"
-
-    while [ "$_wait" -lt 5 ]; do
-        _pid=$(cat "$TUN2SOCKS_PID" 2>/dev/null)
-        if [ -z "$_pid" ] || ! pid_is_running "$_pid"; then
-            [ -s "$BADVPN_LOG" ] && tail -n 8 "$BADVPN_LOG" >> "$LOG"
-            fatal "BadVPN UDP Custom tunnel crashed or failed to start."
-            return 1
-        fi
-
-        if ip link show "$TUN_DEV" 2>/dev/null | grep -q "UP"; then
-            return 0
-        fi
-
-        sleep 1
-        _wait=$((_wait + 1))
-    done
-
-    [ -s "$BADVPN_LOG" ] && tail -n 8 "$BADVPN_LOG" >> "$LOG"
-    fatal "BadVPN did not keep $TUN_DEV UP during UDP Custom startup."
-    return 1
-}
-
-
 start_tun_engine() {
-    if [ "$MODE" = "udpcustom" ]; then
-        # UDP Custom keeps its direct SOCKS5 UDP ASSOCIATE path.
-        create_tun || return 1
-        start_badvpn_udpcustom
-    else
-        # HEV uses the core's own SOCKS5 listener for TCP CONNECT and UDP ASSOCIATE.
-        start_hev
-    fi
+    # Both backends expose SOCKS5 UDP ASSOCIATE on 127.0.0.1:1080:
+    # - SSH-Core transports UDP through its integrated shared-channel UDPGW bridge.
+    # - UDP Custom transports UDP directly through its QUIC SOCKS5 implementation.
+    # HEV is the shared TUN frontend for both profile types.
+    start_hev
 }
 setup_nft() {
     nft delete table inet "$NFT_TABLE" 2>/dev/null
@@ -672,12 +607,12 @@ start_smartdns() {
                 echo "<font color=\"#00FFFF\">[$(date '+%Y-%m-%d %H:%M:%S')] NICE! HTTPS &amp; TCP Tunnel OK</font>" >> "$LOG"
             else
                 log "WARNING: HTTPS test failed; check DNS or tun0."
-                [ -s "$BADVPN_LOG" ] && tail -n 8 "$BADVPN_LOG" >> "$LOG" || true
+                [ -s "$UDPCUSTOM_CORE_LOG" ] && tail -n 8 "$UDPCUSTOM_CORE_LOG" >> "$LOG" || true
             fi
         fi
         return 0
     else
-        log "HEV TCP + integrated shared-channel UDPGW mode active; no BadVPN TUN process is used. IPv6 remains blocked."
+        log "HEV TCP + integrated shared-channel UDPGW mode active. IPv6 remains blocked."
     fi
 }
 
@@ -717,7 +652,7 @@ start() {
 stop() {
     log "Stopping service and cleaning rules..."
 
-    for PID_FILE in "$TUN2SOCKS_PID"; do
+    for PID_FILE in "$TUN_ENGINE_PID"; do
         if [ -f "$PID_FILE" ]; then
             PID=$(cat "$PID_FILE" 2>/dev/null)
             if [ -n "$PID" ]; then
@@ -728,7 +663,7 @@ stop() {
             rm -f "$PID_FILE"
         fi
     done
-    rm -f "$BADVPN_LOG" "$HEV_CONF" "$HEV_LOG"
+    rm -f "$HEV_CONF" "$HEV_LOG"
 
     ip link del "$TUN_DEV" 2>/dev/null
     # Remove leftovers from the earlier two-TUN experiment.
