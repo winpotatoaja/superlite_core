@@ -249,10 +249,6 @@ func dialCoreSOCKS(proxyAddr, host string, port uint16) (net.Conn, error) {
 	if _, _, err := readSOCKSAddress(conn, reply[3]); err != nil {
 		return fail(err)
 	}
-	var portBytes [2]byte
-	if _, err := io.ReadFull(conn, portBytes[:]); err != nil {
-		return fail(err)
-	}
 	_ = conn.SetDeadline(time.Time{})
 	return conn, nil
 }
