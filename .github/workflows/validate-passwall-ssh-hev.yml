@@ -55,7 +55,7 @@ jobs:
           build() {
             name="$1"; shift
             echo "Building $name"
-            env CGO_ENABLED=0 GOOS=linux "$@" go build -trimpath -ldflags="-s -w -buildid=" -o "/tmp/udpgw-build/$name" "$SRC"
+            env GO111MODULE=off CGO_ENABLED=0 GOOS=linux "$@" go build -trimpath -ldflags="-s -w -buildid=" -o "/tmp/udpgw-build/$name" "$SRC"
             file "/tmp/udpgw-build/$name"
           }
           build amd64 GOARCH=amd64
