@@ -465,10 +465,10 @@ setup_nft() {
         add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set 1"
     else
         RULES="$RULES
-        add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv4 meta l4proto tcp meta mark set 1
-        add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto tcp meta mark set 1
-        add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv4 meta l4proto udp meta mark set 2
-        add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto udp meta mark set 2"
+        add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set 1
+        add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto { tcp, udp } meta mark set 1
+        add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv4 meta l4proto udp meta mark set 1
+        add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto udp meta mark set 1"
     fi
 
     echo "$RULES" | nft -f - || { fatal "Failed to apply nftables rules"; return 1; }
@@ -480,19 +480,12 @@ setup_nft() {
     nft add rule inet fw4 passwall_fwd iifname "$LAN_IF" oifname "$TUN_DEV" accept 2>/dev/null
     nft add rule inet fw4 passwall_fwd iifname "$TUN_DEV" oifname "$LAN_IF" accept 2>/dev/null
     nft add rule inet fw4 passwall_fwd iifname "$TUN_DEV" ct state established,related accept 2>/dev/null
-    if [ "$MODE" != "udpcustom" ]; then
-    fi
-
     if ! nft -a list chain inet fw4 forward 2>/dev/null | grep -q "jump passwall_fwd"; then
         nft insert rule inet fw4 forward jump passwall_fwd 2>/dev/null
     fi
 
     if ! nft -a list chain inet fw4 srcnat 2>/dev/null | grep -q "oifname \"$TUN_DEV\" masquerade"; then
         nft add rule inet fw4 srcnat oifname "$TUN_DEV" masquerade 2>/dev/null
-    fi
-    if [ "$MODE" != "udpcustom" ] &&
-       ! nft -a list chain inet fw4 srcnat 2>/dev/null | grep -q "oifname \"$UDP_TUN_DEV\" masquerade"; then
-        nft add rule inet fw4 srcnat oifname "$UDP_TUN_DEV" masquerade 2>/dev/null
     fi
 }
 
@@ -744,7 +737,7 @@ start() {
     [ -n "$LAN_SUBNET" ] || LAN_SUBNET=$(ip -4 route show dev "$LAN_IF" 2>/dev/null |
         awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ { print $1; exit }')
 
-    _def=$(ip -4 route show default 2>/dev/null | awk '$0 !~ /dev tun0/ && $0 !~ /dev tun1/ { print; exit }')
+    _def=$(ip -4 route show default 2>/dev/null | awk '$0 !~ /dev tun0/ { print; exit }')
     WAN_GW=$(printf '%s\n' "$_def" | awk '{
         for (i = 1; i <= NF; i++) if ($i == "via") { print $(i + 1); exit }
     }')
