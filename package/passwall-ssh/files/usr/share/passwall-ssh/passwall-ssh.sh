@@ -3,13 +3,24 @@
 TUN_DEV="tun0"
 TUN_IP="172.25.0.1/30"
 TUN_NET="172.25.0.0/30"
+UDP_TUN_DEV="tun1"
+UDP_TUN_IP="172.26.0.2/30"
+UDP_TUN_NET="172.26.0.0/30"
 LOG="/tmp/etc/passwall-ssh.log"
 NFT_TABLE="tunfw"
 ROUTE_TABLE="100"
+UDP_ROUTE_TABLE="101"
 BYPASS_PREF="11520"
 ROUTE_PREF="11530"
+UDP_ROUTE_PREF="11531"
 BADVPN_BIN="/usr/bin/badvpn-tun2socks"
 BADVPN_LOG="/var/run/passwall-ssh-udpcustom/badvpn.log"
+UDP_TUN2SOCKS_PID="/var/run/passwall-ssh-udpgw-tun.pid"
+UDP_TUN2SOCKS_LOG="/var/run/passwall-ssh-udpgw-tun.log"
+UDPGW_FORWARD_BIN="/usr/bin/passwall-ssh-udpgw-forward"
+UDPGW_FORWARD_PORT="17300"
+UDPGW_FORWARD_PID="/var/run/passwall-ssh-udpgw-forward.pid"
+UDPGW_FORWARD_LOG="/var/run/passwall-ssh-udpgw-forward.log"
 HEV_BIN="/usr/bin/hev-socks5-tunnel"
 HEV_CONF="/var/run/passwall-ssh-hev.yml"
 HEV_LOG="/var/run/passwall-ssh-hev.log"
@@ -109,6 +120,7 @@ relax_rp_filter() {
     sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1
     sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null 2>&1
     sysctl -w "net.ipv4.conf.$TUN_DEV.rp_filter=0" >/dev/null 2>&1
+    sysctl -w "net.ipv4.conf.$UDP_TUN_DEV.rp_filter=0" >/dev/null 2>&1
     [ -n "$LAN_IF" ] && sysctl -w "net.ipv4.conf.$LAN_IF.rp_filter=0" >/dev/null 2>&1
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
 }
@@ -271,7 +283,7 @@ start_hev() {
 
         if ip link show "$TUN_DEV" 2>/dev/null | grep -q "UP"; then
             relax_rp_filter
-            log "HEV is ready on $TUN_DEV (TCP-only, SOCKS5 127.0.0.1:1080)."
+            log "HEV is ready on $TUN_DEV for TCP (SOCKS5 127.0.0.1:1080)."
             return 0
         fi
 
@@ -338,14 +350,104 @@ start_badvpn_udpcustom() {
     return 1
 }
 
+start_udpgw_forward() {
+    local _wait=0
+    local _pid=""
+
+    [ -x "$UDPGW_FORWARD_BIN" ] || {
+        fatal "UDPGW TCP bridge not found at $UDPGW_FORWARD_BIN."
+        return 1
+    }
+
+    rm -f "$UDPGW_FORWARD_PID"
+    : > "$UDPGW_FORWARD_LOG"
+    "$UDPGW_FORWARD_BIN" "$UDPGW_FORWARD_PORT" 1080 "$UDPGW_PORT" >> "$UDPGW_FORWARD_LOG" 2>&1 &
+    _pid=$!
+    printf '%s\n' "$_pid" > "$UDPGW_FORWARD_PID"
+
+    while [ "$_wait" -lt 5 ]; do
+        _pid=$(cat "$UDPGW_FORWARD_PID" 2>/dev/null)
+        if [ -z "$_pid" ] || ! pid_is_running "$_pid"; then
+            [ -s "$UDPGW_FORWARD_LOG" ] && tail -n 8 "$UDPGW_FORWARD_LOG" >> "$LOG"
+            fatal "UDPGW TCP bridge failed to start."
+            return 1
+        fi
+        if { netstat -lnt 2>/dev/null; ss -lnt 2>/dev/null; } |
+            grep -qE "[:.]$UDPGW_FORWARD_PORT([[:space:]]|$)"; then
+            log "UDPGW bridge ready on 127.0.0.1:$UDPGW_FORWARD_PORT -> server 127.0.0.1:$UDPGW_PORT."
+            return 0
+        fi
+        sleep 1
+        _wait=$((_wait + 1))
+    done
+
+    [ -s "$UDPGW_FORWARD_LOG" ] && tail -n 8 "$UDPGW_FORWARD_LOG" >> "$LOG"
+    fatal "UDPGW TCP bridge did not listen on 127.0.0.1:$UDPGW_FORWARD_PORT."
+    return 1
+}
+
+start_badvpn_udpgw() {
+    local _wait=0
+    local _pid=""
+
+    [ -x "$BADVPN_BIN" ] || {
+        fatal "badvpn-tun2socks not found at $BADVPN_BIN."
+        return 1
+    }
+
+    if ! "$BADVPN_BIN" --udpgw-remote-server-addr 127.0.0.1:$UDPGW_FORWARD_PORT --help 2>&1 |
+        grep -Fq -- "[--udpgw-remote-server-addr"; then
+        fatal "Installed BadVPN does not support UDPGW mode. Replace it with the updated CORE build."
+        return 1
+    fi
+
+    ip link show "$UDP_TUN_DEV" >/dev/null 2>&1 && ip link del "$UDP_TUN_DEV" >/dev/null 2>&1
+    : > "$UDP_TUN2SOCKS_LOG"
+    "$BADVPN_BIN" \
+        --tundev "$UDP_TUN_DEV" \
+        --netif-ipaddr 172.26.0.2 \
+        --netif-netmask 255.255.255.252 \
+        --udpgw-remote-server-addr "127.0.0.1:$UDPGW_FORWARD_PORT" \
+        --udpgw-max-connections 128 \
+        --udpgw-connection-buffer-size 8 \
+        --logger stdout \
+        --loglevel warning \
+        >> "$UDP_TUN2SOCKS_LOG" 2>&1 &
+
+    _pid=$!
+    printf '%s\n' "$_pid" > "$UDP_TUN2SOCKS_PID"
+
+    while [ "$_wait" -lt 5 ]; do
+        _pid=$(cat "$UDP_TUN2SOCKS_PID" 2>/dev/null)
+        if [ -z "$_pid" ] || ! pid_is_running "$_pid"; then
+            [ -s "$UDP_TUN2SOCKS_LOG" ] && tail -n 8 "$UDP_TUN2SOCKS_LOG" >> "$LOG"
+            fatal "BadVPN UDPGW TUN process exited during startup."
+            return 1
+        fi
+        if ip link show "$UDP_TUN_DEV" 2>/dev/null | grep -q "UP"; then
+            relax_rp_filter
+            log "BadVPN UDPGW is ready on $UDP_TUN_DEV."
+            return 0
+        fi
+        sleep 1
+        _wait=$((_wait + 1))
+    done
+
+    [ -s "$UDP_TUN2SOCKS_LOG" ] && tail -n 8 "$UDP_TUN2SOCKS_LOG" >> "$LOG"
+    fatal "BadVPN did not bring $UDP_TUN_DEV UP."
+    return 1
+}
+
 start_tun_engine() {
     if [ "$MODE" = "udpcustom" ]; then
-        # UDP Custom still uses BadVPN's SOCKS5 UDP ASSOCIATE support.
+        # UDP Custom keeps its direct SOCKS5 UDP ASSOCIATE path.
         create_tun || return 1
         start_badvpn_udpcustom
     else
-        # Regular SSH uses HEV. Its TUN device is created by HEV itself.
-        start_hev
+        # TCP goes through HEV; UDP goes through BadVPN's UDPGW protocol.
+        start_hev || return 1
+        start_udpgw_forward || return 1
+        start_badvpn_udpgw
     fi
 }
 
@@ -369,11 +471,13 @@ setup_nft() {
     RULES="$RULES
     add rule inet $NFT_TABLE prerouting ip daddr 127.0.0.0/8 accept
     add rule inet $NFT_TABLE prerouting ip daddr $TUN_NET accept
+    add rule inet $NFT_TABLE prerouting ip daddr $UDP_TUN_NET accept
     add rule inet $NFT_TABLE prerouting ip daddr 169.254.0.0/16 accept
     add rule inet $NFT_TABLE prerouting ip daddr 224.0.0.0/4 accept
     add rule inet $NFT_TABLE prerouting ip daddr 255.255.255.255 accept
     add rule inet $NFT_TABLE output ip daddr 127.0.0.0/8 accept
     add rule inet $NFT_TABLE output ip daddr $TUN_NET accept
+    add rule inet $NFT_TABLE output ip daddr $UDP_TUN_NET accept
     add rule inet $NFT_TABLE output ip daddr 169.254.0.0/16 accept
     add rule inet $NFT_TABLE output ip daddr 224.0.0.0/4 accept
     add rule inet $NFT_TABLE output ip daddr 255.255.255.255 accept"
@@ -397,12 +501,9 @@ setup_nft() {
     fi
 
     if [ "$MODE" != "udpcustom" ]; then
-        # HEV uses the SSH-Core SOCKS5 CONNECT endpoint: route TCP only.
-        # Keep LAN/gateway/DHCP exceptions above this block, but never leak UDP
-        # or IPv6 to the WAN during the TCP-only experiment.
+        # IPv4 UDP is routed through the separate BadVPN UDPGW TUN.
+        # IPv6 remains blocked until an IPv6 tunnel path is implemented.
         RULES="$RULES
-        add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv4 meta l4proto udp drop
-        add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto udp drop
         add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv6 drop
         add rule inet $NFT_TABLE output meta nfproto ipv6 drop"
     fi
@@ -423,7 +524,9 @@ setup_nft() {
     else
         RULES="$RULES
         add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv4 meta l4proto tcp meta mark set 1
-        add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto tcp meta mark set 1"
+        add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto tcp meta mark set 1
+        add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv4 meta l4proto udp meta mark set 2
+        add rule inet $NFT_TABLE output meta nfproto ipv4 meta l4proto udp meta mark set 2"
     fi
 
     echo "$RULES" | nft -f - || { fatal "Failed to apply nftables rules"; return 1; }
@@ -435,6 +538,11 @@ setup_nft() {
     nft add rule inet fw4 passwall_fwd iifname "$LAN_IF" oifname "$TUN_DEV" accept 2>/dev/null
     nft add rule inet fw4 passwall_fwd iifname "$TUN_DEV" oifname "$LAN_IF" accept 2>/dev/null
     nft add rule inet fw4 passwall_fwd iifname "$TUN_DEV" ct state established,related accept 2>/dev/null
+    if [ "$MODE" != "udpcustom" ]; then
+        nft add rule inet fw4 passwall_fwd iifname "$LAN_IF" oifname "$UDP_TUN_DEV" accept 2>/dev/null
+        nft add rule inet fw4 passwall_fwd iifname "$UDP_TUN_DEV" oifname "$LAN_IF" accept 2>/dev/null
+        nft add rule inet fw4 passwall_fwd iifname "$UDP_TUN_DEV" ct state established,related accept 2>/dev/null
+    fi
 
     if ! nft -a list chain inet fw4 forward 2>/dev/null | grep -q "jump passwall_fwd"; then
         nft insert rule inet fw4 forward jump passwall_fwd 2>/dev/null
@@ -443,6 +551,10 @@ setup_nft() {
     if ! nft -a list chain inet fw4 srcnat 2>/dev/null | grep -q "oifname \"$TUN_DEV\" masquerade"; then
         nft add rule inet fw4 srcnat oifname "$TUN_DEV" masquerade 2>/dev/null
     fi
+    if [ "$MODE" != "udpcustom" ] &&
+       ! nft -a list chain inet fw4 srcnat 2>/dev/null | grep -q "oifname \"$UDP_TUN_DEV\" masquerade"; then
+        nft add rule inet fw4 srcnat oifname "$UDP_TUN_DEV" masquerade 2>/dev/null
+    fi
 }
 
 setup_route() {
@@ -450,13 +562,21 @@ setup_route() {
         fatal "Interface $TUN_DEV is not UP before installing routes!"
         return 1
     fi
+    if [ "$MODE" != "udpcustom" ] &&
+       ! ip link show "$UDP_TUN_DEV" 2>/dev/null | grep -q "UP"; then
+        fatal "Interface $UDP_TUN_DEV is not UP before installing UDP routes!"
+        return 1
+    fi
 
     while ip rule del pref "$BYPASS_PREF" 2>/dev/null; do :; done
     while ip rule del pref "$ROUTE_PREF" 2>/dev/null; do :; done
+    while ip rule del pref "$UDP_ROUTE_PREF" 2>/dev/null; do :; done
     while ip rule del fwmark 1 table "$ROUTE_TABLE" 2>/dev/null; do :; done
+    while ip rule del fwmark 2 table "$UDP_ROUTE_TABLE" 2>/dev/null; do :; done
 
     if [ -n "$LAN_SUBNET" ]; then
         ip route replace "$LAN_SUBNET" dev "$LAN_IF" table "$ROUTE_TABLE" 2>/dev/null
+        [ "$MODE" = "udpcustom" ] || ip route replace "$LAN_SUBNET" dev "$LAN_IF" table "$UDP_ROUTE_TABLE" 2>/dev/null
     fi
 
     if [ -n "$WAN_IF" ]; then
@@ -464,8 +584,10 @@ setup_route() {
             ip rule add pref "$BYPASS_PREF" to "$ip/32" table main 2>/dev/null || true
             if [ -n "$WAN_GW" ] && ipv4_ok "$WAN_GW"; then
                 ip route replace "$ip/32" via "$WAN_GW" dev "$WAN_IF" table "$ROUTE_TABLE" 2>/dev/null
+                [ "$MODE" = "udpcustom" ] || ip route replace "$ip/32" via "$WAN_GW" dev "$WAN_IF" table "$UDP_ROUTE_TABLE" 2>/dev/null
             else
                 ip route replace "$ip/32" dev "$WAN_IF" table "$ROUTE_TABLE" 2>/dev/null
+                [ "$MODE" = "udpcustom" ] || ip route replace "$ip/32" dev "$WAN_IF" table "$UDP_ROUTE_TABLE" 2>/dev/null
             fi
         done
     fi
@@ -478,6 +600,17 @@ setup_route() {
         fatal "Failed to install fwmark rule for table $ROUTE_TABLE!"
         return 1
     }
+
+    if [ "$MODE" != "udpcustom" ]; then
+        ip route replace default dev "$UDP_TUN_DEV" table "$UDP_ROUTE_TABLE" || {
+            fatal "Failed to install default UDP route in table $UDP_ROUTE_TABLE!"
+            return 1
+        }
+        ip rule add pref "$UDP_ROUTE_PREF" fwmark 2 table "$UDP_ROUTE_TABLE" || {
+            fatal "Failed to install UDP fwmark rule for table $UDP_ROUTE_TABLE!"
+            return 1
+        }
+    fi
     ip route flush cache 2>/dev/null
 }
 
@@ -678,28 +811,11 @@ start_smartdns() {
         fi
         return 0
     else
-        log "HEV TCP-only mode active: UDP and IPv6 are blocked; UDPGW is not used."
+        log "HEV TCP + BadVPN UDPGW mode active; IPv6 remains blocked."
     fi
 }
 
-prepare_hev_tcp_mode() {
-    [ "$MODE" = "udpcustom" ] && return 0
-
-    case "$DNS_PROTO" in
-        UDP|udp)
-            DNS_PROTO="TCP"
-            log "HEV TCP-only mode: SmartDNS upstream UDP changed to TCP."
-            ;;
-        DoQ|DOQ|doq|DoH3|DOH3|doh3)
-            fatal "HEV TCP-only mode does not support DNS protocol $DNS_PROTO. Select TCP, DoT, or DoH."
-            return 1
-            ;;
-    esac
-    return 0
-}
-
 start() {
-    prepare_hev_tcp_mode || return 1
 
     LAN_IF=$(uci -q get network.lan.device)
     [ -z "$LAN_IF" ] && LAN_IF=$(uci -q get network.lan.ifname)
@@ -709,7 +825,7 @@ start() {
     [ -n "$LAN_SUBNET" ] || LAN_SUBNET=$(ip -4 route show dev "$LAN_IF" 2>/dev/null |
         awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ { print $1; exit }')
 
-    _def=$(ip -4 route show default 2>/dev/null | awk '$0 !~ /dev tun0/ { print; exit }')
+    _def=$(ip -4 route show default 2>/dev/null | awk '$0 !~ /dev tun0/ && $0 !~ /dev tun1/ { print; exit }')
     WAN_GW=$(printf '%s\n' "$_def" | awk '{
         for (i = 1; i <= NF; i++) if ($i == "via") { print $(i + 1); exit }
     }')
@@ -735,23 +851,29 @@ start() {
 stop() {
     log "Stopping service and cleaning rules..."
 
-    if [ -f "$TUN2SOCKS_PID" ]; then
-        PID=$(cat "$TUN2SOCKS_PID" 2>/dev/null)
-        if [ -n "$PID" ]; then
-            kill "$PID" 2>/dev/null
-            sleep 1
-            kill -0 "$PID" 2>/dev/null && kill -9 "$PID" 2>/dev/null
+    for PID_FILE in "$TUN2SOCKS_PID" "$UDP_TUN2SOCKS_PID" "$UDPGW_FORWARD_PID"; do
+        if [ -f "$PID_FILE" ]; then
+            PID=$(cat "$PID_FILE" 2>/dev/null)
+            if [ -n "$PID" ]; then
+                kill "$PID" 2>/dev/null
+                sleep 1
+                kill -0 "$PID" 2>/dev/null && kill -9 "$PID" 2>/dev/null
+            fi
+            rm -f "$PID_FILE"
         fi
-        rm -f "$TUN2SOCKS_PID"
-    fi
-    rm -f "$BADVPN_LOG" "$HEV_CONF" "$HEV_LOG"
+    done
+    rm -f "$BADVPN_LOG" "$HEV_CONF" "$HEV_LOG" "$UDP_TUN2SOCKS_LOG" "$UDPGW_FORWARD_LOG"
 
     ip link del "$TUN_DEV" 2>/dev/null
+    ip link del "$UDP_TUN_DEV" 2>/dev/null
     ip route flush table "$ROUTE_TABLE" 2>/dev/null
+    ip route flush table "$UDP_ROUTE_TABLE" 2>/dev/null
 
     while ip rule del pref "$BYPASS_PREF" 2>/dev/null; do :; done
     while ip rule del pref "$ROUTE_PREF" 2>/dev/null; do :; done
+    while ip rule del pref "$UDP_ROUTE_PREF" 2>/dev/null; do :; done
     while ip rule del fwmark 1 table "$ROUTE_TABLE" 2>/dev/null; do :; done
+    while ip rule del fwmark 2 table "$UDP_ROUTE_TABLE" 2>/dev/null; do :; done
 
     nft delete table inet "$NFT_TABLE" 2>/dev/null
 
@@ -765,6 +887,11 @@ stop() {
 
     while true; do
         handle_nat=$(nft -a list chain inet fw4 srcnat 2>/dev/null | grep "oifname \"$TUN_DEV\" masquerade" | awk '{print $NF; exit}')
+        [ -n "$handle_nat" ] || break
+        nft delete rule inet fw4 srcnat handle "$handle_nat" 2>/dev/null || break
+    done
+    while true; do
+        handle_nat=$(nft -a list chain inet fw4 srcnat 2>/dev/null | grep "oifname \"$UDP_TUN_DEV\" masquerade" | awk '{print $NF; exit}')
         [ -n "$handle_nat" ] || break
         nft delete rule inet fw4 srcnat handle "$handle_nat" 2>/dev/null || break
     done
