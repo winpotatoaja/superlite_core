@@ -57,23 +57,6 @@ func TestUDPGWCodecIPv4AndIPv6(t *testing.T) {
 	}
 }
 
-func encodeSOCKSUDP(dst *net.UDPAddr, payload []byte) ([]byte, error) {
-	packet := []byte{0, 0, 0}
-	if ip4 := dst.IP.To4(); ip4 != nil {
-		packet = append(packet, 1)
-		packet = append(packet, ip4...)
-	} else {
-		ip6 := dst.IP.To16()
-		if ip6 == nil {
-			return nil, io.ErrUnexpectedEOF
-		}
-		packet = append(packet, 4)
-		packet = append(packet, ip6...)
-	}
-	packet = binary.BigEndian.AppendUint16(packet, uint16(dst.Port))
-	packet = append(packet, payload...)
-	return packet, nil
-}
 
 func TestSOCKSUDPAssociationUsesUDPGWOverUpstreamSOCKS(t *testing.T) {
 	upstream, err := net.Listen("tcp", "127.0.0.1:0")
