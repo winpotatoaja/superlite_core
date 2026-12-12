@@ -4903,7 +4903,9 @@ static int settle_terminal_channel_read(client_conn_t *c,
 static long long keepalive_reply_timeout_ms(const upstream_ctx_t *u) {
     int interval = u ? u->keepalive_interval_sec : 0;
     long long timeout_ms = (long long)interval * 3000LL;
-    if (timeout_ms < 30000LL) timeout_ms = 30000LL;
+    /* Three-second probes need a shorter floor than the legacy 30 seconds.
+     * Keep a 12-second minimum to tolerate ordinary jitter and packet loss. */
+    if (timeout_ms < 12000LL) timeout_ms = 12000LL;
     return timeout_ms;
 }
 
