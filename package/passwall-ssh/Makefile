@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=passwall-ssh
-PKG_VERSION:=7.1.0
+PKG_VERSION:=7.3.1
 PKG_MAINTAINER:=avidemx
 PKG_LICENSE:=MIT
 
@@ -42,6 +42,37 @@ define Package/passwall-ssh/install
 	[ ! -d $(1)/usr/bin ] || chmod 0755 $(1)/usr/bin/*
 	chmod 0755 $(1)/etc/init.d/passwall-ssh
 	chmod 0755 $(1)/usr/share/passwall-ssh/*.sh
+endef
+
+define Package/passwall-ssh/postinst
+#!/bin/sh
+	if [ -z "$${IPKG_INSTROOT}" ]; then
+		for svc in hev-socks5-tunnel smartdns; do
+			if [ -x "/etc/init.d/$${svc}" ]; then
+				/etc/init.d/"$${svc}" disable >/dev/null 2>&1 || true
+				/etc/init.d/"$${svc}" stop >/dev/null 2>&1 || true
+			fi
+		done
+
+		if [ -f /etc/config/hev-socks5-tunnel ]; then
+			uci -q set hev-socks5-tunnel.config.enabled='0' >/dev/null 2>&1 || \
+				uci -q set hev-socks5-tunnel.@hev-socks5-tunnel[0].enabled='0' >/dev/null 2>&1 || true
+			uci -q commit hev-socks5-tunnel >/dev/null 2>&1 || true
+		fi
+
+		if [ -f /etc/config/smartdns ]; then
+			uci -q set smartdns.@smartdns[0].enabled='0' >/dev/null 2>&1 || \
+				uci -q set smartdns.@global[0].enabled='0' >/dev/null 2>&1 || true
+			uci -q commit smartdns >/dev/null 2>&1 || true
+		fi
+	else
+		for svc in hev-socks5-tunnel smartdns; do
+			if [ -x "$${IPKG_INSTROOT}/etc/init.d/$${svc}" ]; then
+				/bin/sh "$${IPKG_INSTROOT}/etc/rc.common" "$${IPKG_INSTROOT}/etc/init.d/$${svc}" disable >/dev/null 2>&1 || true
+			fi
+		done
+	fi
+true
 endef
 
 $(eval $(call BuildPackage,passwall-ssh))
