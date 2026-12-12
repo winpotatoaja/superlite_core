@@ -238,7 +238,7 @@ jobs:
           [[ -n "$GOARM" ]] && BUILD_ENV+=("GOARM=$GOARM")
           [[ -n "$GOMIPS" ]] && BUILD_ENV+=("GOMIPS=$GOMIPS")
           mkdir -p package/passwall-ssh/files/usr/bin
-          env "${BUILD_ENV[@]}" go build -trimpath \
+          env GO111MODULE=off "${BUILD_ENV[@]}" go build -trimpath \
             -ldflags="-s -w -buildid=" \
             -o package/passwall-ssh/files/usr/bin/passwall-ssh-udpgw-proxy \
             ./package/passwall-ssh/udpgw-proxy
