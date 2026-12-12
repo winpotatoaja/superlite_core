@@ -89,7 +89,9 @@ extern void udpgw_bridge_stop(void);
 #define HANDSHAKE_TIMEOUT_MS   15000
 #define TCP_CONNECT_FAMILY_TIMEOUT_MS 4000
 #define TCP_CONNECT_MAX_ADDRS 32
-#define TLS_CONNECT_MAX_ADDR_ATTEMPTS 4
+#define TLS_CONNECT_MAX_ADDR_ATTEMPTS TCP_CONNECT_MAX_ADDRS
+#define TLS_CONNECT_TOTAL_TIMEOUT_MS 25000
+#define TLS_HANDSHAKE_ATTEMPT_TIMEOUT_MS 4000
 
 static __thread int (*g_tcp_getaddrinfo)(const char *, const char *, const struct addrinfo *, struct addrinfo **) = getaddrinfo;
 static __thread int g_tcp_dial_debug = 0;
@@ -892,7 +894,7 @@ static void log_red(const char *fmt, ...) {
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
     fmt_now(ts, sizeof(ts));
-    log_raw("<font color=\"#FF0000\">[%s] %s</font>", ts, msg);
+    log_raw("<font color=\"#FFA500\">[%s] %s</font>", ts, msg);
     classify_watchdog_log_event(msg);
 }
 
@@ -1243,7 +1245,7 @@ static void write_marker(const char *path, const char *msg) {
  * The old passwall-ssh-client.sh parsed verbose OpenSSH output and raised
  * auth_failed/kex_failed/need_restart for watchdog.sh. SSH now runs inside
  * this process via libssh2, so classify the core diagnostics when emitted.
- * Every red diagnostic is fatal except per-address candidates and retryable
+ * Every orange error diagnostic is fatal except per-address candidates and retryable
  * TLS handshakes where another resolved address may still work.
  */
 static void classify_watchdog_log_event(const char *message) {
@@ -1288,7 +1290,7 @@ static void classify_watchdog_log_event(const char *message) {
 
     /*
      * Match only connection/session failures that formerly appeared as
-     * OpenSSH transport diagnostics. Do not treat every red core log as a
+     * OpenSSH transport diagnostics. Do not treat every orange core log as a
      * session failure: some errors are isolated to one local SOCKS client or
      * an individual I/O task. Other fatal core paths publish markers at their
      * decision point or are handled by the watchdog's core-PID supervision.
@@ -3530,6 +3532,7 @@ static int tcp_connect_addrinfo_list(const struct addrinfo *res, int family,
 static int tcp_connect_host_excluding(const char *host, const char *port,
                                       const char *const *excluded_addresses,
                                       size_t excluded_count,
+                                      long long overall_deadline_ms,
                                       char *connected_address_out,
                                       size_t connected_address_out_size) {
     const int families[] = {AF_INET, AF_INET6};
@@ -3541,6 +3544,10 @@ static int tcp_connect_host_excluding(const char *host, const char *port,
         connected_address_out[0] = '\0';
 
     for (size_t family_index = 0; family_index < 2 && !stop_requested(); family_index++) {
+        if (overall_deadline_ms > 0 && now_ms() >= overall_deadline_ms) {
+            last_error = ETIMEDOUT;
+            break;
+        }
         int family = families[family_index];
         struct addrinfo hints = {0}, *res = NULL;
         hints.ai_family = family;
@@ -3559,11 +3566,22 @@ static int tcp_connect_host_excluding(const char *host, const char *port,
             continue;
         }
 
+        if (overall_deadline_ms > 0 && now_ms() >= overall_deadline_ms) {
+            freeaddrinfo(res);
+            last_error = ETIMEDOUT;
+            break;
+        }
+
         char family_connected_address[INET6_ADDRSTRLEN + 24] = {0};
         int family_error = 0;
         long long connect_started = now_ms();
+        long long family_deadline_ms =
+            connect_started + TCP_CONNECT_FAMILY_TIMEOUT_MS;
+        if (overall_deadline_ms > 0 &&
+            overall_deadline_ms < family_deadline_ms)
+            family_deadline_ms = overall_deadline_ms;
         int fd = tcp_connect_addrinfo_list(
-            res, family, connect_started + TCP_CONNECT_FAMILY_TIMEOUT_MS,
+            res, family, family_deadline_ms,
             excluded_addresses, excluded_count,
             family_connected_address, sizeof(family_connected_address), &family_error);
         long long connect_elapsed = now_ms() - connect_started;
@@ -3591,7 +3609,7 @@ static int tcp_connect_host_excluding(const char *host, const char *port,
 }
 
 static int tcp_connect_host(const char *host, const char *port) {
-    return tcp_connect_host_excluding(host, port, NULL, 0, NULL, 0);
+    return tcp_connect_host_excluding(host, port, NULL, 0, 0, NULL, 0);
 }
 
 /* ============================================================
@@ -6422,9 +6440,14 @@ static int core_worker_run(int argc, char **argv) {
         }
     }
 
+    long long tls_connect_started_ms = is_tls ? now_ms() : 0;
+    long long tls_connect_deadline_ms = is_tls
+        ? tls_connect_started_ms + TLS_CONNECT_TOTAL_TIMEOUT_MS : 0;
+
     char upstream_address[INET6_ADDRSTRLEN + 24] = {0};
     int upstream_fd = tcp_connect_host_excluding(
-        dial_host, dial_port, NULL, 0, upstream_address, sizeof(upstream_address));
+        dial_host, dial_port, NULL, 0, tls_connect_deadline_ms,
+        upstream_address, sizeof(upstream_address));
     if (upstream_fd < 0) {
         log_red("Upstream TCP connection failed to %s:%s", dial_host, dial_port);
         write_marker(NEED_RESTART_FILE, "TCP connect failed");
@@ -6511,6 +6534,17 @@ static int core_worker_run(int argc, char **argv) {
         size_t tls_attempt = 0;
 
         for (;;) {
+            long long tls_remaining_ms = tls_connect_deadline_ms - now_ms();
+            if (tls_remaining_ms <= 0) {
+                log_red("[TLS] upstream TLS deadline expired after %zu address attempt(s) in %lld ms",
+                        tls_attempt, now_ms() - tls_connect_started_ms);
+                write_marker(NEED_RESTART_FILE, "TLS connection deadline expired");
+                goto fail_cleanup;
+            }
+            int tls_attempt_timeout_ms =
+                tls_remaining_ms < TLS_HANDSHAKE_ATTEMPT_TIMEOUT_MS
+                    ? (int)tls_remaining_ms : TLS_HANDSHAKE_ATTEMPT_TIMEOUT_MS;
+
             tls_engine_t *engine = tls_engine_create(262144U);
             if (!engine) {
                 log_red("TLS Engine allocation failed: %s", strerror(errno));
@@ -6520,7 +6554,7 @@ static int core_worker_run(int argc, char **argv) {
             tls_engine_diag_enable(engine, g_log_perf);
             int tls_socket_fd = upstream_fd;
             if (tls_engine_start(engine, ssl_ctx, tls_socket_fd, sni,
-                                 cfg.verify_tls, HANDSHAKE_TIMEOUT_MS) != 0) {
+                                 cfg.verify_tls, tls_attempt_timeout_ms) != 0) {
                 int err = errno ? errno : EIO;
                 tls_engine_destroy(engine);
                 log_red("TLS Engine thread start failed: %s", strerror(err));
@@ -6535,13 +6569,17 @@ static int core_worker_run(int argc, char **argv) {
             if (tls_engine_wait_ready(engine) == 0) break;
             int retryable = tls_engine_start_retryable(engine);
             int handshake_error = errno ? errno : EIO;
-            log_red("[TLS] TLS Engine handshake failed error=%s retryable=%d address=%s",
-                    strerror(handshake_error), retryable, upstream_address);
             (void)tls_engine_join(engine);
             tls_engine_destroy(engine);
             uctx.tls = NULL;
             upstream_watch_fd = -1;
-            if (!retryable || tls_attempt + 1 >= TLS_CONNECT_MAX_ADDR_ATTEMPTS) {
+            if (!retryable ||
+                tls_attempt + 1 >= TLS_CONNECT_MAX_ADDR_ATTEMPTS ||
+                now_ms() >= tls_connect_deadline_ms) {
+                log_red("[TLS] upstream TLS failed after %zu address attempt(s) in %lld ms: %s",
+                        tls_attempt + 1,
+                        now_ms() - tls_connect_started_ms,
+                        strerror(handshake_error));
                 write_marker(NEED_RESTART_FILE, "TLS handshake failed");
                 goto fail_cleanup;
             }
@@ -6556,7 +6594,7 @@ static int core_worker_run(int argc, char **argv) {
                        failed_tls_addresses[excluded_tls_count - 1]);
             upstream_fd = tcp_connect_host_excluding(
                 dial_host, dial_port, excluded_tls_addresses, excluded_tls_count,
-                upstream_address, sizeof(upstream_address));
+                tls_connect_deadline_ms, upstream_address, sizeof(upstream_address));
             if (upstream_fd < 0) {
                 log_red("[TLS] no alternate upstream address available after TLS failure");
                 write_marker(NEED_RESTART_FILE, "TLS handshake failed; no alternate address");
