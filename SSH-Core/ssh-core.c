@@ -337,6 +337,7 @@ typedef struct {
     size_t   http_chunk_rem;
     size_t   http_chunk_total;
     long long last_activity_ms;
+    long long last_peer_rx_ms; /* Last bytes actually received from the SSH peer. */
     int      keepalive_interval_sec;
     int      keepalive_waiting_reply;
     long long keepalive_reply_deadline_ms;
@@ -3102,7 +3103,9 @@ static ssize_t ssh_recv_cb_impl(libssh2_socket_t sock, void *buffer, size_t leng
         observe_handshake_rx(u, buffer, take);
         u->pre_off += take;
         if (u->pre_off == u->pre_len) { u->pre_off = 0; u->pre_len = 0; }
-        u->last_activity_ms = now_ms();
+        long long received_at = now_ms();
+        u->last_activity_ms = received_at;
+        u->last_peer_rx_ms = received_at;
         u->rx_seq++;
         return (ssize_t)take;
     }
@@ -3120,7 +3123,9 @@ static ssize_t ssh_recv_cb_impl(libssh2_socket_t sock, void *buffer, size_t leng
                 g_perf_stats.tls_rx_bytes += (uint64_t)r;
                 g_perf_stats.ssh_rx_bytes += (uint64_t)r;
             }
-            u->last_activity_ms = now_ms();
+            long long received_at = now_ms();
+        u->last_activity_ms = received_at;
+        u->last_peer_rx_ms = received_at;
             u->rx_seq++;
             return r;
         }
@@ -3156,7 +3161,9 @@ static ssize_t ssh_recv_cb_impl(libssh2_socket_t sock, void *buffer, size_t leng
     if (r > 0) {
         observe_handshake_rx(u, buffer, (size_t)r);
         if (g_log_perf) g_perf_stats.ssh_rx_bytes += (uint64_t)r;
-        u->last_activity_ms = now_ms();
+        long long received_at = now_ms();
+        u->last_activity_ms = received_at;
+        u->last_peer_rx_ms = received_at;
         u->rx_seq++;
         return r;
     }
@@ -4886,10 +4893,7 @@ static int settle_terminal_channel_read(client_conn_t *c,
         return 1;
     }
     if (u && u->hup_seen) {
-        if (!c->upstream_read_stalled) {
-            log_yellow("S2C drain forced: channel EOF=%d libssh2 queued=%lu bytes",
-                       channel_eof, read_avail);
-        }
+        /* Per-channel drain failures are summarized once by upstream_drain_status(). */
         c->upstream_read_stalled = 1;
         return -1;
     }
@@ -6438,6 +6442,7 @@ static int core_worker_run(int argc, char **argv) {
         .fd = upstream_fd, .log_path = g_log_path,
         .log_worker_id = g_worker_id, .log_worker_count = g_worker_count,
         .last_activity_ms = now_ms(),
+        .last_peer_rx_ms = now_ms(),
         .allow_http_200_tunnel = cfg.allow_http_200_tunnel
     };
     SSL_CTX *ssl_ctx = NULL;
@@ -7471,8 +7476,10 @@ static int core_worker_run(int argc, char **argv) {
             }
         }
 
+        /* Probe based on peer RX, never local TX/enqueue activity. A busy
+         * uploader must not keep a dead upstream looking alive. */
         int keepalive_due =
-            (now_msec - uctx.last_activity_ms) >=
+            (now_msec - uctx.last_peer_rx_ms) >=
             (long long)cfg.keepalive_sec * 1000LL;
         if (!uctx.hup_seen && !uctx.keepalive_waiting_reply &&
             keepalive_can_start(&uctx, g_pending_op) &&
