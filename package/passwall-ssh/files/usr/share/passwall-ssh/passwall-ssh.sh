@@ -3,20 +3,17 @@
 TUN_DEV="tun0"
 TUN_IP="172.25.0.1/30"
 TUN_NET="172.25.0.0/30"
-UDP_TUN_DEV="tun1"
-UDP_TUN_IP="172.26.0.1/30"
-UDP_TUN_NET="172.26.0.0/30"
 LOG="/tmp/etc/passwall-ssh.log"
 NFT_TABLE="tunfw"
 ROUTE_TABLE="100"
-UDP_ROUTE_TABLE="101"
 BYPASS_PREF="11520"
 ROUTE_PREF="11530"
-UDP_ROUTE_PREF="11531"
 BADVPN_BIN="/usr/bin/badvpn-tun2socks"
 BADVPN_LOG="/var/run/passwall-ssh-udpcustom/badvpn.log"
-UDP_TUN2SOCKS_PID="/var/run/passwall-ssh-udpgw-tun.pid"
-UDP_TUN2SOCKS_LOG="/var/run/passwall-ssh-udpgw-tun.log"
+UDPGW_PROXY_BIN="/usr/bin/passwall-ssh-udpgw-proxy"
+UDPGW_PROXY_PID="/var/run/passwall-ssh-udpgw-proxy.pid"
+UDPGW_PROXY_LOG="/var/run/passwall-ssh-udpgw-proxy.log"
+UDPGW_PROXY_ADDR="127.0.0.1:1081"
 HEV_BIN="/usr/bin/hev-socks5-tunnel"
 HEV_CONF="/var/run/passwall-ssh-hev.yml"
 HEV_LOG="/var/run/passwall-ssh-hev.log"
@@ -116,7 +113,6 @@ relax_rp_filter() {
     sysctl -w net.ipv4.conf.default.rp_filter=0 >/dev/null 2>&1
     sysctl -w net.ipv4.conf.all.src_valid_mark=1 >/dev/null 2>&1
     sysctl -w "net.ipv4.conf.$TUN_DEV.rp_filter=0" >/dev/null 2>&1
-    sysctl -w "net.ipv4.conf.$UDP_TUN_DEV.rp_filter=0" >/dev/null 2>&1
     [ -n "$LAN_IF" ] && sysctl -w "net.ipv4.conf.$LAN_IF.rp_filter=0" >/dev/null 2>&1
     sysctl -w net.ipv4.ip_forward=1 >/dev/null 2>&1
 }
@@ -203,22 +199,6 @@ create_tun() {
     relax_rp_filter
 }
 
-create_udp_tun() {
-    ip link show "$UDP_TUN_DEV" >/dev/null 2>&1 && ip link del "$UDP_TUN_DEV"
-    ip tuntap add mode tun dev "$UDP_TUN_DEV" || {
-        fatal "Failed to create TUN interface $UDP_TUN_DEV."
-        return 1
-    }
-    ip addr add "$UDP_TUN_IP" dev "$UDP_TUN_DEV" || {
-        fatal "Failed to assign an IP address to $UDP_TUN_DEV."
-        return 1
-    }
-    ip link set "$UDP_TUN_DEV" up || {
-        fatal "Failed to bring interface $UDP_TUN_DEV up."
-        return 1
-    }
-    relax_rp_filter
-}
 
 write_hev_config() {
     local TMP_CONF="${HEV_CONF}.tmp.$$"
@@ -238,7 +218,7 @@ write_hev_config() {
             "  icmp: 'off'" \
             'socks5:' \
             '  address: 127.0.0.1' \
-            '  port: 1080' \
+            '  port: 1081' \
             "  udp: 'udp'" \
             'misc:' \
             '  log-file: stderr' \
@@ -296,7 +276,7 @@ start_hev() {
 
         if ip link show "$TUN_DEV" 2>/dev/null | grep -q "UP"; then
             relax_rp_filter
-            log "HEV is ready on $TUN_DEV for TCP (SOCKS5 127.0.0.1:1080)."
+            log "HEV is ready on $TUN_DEV (TCP + UDPGW via SOCKS5 $UDPGW_PROXY_ADDR)."
             return 0
         fi
 
@@ -363,56 +343,44 @@ start_badvpn_udpcustom() {
     return 1
 }
 
-start_badvpn_udpgw() {
+
+start_udpgw_proxy() {
     local _wait=0
     local _pid=""
 
-    [ -x "$BADVPN_BIN" ] || {
-        fatal "badvpn-tun2socks not found at $BADVPN_BIN."
+    [ -x "$UDPGW_PROXY_BIN" ] || {
+        fatal "HEV UDPGW adapter not found at $UDPGW_PROXY_BIN."
         return 1
     }
 
-    if ! "$BADVPN_BIN" --udpgw-remote-server-addr 127.0.0.1:$UDPGW_PORT --help 2>&1 |
-        grep -Fq -- "[--udpgw-remote-server-addr"; then
-        fatal "Installed BadVPN does not support UDPGW mode. Replace it with the updated CORE build."
-        return 1
-    fi
-
-    create_udp_tun || return 1
-    : > "$UDP_TUN2SOCKS_LOG"
-    "$BADVPN_BIN" \
-        --tundev "$UDP_TUN_DEV" \
-        --netif-ipaddr 172.26.0.2 \
-        --netif-netmask 255.255.255.252 \
-        --socks-server-addr 127.0.0.1:1080 \
-        --udpgw-remote-server-addr "127.0.0.1:$UDPGW_PORT" \
-        --udpgw-max-connections 128 \
-        --udpgw-connection-buffer-size 8 \
-        --logger stdout \
-        --loglevel warning \
-        >> "$UDP_TUN2SOCKS_LOG" 2>&1 &
-
+    rm -f "$UDPGW_PROXY_PID"
+    : > "$UDPGW_PROXY_LOG"
+    "$UDPGW_PROXY_BIN" \
+        -listen "$UDPGW_PROXY_ADDR" \
+        -upstream 127.0.0.1:1080 \
+        -udpgw-port "$UDPGW_PORT" \
+        >> "$UDPGW_PROXY_LOG" 2>&1 &
     _pid=$!
-    printf '%s\n' "$_pid" > "$UDP_TUN2SOCKS_PID"
+    printf '%s\n' "$_pid" > "$UDPGW_PROXY_PID"
 
     while [ "$_wait" -lt 5 ]; do
-        _pid=$(cat "$UDP_TUN2SOCKS_PID" 2>/dev/null)
+        _pid=$(cat "$UDPGW_PROXY_PID" 2>/dev/null)
         if [ -z "$_pid" ] || ! pid_is_running "$_pid"; then
-            [ -s "$UDP_TUN2SOCKS_LOG" ] && tail -n 8 "$UDP_TUN2SOCKS_LOG" >> "$LOG"
-            fatal "BadVPN UDPGW TUN process exited during startup."
+            [ -s "$UDPGW_PROXY_LOG" ] && tail -n 12 "$UDPGW_PROXY_LOG" >> "$LOG"
+            fatal "HEV UDPGW adapter exited during startup."
             return 1
         fi
-        if ip link show "$UDP_TUN_DEV" 2>/dev/null | grep -q "UP"; then
-            relax_rp_filter
-            log "BadVPN UDPGW is ready on $UDP_TUN_DEV."
+        if { netstat -lnt 2>/dev/null; ss -lnt 2>/dev/null; } |
+            grep -qE "[:.]1081([[:space:]]|$)"; then
+            log "UDPGW adapter ready on $UDPGW_PROXY_ADDR -> SSH SOCKS5 127.0.0.1:1080 -> server 127.0.0.1:$UDPGW_PORT."
             return 0
         fi
         sleep 1
         _wait=$((_wait + 1))
     done
 
-    [ -s "$UDP_TUN2SOCKS_LOG" ] && tail -n 8 "$UDP_TUN2SOCKS_LOG" >> "$LOG"
-    fatal "BadVPN did not bring $UDP_TUN_DEV UP."
+    [ -s "$UDPGW_PROXY_LOG" ] && tail -n 12 "$UDPGW_PROXY_LOG" >> "$LOG"
+    fatal "HEV UDPGW adapter did not listen on $UDPGW_PROXY_ADDR."
     return 1
 }
 
@@ -422,12 +390,11 @@ start_tun_engine() {
         create_tun || return 1
         start_badvpn_udpcustom
     else
-        # TCP goes through HEV; UDP goes through BadVPN's UDPGW protocol.
-        start_hev || return 1
-        start_badvpn_udpgw
+        # HEV handles TCP and UDP; the local SOCKS5 adapter maps UDP ASSOCIATE to UDPGW.
+        start_udpgw_proxy || return 1
+        start_hev
     fi
 }
-
 setup_nft() {
     nft delete table inet "$NFT_TABLE" 2>/dev/null
 
@@ -448,13 +415,11 @@ setup_nft() {
     RULES="$RULES
     add rule inet $NFT_TABLE prerouting ip daddr 127.0.0.0/8 accept
     add rule inet $NFT_TABLE prerouting ip daddr $TUN_NET accept
-    add rule inet $NFT_TABLE prerouting ip daddr $UDP_TUN_NET accept
     add rule inet $NFT_TABLE prerouting ip daddr 169.254.0.0/16 accept
     add rule inet $NFT_TABLE prerouting ip daddr 224.0.0.0/4 accept
     add rule inet $NFT_TABLE prerouting ip daddr 255.255.255.255 accept
     add rule inet $NFT_TABLE output ip daddr 127.0.0.0/8 accept
     add rule inet $NFT_TABLE output ip daddr $TUN_NET accept
-    add rule inet $NFT_TABLE output ip daddr $UDP_TUN_NET accept
     add rule inet $NFT_TABLE output ip daddr 169.254.0.0/16 accept
     add rule inet $NFT_TABLE output ip daddr 224.0.0.0/4 accept
     add rule inet $NFT_TABLE output ip daddr 255.255.255.255 accept"
@@ -478,7 +443,7 @@ setup_nft() {
     fi
 
     if [ "$MODE" != "udpcustom" ]; then
-        # IPv4 UDP is routed through the separate BadVPN UDPGW TUN.
+        # HEV receives both IPv4 TCP and UDP through its SOCKS5 frontend.
         # IPv6 remains blocked until an IPv6 tunnel path is implemented.
         RULES="$RULES
         add rule inet $NFT_TABLE prerouting iifname \"$LAN_IF\" meta nfproto ipv6 drop
@@ -516,9 +481,6 @@ setup_nft() {
     nft add rule inet fw4 passwall_fwd iifname "$TUN_DEV" oifname "$LAN_IF" accept 2>/dev/null
     nft add rule inet fw4 passwall_fwd iifname "$TUN_DEV" ct state established,related accept 2>/dev/null
     if [ "$MODE" != "udpcustom" ]; then
-        nft add rule inet fw4 passwall_fwd iifname "$LAN_IF" oifname "$UDP_TUN_DEV" accept 2>/dev/null
-        nft add rule inet fw4 passwall_fwd iifname "$UDP_TUN_DEV" oifname "$LAN_IF" accept 2>/dev/null
-        nft add rule inet fw4 passwall_fwd iifname "$UDP_TUN_DEV" ct state established,related accept 2>/dev/null
     fi
 
     if ! nft -a list chain inet fw4 forward 2>/dev/null | grep -q "jump passwall_fwd"; then
@@ -539,21 +501,13 @@ setup_route() {
         fatal "Interface $TUN_DEV is not UP before installing routes!"
         return 1
     fi
-    if [ "$MODE" != "udpcustom" ] &&
-       ! ip link show "$UDP_TUN_DEV" 2>/dev/null | grep -q "UP"; then
-        fatal "Interface $UDP_TUN_DEV is not UP before installing UDP routes!"
-        return 1
-    fi
 
     while ip rule del pref "$BYPASS_PREF" 2>/dev/null; do :; done
     while ip rule del pref "$ROUTE_PREF" 2>/dev/null; do :; done
-    while ip rule del pref "$UDP_ROUTE_PREF" 2>/dev/null; do :; done
     while ip rule del fwmark 1 table "$ROUTE_TABLE" 2>/dev/null; do :; done
-    while ip rule del fwmark 2 table "$UDP_ROUTE_TABLE" 2>/dev/null; do :; done
 
     if [ -n "$LAN_SUBNET" ]; then
         ip route replace "$LAN_SUBNET" dev "$LAN_IF" table "$ROUTE_TABLE" 2>/dev/null
-        [ "$MODE" = "udpcustom" ] || ip route replace "$LAN_SUBNET" dev "$LAN_IF" table "$UDP_ROUTE_TABLE" 2>/dev/null
     fi
 
     if [ -n "$WAN_IF" ]; then
@@ -561,10 +515,8 @@ setup_route() {
             ip rule add pref "$BYPASS_PREF" to "$ip/32" table main 2>/dev/null || true
             if [ -n "$WAN_GW" ] && ipv4_ok "$WAN_GW"; then
                 ip route replace "$ip/32" via "$WAN_GW" dev "$WAN_IF" table "$ROUTE_TABLE" 2>/dev/null
-                [ "$MODE" = "udpcustom" ] || ip route replace "$ip/32" via "$WAN_GW" dev "$WAN_IF" table "$UDP_ROUTE_TABLE" 2>/dev/null
             else
                 ip route replace "$ip/32" dev "$WAN_IF" table "$ROUTE_TABLE" 2>/dev/null
-                [ "$MODE" = "udpcustom" ] || ip route replace "$ip/32" dev "$WAN_IF" table "$UDP_ROUTE_TABLE" 2>/dev/null
             fi
         done
     fi
@@ -578,16 +530,6 @@ setup_route() {
         return 1
     }
 
-    if [ "$MODE" != "udpcustom" ]; then
-        ip route replace default dev "$UDP_TUN_DEV" table "$UDP_ROUTE_TABLE" || {
-            fatal "Failed to install default UDP route in table $UDP_ROUTE_TABLE!"
-            return 1
-        }
-        ip rule add pref "$UDP_ROUTE_PREF" fwmark 2 table "$UDP_ROUTE_TABLE" || {
-            fatal "Failed to install UDP fwmark rule for table $UDP_ROUTE_TABLE!"
-            return 1
-        }
-    fi
     ip route flush cache 2>/dev/null
 }
 
@@ -788,7 +730,7 @@ start_smartdns() {
         fi
         return 0
     else
-        log "HEV TCP + BadVPN UDPGW mode active; IPv6 remains blocked."
+        log "HEV TCP + UDPGW adapter mode active; no BadVPN TUN process is used. IPv6 remains blocked."
     fi
 }
 
@@ -828,7 +770,7 @@ start() {
 stop() {
     log "Stopping service and cleaning rules..."
 
-    for PID_FILE in "$TUN2SOCKS_PID" "$UDP_TUN2SOCKS_PID"; do
+    for PID_FILE in "$TUN2SOCKS_PID" "$UDPGW_PROXY_PID"; do
         if [ -f "$PID_FILE" ]; then
             PID=$(cat "$PID_FILE" 2>/dev/null)
             if [ -n "$PID" ]; then
@@ -839,18 +781,19 @@ stop() {
             rm -f "$PID_FILE"
         fi
     done
-    rm -f "$BADVPN_LOG" "$HEV_CONF" "$HEV_LOG" "$UDP_TUN2SOCKS_LOG"
+    rm -f "$BADVPN_LOG" "$HEV_CONF" "$HEV_LOG" "$UDPGW_PROXY_LOG"
 
     ip link del "$TUN_DEV" 2>/dev/null
-    ip link del "$UDP_TUN_DEV" 2>/dev/null
+    # Remove leftovers from the earlier two-TUN experiment.
+    ip link del tun1 2>/dev/null
     ip route flush table "$ROUTE_TABLE" 2>/dev/null
-    ip route flush table "$UDP_ROUTE_TABLE" 2>/dev/null
+    ip route flush table 101 2>/dev/null
 
     while ip rule del pref "$BYPASS_PREF" 2>/dev/null; do :; done
     while ip rule del pref "$ROUTE_PREF" 2>/dev/null; do :; done
-    while ip rule del pref "$UDP_ROUTE_PREF" 2>/dev/null; do :; done
+    while ip rule del pref 11531 2>/dev/null; do :; done
     while ip rule del fwmark 1 table "$ROUTE_TABLE" 2>/dev/null; do :; done
-    while ip rule del fwmark 2 table "$UDP_ROUTE_TABLE" 2>/dev/null; do :; done
+    while ip rule del fwmark 2 table 101 2>/dev/null; do :; done
 
     nft delete table inet "$NFT_TABLE" 2>/dev/null
 
@@ -867,11 +810,7 @@ stop() {
         [ -n "$handle_nat" ] || break
         nft delete rule inet fw4 srcnat handle "$handle_nat" 2>/dev/null || break
     done
-    while true; do
-        handle_nat=$(nft -a list chain inet fw4 srcnat 2>/dev/null | grep "oifname \"$UDP_TUN_DEV\" masquerade" | awk '{print $NF; exit}')
-        [ -n "$handle_nat" ] || break
-        nft delete rule inet fw4 srcnat handle "$handle_nat" 2>/dev/null || break
-    done
+
 
     restore_rp_filter
 
