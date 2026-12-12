@@ -30,6 +30,7 @@ endef
 
 define Build/Prepare
 	test -s ./src/ssh-core.c
+	test -s ./src/udpgw_proxy.c
 	test -s ./src/client_capacity.h
 	test -s ./src/chacha_runtime_config.h
 	test -s ./src/client_event_token.h
@@ -59,12 +60,16 @@ define Build/Compile
 		-Wl,-rpath,/usr/lib/passwall-ssh \
 		-pthread -Wl,--as-needed -lssh2 -lssl -lcrypto $(CORE_ARCH_LDLIBS)
 	test -x $(PKG_BUILD_DIR)/passwall-ssh-core
+	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) -std=gnu11 -pthread -Wall -Wextra \
+		-o $(PKG_BUILD_DIR)/passwall-ssh-udpgw-proxy $(PKG_BUILD_DIR)/src/udpgw_proxy.c -pthread
+	test -x $(PKG_BUILD_DIR)/passwall-ssh-udpgw-proxy
 endef
 
 define Package/passwall-ssh-core/install
 	$(INSTALL_DIR) $(1)/usr/bin
 	$(INSTALL_DIR) $(1)/usr/lib/passwall-ssh
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/passwall-ssh-core $(1)/usr/bin/passwall-ssh-core
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/passwall-ssh-udpgw-proxy $(1)/usr/bin/passwall-ssh-udpgw-proxy
 	# Keep the patched libssh2 private to this core; the executable RUNPATH points here.
 	test -e $(STAGING_DIR)/usr/lib/libssh2.so.1
 	$(CP) $(STAGING_DIR)/usr/lib/libssh2.so.1* $(1)/usr/lib/passwall-ssh/
