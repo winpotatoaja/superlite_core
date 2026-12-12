@@ -55,6 +55,7 @@ jobs:
           # Restore executable permissions lost when CORE binaries were committed.
           find CORE/openwrt -type f \( \
           -name passwall-ssh-core -o \
+          -name passwall-ssh-udpgw-proxy -o \
           -name dnstt-client -o \
           -name slowdns-c -o \
           -name badvpn-tun2socks -o \
@@ -165,7 +166,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential clang flex bison gawk gettext git \
             libncurses-dev libssl-dev python3 rsync unzip wget zstd \
-            curl ca-certificates binutils file jq golang-go
+            curl ca-certificates binutils file jq
 
       - name: Load matching prebuilt runtime from branch CORE/
         shell: bash
@@ -176,12 +177,13 @@ jobs:
 
           chmod 0755 \
             "$RUNTIME_DIR/usr/bin/passwall-ssh-core" \
+            "$RUNTIME_DIR/usr/bin/passwall-ssh-udpgw-proxy" \
             "$RUNTIME_DIR/usr/bin/dnstt-client" \
             "$RUNTIME_DIR/usr/bin/slowdns-c" \
             "$RUNTIME_DIR/usr/bin/badvpn-tun2socks" \
             "$RUNTIME_DIR/usr/bin/udp-custom"
 
-          for binary in passwall-ssh-core dnstt-client slowdns-c badvpn-tun2socks udp-custom; do
+          for binary in passwall-ssh-core passwall-ssh-udpgw-proxy dnstt-client slowdns-c badvpn-tun2socks udp-custom; do
             test -s "$RUNTIME_DIR/usr/bin/$binary"
             test -x "$RUNTIME_DIR/usr/bin/$binary"
           done
@@ -194,6 +196,7 @@ jobs:
           cp -a "$RUNTIME_DIR/usr/." package/passwall-ssh/files/usr/
 
           test -x package/passwall-ssh/files/usr/bin/udp-custom
+          test -x package/passwall-ssh/files/usr/bin/passwall-ssh-udpgw-proxy
           test -s package/passwall-ssh/files/usr/lib/libngtcp2.so.16
           test -s package/passwall-ssh/files/usr/lib/libngtcp2.so.16.2.3
           test -s package/passwall-ssh/files/usr/lib/libngtcp2_crypto_gnutls.so.8
@@ -207,44 +210,12 @@ jobs:
           printf '%s\n' "$CORE_DYNAMIC" | grep -Fq 'libssh2.so.1'
           printf '%s\n' "$CORE_DYNAMIC" | grep -Fq '/usr/lib/passwall-ssh'
 
-          for binary in passwall-ssh-core dnstt-client slowdns-c badvpn-tun2socks udp-custom; do
+          for binary in passwall-ssh-core passwall-ssh-udpgw-proxy dnstt-client slowdns-c badvpn-tun2socks udp-custom; do
             test -x "package/passwall-ssh/files/usr/bin/$binary"
             file "package/passwall-ssh/files/usr/bin/$binary"
           done
 
           echo "PASS: core, SlowDNS, BadVPN, UDP Custom, and runtime libraries copied from CORE/."
-
-      - name: Build static HEV UDPGW adapter for target architecture
-        shell: bash
-        run: |
-          set -euo pipefail
-          GOARCH=""
-          GOARM=""
-          GOMIPS=""
-          case "$PACKAGE_ARCH" in
-            aarch64_*) GOARCH=arm64 ;;
-            arm_*) GOARCH=arm; GOARM=7 ;;
-            mips_*) GOARCH=mips; GOMIPS=softfloat ;;
-            mipsel_*) GOARCH=mipsle; GOMIPS=softfloat ;;
-            x86_64) GOARCH=amd64 ;;
-            i386_pentium4) GOARCH=386 ;;
-            *)
-              echo "::error::Unsupported Go target architecture: $PACKAGE_ARCH"
-              exit 1
-              ;;
-          esac
-
-          BUILD_ENV=(CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH")
-          [[ -n "$GOARM" ]] && BUILD_ENV+=("GOARM=$GOARM")
-          [[ -n "$GOMIPS" ]] && BUILD_ENV+=("GOMIPS=$GOMIPS")
-          mkdir -p package/passwall-ssh/files/usr/bin
-          env GO111MODULE=off "${BUILD_ENV[@]}" go build -trimpath \
-            -ldflags="-s -w -buildid=" \
-            -o package/passwall-ssh/files/usr/bin/passwall-ssh-udpgw-proxy \
-            ./package/passwall-ssh/udpgw-proxy
-          chmod 0755 package/passwall-ssh/files/usr/bin/passwall-ssh-udpgw-proxy
-          file package/passwall-ssh/files/usr/bin/passwall-ssh-udpgw-proxy
-          echo "PASS: UDPGW adapter built for $PACKAGE_ARCH ($GOARCH)."
 
       - name: Download and verify matching OpenWrt SDK
         shell: bash
