@@ -17,10 +17,6 @@ BADVPN_BIN="/usr/bin/badvpn-tun2socks"
 BADVPN_LOG="/var/run/passwall-ssh-udpcustom/badvpn.log"
 UDP_TUN2SOCKS_PID="/var/run/passwall-ssh-udpgw-tun.pid"
 UDP_TUN2SOCKS_LOG="/var/run/passwall-ssh-udpgw-tun.log"
-UDPGW_FORWARD_BIN="/usr/bin/passwall-ssh-udpgw-forward"
-UDPGW_FORWARD_PORT="17300"
-UDPGW_FORWARD_PID="/var/run/passwall-ssh-udpgw-forward.pid"
-UDPGW_FORWARD_LOG="/var/run/passwall-ssh-udpgw-forward.log"
 HEV_BIN="/usr/bin/hev-socks5-tunnel"
 HEV_CONF="/var/run/passwall-ssh-hev.yml"
 HEV_LOG="/var/run/passwall-ssh-hev.log"
@@ -207,6 +203,23 @@ create_tun() {
     relax_rp_filter
 }
 
+create_udp_tun() {
+    ip link show "$UDP_TUN_DEV" >/dev/null 2>&1 && ip link del "$UDP_TUN_DEV"
+    ip tuntap add mode tun dev "$UDP_TUN_DEV" || {
+        fatal "Failed to create TUN interface $UDP_TUN_DEV."
+        return 1
+    }
+    ip addr add "$UDP_TUN_IP" dev "$UDP_TUN_DEV" || {
+        fatal "Failed to assign an IP address to $UDP_TUN_DEV."
+        return 1
+    }
+    ip link set "$UDP_TUN_DEV" up || {
+        fatal "Failed to bring interface $UDP_TUN_DEV up."
+        return 1
+    }
+    relax_rp_filter
+}
+
 write_hev_config() {
     local TMP_CONF="${HEV_CONF}.tmp.$$"
 
@@ -350,42 +363,6 @@ start_badvpn_udpcustom() {
     return 1
 }
 
-start_udpgw_forward() {
-    local _wait=0
-    local _pid=""
-
-    [ -x "$UDPGW_FORWARD_BIN" ] || {
-        fatal "UDPGW TCP bridge not found at $UDPGW_FORWARD_BIN."
-        return 1
-    }
-
-    rm -f "$UDPGW_FORWARD_PID"
-    : > "$UDPGW_FORWARD_LOG"
-    "$UDPGW_FORWARD_BIN" "$UDPGW_FORWARD_PORT" 1080 "$UDPGW_PORT" >> "$UDPGW_FORWARD_LOG" 2>&1 &
-    _pid=$!
-    printf '%s\n' "$_pid" > "$UDPGW_FORWARD_PID"
-
-    while [ "$_wait" -lt 5 ]; do
-        _pid=$(cat "$UDPGW_FORWARD_PID" 2>/dev/null)
-        if [ -z "$_pid" ] || ! pid_is_running "$_pid"; then
-            [ -s "$UDPGW_FORWARD_LOG" ] && tail -n 8 "$UDPGW_FORWARD_LOG" >> "$LOG"
-            fatal "UDPGW TCP bridge failed to start."
-            return 1
-        fi
-        if { netstat -lnt 2>/dev/null; ss -lnt 2>/dev/null; } |
-            grep -qE "[:.]$UDPGW_FORWARD_PORT([[:space:]]|$)"; then
-            log "UDPGW bridge ready on 127.0.0.1:$UDPGW_FORWARD_PORT -> server 127.0.0.1:$UDPGW_PORT."
-            return 0
-        fi
-        sleep 1
-        _wait=$((_wait + 1))
-    done
-
-    [ -s "$UDPGW_FORWARD_LOG" ] && tail -n 8 "$UDPGW_FORWARD_LOG" >> "$LOG"
-    fatal "UDPGW TCP bridge did not listen on 127.0.0.1:$UDPGW_FORWARD_PORT."
-    return 1
-}
-
 start_badvpn_udpgw() {
     local _wait=0
     local _pid=""
@@ -395,19 +372,20 @@ start_badvpn_udpgw() {
         return 1
     }
 
-    if ! "$BADVPN_BIN" --udpgw-remote-server-addr 127.0.0.1:$UDPGW_FORWARD_PORT --help 2>&1 |
+    if ! "$BADVPN_BIN" --udpgw-remote-server-addr 127.0.0.1:$UDPGW_PORT --help 2>&1 |
         grep -Fq -- "[--udpgw-remote-server-addr"; then
         fatal "Installed BadVPN does not support UDPGW mode. Replace it with the updated CORE build."
         return 1
     fi
 
-    ip link show "$UDP_TUN_DEV" >/dev/null 2>&1 && ip link del "$UDP_TUN_DEV" >/dev/null 2>&1
+    create_udp_tun || return 1
     : > "$UDP_TUN2SOCKS_LOG"
     "$BADVPN_BIN" \
         --tundev "$UDP_TUN_DEV" \
         --netif-ipaddr 172.26.0.2 \
         --netif-netmask 255.255.255.252 \
-        --udpgw-remote-server-addr "127.0.0.1:$UDPGW_FORWARD_PORT" \
+        --socks-server-addr 127.0.0.1:1080 \
+        --udpgw-remote-server-addr "127.0.0.1:$UDPGW_PORT" \
         --udpgw-max-connections 128 \
         --udpgw-connection-buffer-size 8 \
         --logger stdout \
@@ -446,7 +424,6 @@ start_tun_engine() {
     else
         # TCP goes through HEV; UDP goes through BadVPN's UDPGW protocol.
         start_hev || return 1
-        start_udpgw_forward || return 1
         start_badvpn_udpgw
     fi
 }
@@ -851,7 +828,7 @@ start() {
 stop() {
     log "Stopping service and cleaning rules..."
 
-    for PID_FILE in "$TUN2SOCKS_PID" "$UDP_TUN2SOCKS_PID" "$UDPGW_FORWARD_PID"; do
+    for PID_FILE in "$TUN2SOCKS_PID" "$UDP_TUN2SOCKS_PID"; do
         if [ -f "$PID_FILE" ]; then
             PID=$(cat "$PID_FILE" 2>/dev/null)
             if [ -n "$PID" ]; then
@@ -862,7 +839,7 @@ stop() {
             rm -f "$PID_FILE"
         fi
     done
-    rm -f "$BADVPN_LOG" "$HEV_CONF" "$HEV_LOG" "$UDP_TUN2SOCKS_LOG" "$UDPGW_FORWARD_LOG"
+    rm -f "$BADVPN_LOG" "$HEV_CONF" "$HEV_LOG" "$UDP_TUN2SOCKS_LOG"
 
     ip link del "$TUN_DEV" 2>/dev/null
     ip link del "$UDP_TUN_DEV" 2>/dev/null
