@@ -218,4 +218,27 @@ require(all(pos >= 0 for pos in order) and order == sorted(order),
 require("Local close_notify is sent" in tls,
         "TLS shutdown still waits for peer close_notify")
 
-print("PASS: nine SSH-Core regression guard groups")
+# 10. Upstream liveness is based on bytes received from the peer, not local TX.
+recv_cb = section(core, "static ssize_t ssh_recv_cb_impl",
+                  "/* Time the callback")
+require("long long last_peer_rx_ms;" in core and
+        ".last_peer_rx_ms = now_ms()" in core,
+        "peer-RX liveness timestamp is not declared and initialized")
+require(recv_cb.count("u->last_peer_rx_ms = received_at;") == 3 and
+        recv_cb.count("u->last_activity_ms = received_at;") == 3,
+        "one or more successful SSH receive paths do not refresh peer-RX time")
+keepalive_scheduler = section(core, "int keepalive_due =",
+                              "/* No zero-timeout epoll spin")
+require("now_msec - uctx.last_peer_rx_ms" in keepalive_scheduler and
+        "last_activity_ms" not in keepalive_scheduler,
+        "keepalive scheduling still lets local TX activity postpone peer probes")
+drain_helper = section(core, "static int settle_terminal_channel_read",
+                       "static long long keepalive_reply_timeout_ms")
+require("S2C drain forced: channel EOF" not in drain_helper and
+        "upstream_read_stalled = 1;" in drain_helper,
+        "per-channel forced-drain log spam remains")
+require('log_red("Upstream forced teardown:' in core and
+        "stalled_channels" in core and "incomplete_channels" in core,
+        "aggregate upstream teardown diagnostics are missing")
+
+print("PASS: ten SSH-Core regression guard groups")
