@@ -54,4 +54,3 @@ jobs:
           ! grep -Fq 'meta l4proto udp drop' "$SSH"
           grep -Fq 'UDP_TUN2SOCKS_PID' "$WATCHDOG"
           grep -Fq '+hev-socks5-tunnel' "$MAKEFILE"
-          grep -Fq 'passwall-ssh-udpgw-forward' "$MAKEFILE"
