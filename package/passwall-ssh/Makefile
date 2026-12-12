@@ -7,6 +7,8 @@ PKG_LICENSE:=MIT
 
 include $(INCLUDE_DIR)/package.mk
 
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
+
 define Package/passwall-ssh
   SECTION:=net
   CATEGORY:=Network
@@ -16,9 +18,11 @@ endef
 
 define Package/passwall-ssh/description
  LuCI application with SSH, SlowDNS and UDP Custom transport.
- Uses the official OpenWrt HEV SOCKS5 Tunnel package for TCP-only SSH routing.
+ Uses the official OpenWrt HEV SOCKS5 Tunnel package for TCP SSH routing.
+ BadVPN handles UDP through the server UDPGW endpoint, carried over the existing
+ SSH-Core SOCKS5 CONNECT session by a small local TCP bridge.
  Uses the official OpenWrt SmartDNS package for DNS forwarding.
- BadVPN remains used for UDP Custom mode. UDP Custom binaries and ngtcp2 GnuTLS libraries are bundled for supported
+ BadVPN also remains used for UDP Custom mode. UDP Custom binaries and ngtcp2 GnuTLS libraries are bundled for supported
  OpenWrt 24.10 and 25.12 architectures. GnuTLS and OpenSSL remain normal
  OpenWrt runtime dependencies.
 endef
@@ -27,13 +31,22 @@ define Package/passwall-ssh/conffiles
 /etc/config/passwall-ssh
 endef
 
+define Build/Prepare
+	mkdir -p $(PKG_BUILD_DIR)
+	$(CP) ./src/passwall-ssh-udpgw-forward.c $(PKG_BUILD_DIR)/
+endef
+
 define Build/Compile
+	$(TARGET_CC) $(TARGET_CPPFLAGS) $(TARGET_CFLAGS) -O2 -Wall -Wextra -std=c11 \
+		-o $(PKG_BUILD_DIR)/passwall-ssh-udpgw-forward \
+		$(PKG_BUILD_DIR)/passwall-ssh-udpgw-forward.c $(TARGET_LDFLAGS)
 endef
 
 define Package/passwall-ssh/install
 	$(INSTALL_DIR) $(1)/etc/config
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_DIR) $(1)/usr/bin
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/passwall-ssh-udpgw-forward $(1)/usr/bin/passwall-ssh-udpgw-forward
 	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/controller
 	$(INSTALL_DIR) $(1)/usr/lib/lua/luci/model/cbi/passwall-ssh
 	$(INSTALL_DIR) $(1)/usr/share/passwall-ssh
