@@ -33,6 +33,7 @@ jobs:
             echo "Checking $file"
             sh -n "$file"
           done
+          bash -n package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
 
       - name: Install Go
         uses: actions/setup-go@v5
@@ -44,7 +45,8 @@ jobs:
         run: |
           set -euo pipefail
           cd package/passwall-ssh/udpgw-proxy
-          GO111MODULE=off go test -v
+          GO111MODULE=off go test -count=1 -v
+          GO111MODULE=off go vet
 
       - name: Cross-compile adapter for supported OpenWrt architectures
         shell: bash
