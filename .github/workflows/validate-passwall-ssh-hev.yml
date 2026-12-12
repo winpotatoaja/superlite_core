@@ -9,6 +9,7 @@ on:
       - package/passwall-ssh/Makefile
       - package/passwall-ssh/files/usr/share/passwall-ssh/passwall-ssh.sh
       - package/passwall-ssh/files/usr/share/passwall-ssh/watchdog.sh
+      - package/passwall-ssh/udpgw-proxy/**
   workflow_dispatch:
 
 permissions:
@@ -33,6 +34,37 @@ jobs:
             sh -n "$file"
           done
 
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23.x'
+
+      - name: Test SOCKS5 UDPGW adapter
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd package/passwall-ssh/udpgw-proxy
+          GO111MODULE=off go test -v
+
+      - name: Cross-compile adapter for supported OpenWrt architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+          SRC=./package/passwall-ssh/udpgw-proxy
+          mkdir -p /tmp/udpgw-build
+          build() {
+            name="$1"; shift
+            echo "Building $name"
+            env CGO_ENABLED=0 GOOS=linux "$@" go build -trimpath -ldflags="-s -w -buildid=" -o "/tmp/udpgw-build/$name" "$SRC"
+            file "/tmp/udpgw-build/$name"
+          }
+          build amd64 GOARCH=amd64
+          build 386 GOARCH=386
+          build arm64 GOARCH=arm64
+          build armv7 GOARCH=arm GOARM=7
+          build mips GOARCH=mips GOMIPS=softfloat
+          build mipsle GOARCH=mipsle GOMIPS=softfloat
+
       - name: Check HEV and UDPGW routing
         shell: bash
         run: |
@@ -42,15 +74,19 @@ jobs:
           MAKEFILE=package/passwall-ssh/Makefile
           grep -Fq 'HEV_BIN="/usr/bin/hev-socks5-tunnel"' "$SSH"
           grep -Fq '"$HEV_BIN" "$HEV_CONF"' "$SSH"
+          grep -Fq "'  port: 1081'" "$SSH"
+          grep -Fq 'start_udpgw_proxy' "$SSH"
+          grep -Fq 'UDPGW_PROXY_BIN="/usr/bin/passwall-ssh-udpgw-proxy"' "$SSH"
+          grep -Fq -- '-listen "$UDPGW_PROXY_ADDR"' "$SSH"
+          grep -Fq -- '-upstream 127.0.0.1:1080' "$SSH"
+          grep -Fq -- '-udpgw-port "$UDPGW_PORT"' "$SSH"
           grep -Fq 'start_badvpn_udpcustom' "$SSH"
-          grep -Fq -- '--socks5-udp' "$SSH"
-          grep -Fq 'start_badvpn_udpgw' "$SSH"
-          grep -Fq -- '--socks-server-addr 127.0.0.1:1080' "$SSH"
-          grep -Fq -- '--udpgw-remote-server-addr "127.0.0.1:$UDPGW_PORT"' "$SSH"
-          grep -Fq 'create_udp_tun' "$SSH"
-          grep -Fq 'UDP_ROUTE_TABLE="101"' "$SSH"
-          grep -Fq 'meta l4proto udp meta mark set 2' "$SSH"
+          ! grep -Fq 'start_badvpn_udpgw' "$SSH"
+          ! grep -Fq 'UDP_TUN_DEV' "$SSH"
+          ! grep -Fq 'meta mark set 2' "$SSH"
+          grep -Fq 'meta l4proto { tcp, udp } meta mark set 1' "$SSH"
           grep -Fq 'meta nfproto ipv6 drop' "$SSH"
           ! grep -Fq 'meta l4proto udp drop' "$SSH"
-          grep -Fq 'UDP_TUN2SOCKS_PID' "$WATCHDOG"
+          grep -Fq 'UDPGW_PROXY_PID' "$WATCHDOG"
           grep -Fq '+hev-socks5-tunnel' "$MAKEFILE"
+          grep -Fq 'Tomato-style local SOCKS5 adapter' "$MAKEFILE"
