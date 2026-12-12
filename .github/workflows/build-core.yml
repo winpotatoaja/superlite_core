@@ -157,7 +157,7 @@ jobs:
         with:
           ref: ${{ github.ref_name }}
 
-      - name: Validate core, SlowDNS C, and BadVPN source
+      - name: Validate core and SlowDNS source
         shell: bash
         run: |
           set -euo pipefail
@@ -179,7 +179,6 @@ jobs:
             Slow-Dns/go.sum \
             Slow-Dns/slowdns/main.go \
             Slow-Dns/slowdns/dns.go \
-            BadVpn/Makefile \
             SSH-Core/tools/prepare-libssh2.sh \
             SSH-Core/openwrt/Makefile \
             UDP-Custom/scripts/build-openwrt-matrix.sh \
@@ -190,7 +189,7 @@ jobs:
               exit 1
             fi
           done
-          echo "PASS: SlowDNS Go, BadVPN, libssh2 and UDP-Custom source files"
+          echo "PASS: SlowDNS Go, libssh2 and UDP-Custom source files"
 
           if ! bash -n UDP-Custom/scripts/build-openwrt-matrix.sh; then
             echo "::error::UDP-Custom build script syntax failed"
@@ -301,7 +300,6 @@ jobs:
             echo "CONFIG_PACKAGE_libssh2=y"
             echo "CONFIG_LIBSSH2_OPENSSL=y"
             echo "# CONFIG_LIBSSH2_MBEDTLS is not set"
-            echo "CONFIG_PACKAGE_badvpn-tun2socks=y"
             echo "CONFIG_PACKAGE_passwall-ssh-core=y"
             echo "# CONFIG_ALL is not set"
             echo "# CONFIG_ALL_KMODS is not set"
@@ -314,7 +312,6 @@ jobs:
           ./scripts/feeds update packages
           ./scripts/feeds install libssh2
 
-          cp -a "$GITHUB_WORKSPACE/BadVpn" package/badvpn
           rm -rf package/passwall-ssh-core
           mkdir -p package/passwall-ssh-core/src
           cp "$GITHUB_WORKSPACE/SSH-Core/openwrt/Makefile" package/passwall-ssh-core/Makefile
@@ -324,14 +321,12 @@ jobs:
           cat >> .config <<'PACKAGE_CONFIG'
           CONFIG_PACKAGE_libssh2=y
           CONFIG_LIBSSH2_OPENSSL=y
-          CONFIG_PACKAGE_badvpn-tun2socks=y
           CONFIG_PACKAGE_passwall-ssh-core=y
           PACKAGE_CONFIG
           make defconfig
 
           for symbol in \
             CONFIG_PACKAGE_libssh2=y \
-            CONFIG_PACKAGE_badvpn-tun2socks=y \
             CONFIG_PACKAGE_passwall-ssh-core=y; do
             if ! grep -Fxq "$symbol" .config; then
               echo "Required SDK package selection missing after defconfig: $symbol"
@@ -398,19 +393,6 @@ jobs:
           grep -aFq 'chacha20-poly1305@openssh.com' "$STAGING/usr/lib/libssh2.so"
           echo "PASS: patched libssh2 API and ChaCha20-Poly1305 support are staged."
 
-      - name: Build BadVPN tun2socks
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$GITHUB_WORKSPACE/sdk"
-          make package/badvpn/compile -j"$(nproc)" V=s
-          BADVPN_PKG="$(find bin/packages -type f \( -name "badvpn-tun2socks_1.999.130-r6_${PACKAGE_ARCH}.ipk" -o -name "badvpn-tun2socks-1.999.130-r6.apk" \) -print -quit)"
-          if [[ -z "$BADVPN_PKG" ]]; then
-            BADVPN_PKG="$(find bin/packages -type f \( -name "badvpn-tun2socks_*.ipk" -o -name "badvpn-tun2socks-*.apk" \) -print -quit)"
-          fi
-          test -n "$BADVPN_PKG"
-          echo "BadVPN package: $BADVPN_PKG"
-
       - name: Build SlowDNS Go binary
         shell: bash
         run: |
@@ -436,7 +418,7 @@ jobs:
           cd "$GITHUB_WORKSPACE/sdk"
           make package/passwall-ssh-core/compile -j"$(nproc)" V=s
 
-      - name: Assemble Passwall-SSH, SlowDNS Go, BadVPN and UDP-Custom runtimes
+      - name: Assemble Passwall-SSH, SlowDNS Go and UDP-Custom runtimes
         shell: bash
         run: |
           set -euo pipefail
@@ -451,23 +433,20 @@ jobs:
           trap 'rm -rf "$TMP"' EXIT HUP INT TERM
           CORE_ROOT="$TMP/core"
           LIBSSH2_ROOT="$TMP/libssh2"
-          BADVPN_ROOT="$TMP/badvpn"
           UDPC_ROOT="$GITHUB_WORKSPACE/core-output/$OPENWRT_VERSION/$OUTPUT_ARCH/usr"
           OUT="$GITHUB_WORKSPACE/CORE/openwrt/$OPENWRT_VERSION/$OUTPUT_ARCH"
-          mkdir -p "$CORE_ROOT" "$LIBSSH2_ROOT" "$BADVPN_ROOT" \
+          mkdir -p "$CORE_ROOT" "$LIBSSH2_ROOT" \
             "$OUT/usr/bin" "$OUT/usr/lib" "$OUT/usr/lib/passwall-ssh"
 
           if [[ "$OPENWRT_VERSION" == 24.* ]]; then
             CORE_PKG="$(find bin/packages -type f -name "passwall-ssh-core_1.0.1-r*_${PACKAGE_ARCH}*.ipk" -print -quit)"
             LIBSSH2_PKG="$(find bin/packages -type f -name "libssh2-1_1.11.1-r1_${PACKAGE_ARCH}*.ipk" -print -quit)"
-            BADVPN_PKG="$(find bin/packages -type f -name "badvpn-tun2socks_1.999.130-r6_${PACKAGE_ARCH}*.ipk" -print -quit)"
             test -n "$CORE_PKG"
             test -n "$LIBSSH2_PKG"
-            test -n "$BADVPN_PKG"
             echo "Selected Passwall-SSH-Core package: $CORE_PKG"
 
             SDK_PACKAGE_ARCH="$(basename "$(dirname "$(dirname "$CORE_PKG")")")"
-            for pkg in "$LIBSSH2_PKG" "$BADVPN_PKG"; do
+            for pkg in "$LIBSSH2_PKG"; do
               pkg_arch="$(basename "$(dirname "$(dirname "$pkg")")")"
               if [[ "$pkg_arch" != "$SDK_PACKAGE_ARCH" ]]; then
                 echo "Package architecture mismatch: core=$SDK_PACKAGE_ARCH other=$pkg_arch ($pkg)"
@@ -476,13 +455,12 @@ jobs:
             done
             echo "Selected OpenWrt 24.10 package architecture: $SDK_PACKAGE_ARCH"
 
-            for pair in "core:$CORE_PKG" "libssh2:$LIBSSH2_PKG" "badvpn:$BADVPN_PKG"; do
+            for pair in "core:$CORE_PKG" "libssh2:$LIBSSH2_PKG"; do
               name="${pair%%:*}"
               pkg="${pair#*:}"
               case "$name" in
                 core) dest="$CORE_ROOT" ;;
                 libssh2) dest="$LIBSSH2_ROOT" ;;
-                badvpn) dest="$BADVPN_ROOT" ;;
                 *) echo "Unexpected package component: $name"; exit 1 ;;
               esac
               mkdir -p "$TMP/$name-ipk"
@@ -501,13 +479,11 @@ jobs:
           elif [[ "$OPENWRT_VERSION" == 25.* ]]; then
             CORE_PKG="$(find bin/packages -type f -name "passwall-ssh-core-1.0.1-r*.apk" -print -quit)"
             LIBSSH2_PKG="$(find bin/packages -type f -name "libssh2-1-1.11.1-r1.apk" -print -quit)"
-            BADVPN_PKG="$(find bin/packages -type f -name "badvpn-tun2socks-1.999.130-r6.apk" -print -quit)"
             test -n "$CORE_PKG"
             test -n "$LIBSSH2_PKG"
-            test -n "$BADVPN_PKG"
 
             SDK_PACKAGE_ARCH="$(basename "$(dirname "$(dirname "$CORE_PKG")")")"
-            for pkg in "$LIBSSH2_PKG" "$BADVPN_PKG"; do
+            for pkg in "$LIBSSH2_PKG"; do
               pkg_arch="$(basename "$(dirname "$(dirname "$pkg")")")"
               if [[ "$pkg_arch" != "$SDK_PACKAGE_ARCH" ]]; then
                 echo "Package architecture mismatch: core=$SDK_PACKAGE_ARCH other=$pkg_arch ($pkg)"
@@ -520,7 +496,6 @@ jobs:
             test -x "$APK_TOOL"
             "$APK_TOOL" extract --allow-untrusted --destination "$CORE_ROOT" "$CORE_PKG"
             "$APK_TOOL" extract --allow-untrusted --destination "$LIBSSH2_ROOT" "$LIBSSH2_PKG"
-            "$APK_TOOL" extract --allow-untrusted --destination "$BADVPN_ROOT" "$BADVPN_PKG"
           else
             echo "Unsupported OpenWrt release: $OPENWRT_VERSION"
             exit 1
@@ -528,15 +503,12 @@ jobs:
 
           test -x "$CORE_ROOT/usr/bin/passwall-ssh-core"
           test ! -e "$CORE_ROOT/usr/bin/passwall-ssh-udpgw-proxy"
-          test -x "$BADVPN_ROOT/usr/bin/badvpn-tun2socks"
-          grep -aFq -- '--socks5-udp' "$BADVPN_ROOT/usr/bin/badvpn-tun2socks"
           test -x "$GITHUB_WORKSPACE/slowdns-output/slowdns"
           test -x "$UDPC_ROOT/bin/udp-custom"
           test -s "$UDPC_ROOT/lib/libngtcp2.so.16"
           test -s "$UDPC_ROOT/lib/libngtcp2_crypto_gnutls.so.8"
 
           install -m 0755 "$CORE_ROOT/usr/bin/passwall-ssh-core" "$OUT/usr/bin/passwall-ssh-core"
-          install -m 0755 "$BADVPN_ROOT/usr/bin/badvpn-tun2socks" "$OUT/usr/bin/badvpn-tun2socks"
           install -m 0755 "$GITHUB_WORKSPACE/slowdns-output/slowdns" "$OUT/usr/bin/slowdns"
           install -m 0755 "$UDPC_ROOT/bin/udp-custom" "$OUT/usr/bin/udp-custom"
           cp -a "$UDPC_ROOT/lib/." "$OUT/usr/lib/"
@@ -560,13 +532,13 @@ jobs:
           printf '%s\n' "$UDPC_DYNAMIC" | grep -Fq 'libngtcp2_crypto_gnutls.so.8'
           test -f "$OUT/usr/lib/libngtcp2.so.16.2.3"
           test -f "$OUT/usr/lib/libngtcp2_crypto_gnutls.so.8.1.1"
-          for bin in passwall-ssh-core slowdns badvpn-tun2socks udp-custom; do
+          for bin in passwall-ssh-core slowdns udp-custom; do
             test -x "$OUT/usr/bin/$bin"
             file "$OUT/usr/bin/$bin"
             readelf -h "$OUT/usr/bin/$bin" | grep -E 'Class:|Machine:'
           done
           test ! -e "$OUT/usr/bin/passwall-ssh-udpgw-proxy"
-          echo "PASS: Passwall-SSH core (integrated UDPGW), SlowDNS Go, BadVPN SOCKS5 UDP, UDP-Custom and required runtime libraries are ready."
+          echo "PASS: Passwall-SSH core (integrated UDPGW), SlowDNS Go, UDP-Custom and required runtime libraries are ready."
 
       - name: Upload runtime artifact per architecture
         uses: actions/upload-artifact@v4
@@ -608,14 +580,19 @@ jobs:
           test "$BUILD_COUNT" -eq 18
 
           # The new CORE tree must contain all expected runtime binaries
-          # for every OpenWrt architecture. Legacy SlowDNS names must not survive.
-          for binary in badvpn-tun2socks udp-custom passwall-ssh-core slowdns; do
+          # for every OpenWrt architecture, without legacy helper binaries.
+          for binary in udp-custom passwall-ssh-core slowdns; do
             BINARY_COUNT="$(find CORE/openwrt -type f -path "*/usr/bin/$binary" | wc -l)"
             if [[ "$BINARY_COUNT" -ne 18 ]]; then
               echo "::error::Expected 18 $binary binaries, found $BINARY_COUNT"
               exit 1
             fi
           done
+          OLD_BADVPN="$(find CORE/openwrt -type f -path '*/usr/bin/badvpn-tun2socks' -print -quit)"
+          if [[ -n "$OLD_BADVPN" ]]; then
+            echo "::error::BadVPN runtime must not be published: $OLD_BADVPN"
+            exit 1
+          fi
           OLD_UDPGW="$(find CORE/openwrt -type f -path '*/usr/bin/passwall-ssh-udpgw-proxy' -print -quit)"
           if [[ -n "$OLD_UDPGW" ]]; then
             echo "::error::Separate UDPGW helper must not be published: $OLD_UDPGW"
