@@ -210,7 +210,7 @@ jobs:
           cd sdk
           make package/passwall-ssh-core/compile -j"$(nproc)" V=s
 
-          mapfile -t PACKAGES < <(find bin/packages -type f -name "passwall-ssh-core_1.0.1-r5_${PACKAGE_ARCH}.ipk" -print | sort)
+          mapfile -t PACKAGES < <(find bin/packages -type f -name "passwall-ssh-core_*_${PACKAGE_ARCH}.ipk" -print | sort)
           if [[ "${#PACKAGES[@]}" -ne 1 ]]; then
             echo "::error::Expected exactly one passwall-ssh-core IPK for ${PACKAGE_ARCH}; found ${#PACKAGES[@]}."
             printf '%s\n' "${PACKAGES[@]}"
@@ -239,6 +239,12 @@ jobs:
           grep -E '^(Package|Version|Architecture|Depends):' "$TMP/control/control" | tee "$GITHUB_WORKSPACE/dist/PACKAGE-CONTROL.txt"
           grep -Fxq 'Package: passwall-ssh-core' "$TMP/control/control"
           grep -Fxq "Architecture: $PACKAGE_ARCH" "$TMP/control/control"
+
+          IPK_NAME="$(basename "$IPK")"
+          CORE_PACKAGE_VERSION="${IPK_NAME#passwall-ssh-core_}"
+          CORE_PACKAGE_VERSION="${CORE_PACKAGE_VERSION%_${PACKAGE_ARCH}.ipk}"
+          test "$CORE_PACKAGE_VERSION" != "$IPK_NAME"
+          grep -Fxq "Version: $CORE_PACKAGE_VERSION" "$TMP/control/control"
 
           tar -xzf "$TMP/data.tar.gz" -C "$ROOT"
           BIN="$ROOT/usr/bin/passwall-ssh-core"
@@ -269,7 +275,7 @@ jobs:
             echo "Package: $(basename "$IPK")"
             echo "Build branch: $GITHUB_REF_NAME"
             echo "Source commit: $GITHUB_SHA"
-            echo "Core package version: 1.0.1-r5"
+            echo "Core package version: $CORE_PACKAGE_VERSION"
             echo "Architecture: $PACKAGE_ARCH"
             echo "Target: $TARGET/$SUBTARGET"
             echo "ELF: 32-bit little-endian MIPS"
