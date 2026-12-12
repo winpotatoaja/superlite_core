@@ -7,7 +7,6 @@ CORE_BIN="/usr/bin/passwall-ssh-core"
 CORE_PID_FILE="/var/run/passwall-ssh-core.pid"
 TUN2SOCKS_PID="/var/run/passwall-ssh-tun2socks.pid"
 UDP_TUN2SOCKS_PID="/var/run/passwall-ssh-udpgw-tun.pid"
-UDPGW_FORWARD_PID="/var/run/passwall-ssh-udpgw-forward.pid"
 RETRY_FILE="/tmp/etc/passwall-ssh.retry"
 STATE_FILE="/tmp/etc/passwall-ssh.state"
 AUTH_FAILED_FILE="/tmp/etc/passwall-ssh.auth_failed"
@@ -249,12 +248,6 @@ while true; do
         fi
     fi
 
-    if [ -f "$UDPGW_FORWARD_PID" ]; then
-        UDPGW_PID="$(cat "$UDPGW_FORWARD_PID" 2>/dev/null)"
-        if ! pid_is_running "$UDPGW_PID"; then
-            trigger_restart "FATAL: UDPGW TCP bridge crashed or died!"
-        fi
-    fi
 
     if [ "$LOOP_COUNTER" -ge 150 ]; then
         TEMP_LOG="$(mktemp)"
