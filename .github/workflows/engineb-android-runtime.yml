@@ -248,98 +248,95 @@ jobs:
               printf '%s\n' "$EXTERNAL_INSTALL_RESULT" > "$OUT/forced-external-result.txt"
             fi
 
-            APP_UID="$(adb shell pm list packages -U "$PACKAGE" 2>/dev/null \
-              | sed -n 's/.*uid://p' | tr -d '\r' | head -n 1 || true)"
+            APP_UID="$(adb shell pm list packages -U "$PACKAGE" 2>/dev/null | sed -n 's/.*uid://p' | tr -d '\r' | head -n 1 || true)"
+            APK_PRESENT_FINAL="false"
             APK_OWNER=""
-            if [ -n "$FINAL_PATH" ]; then
-              APK_OWNER="$(adb shell stat -c '%u' "$FINAL_PATH" 2>/dev/null | tr -d '\r' || true)"
+            if [ -n "$FINAL_PATH" ] && adb shell test -s "$FINAL_PATH"; then
+              APK_PRESENT_FINAL="true"
+              APK_OWNER="$(adb shell stat -c %u "$FINAL_PATH" 2>/dev/null | tr -d '\r' || true)"
             fi
-            
+
             case "$FINAL_PATH" in
-              */mnt/expand/*)
-                if [ -n "$APP_UID" ] && [ "$APP_UID" = "$APK_OWNER" ]; then
-                  MODE_ASSESSMENT="IK gate path and APK-owner checks appear satisfied; runtime key reconstruction still needs confirmation."
+              /mnt/expand/*)
+                if [ "$APK_PRESENT_FINAL" != "true" ]; then
+                  MODE_ASSESSMENT="Adoptable path is listed, but base.apk is missing/unreadable; IK is not assessable."
+                elif [ -n "$APP_UID" ] && [ "$APP_UID" = "$APK_OWNER" ]; then
+                  MODE_ASSESSMENT="Adoptable APK exists and APK owner matches app UID; path/owner IK gates appear satisfied, but runtime key reconstruction is unconfirmed."
                 else
-                  MODE_ASSESSMENT="Adoptable path detected, but APK owner does not match app UID; IK gate is not confirmed."
+                  MODE_ASSESSMENT="Adoptable APK exists, but APK owner does not match app UID; IK ownership gate is not satisfied."
                 fi
                 ;;
               *)
-                MODE_ASSESSMENT="NK is expected: final APK path is not under /mnt/expand."
+                if [ "$APK_PRESENT_FINAL" = "true" ]; then
+                  MODE_ASSESSMENT="Final APK remains in internal storage; NK is expected from the inspected path gate."
+                else
+                  MODE_ASSESSMENT="Final APK path is not under adopted storage and is not readable; Noise mode is not assessable."
+                fi
                 ;;
             esac
-            
+
             printf '%s\n' "$APP_UID" > "$OUT/app-uid-final.txt"
             printf '%s\n' "$APK_OWNER" > "$OUT/apk-owner-uid-final.txt"
+            printf '%s\n' "$APK_PRESENT_FINAL" > "$OUT/apk-present-final.txt"
             printf '%s\n' "$MODE_ASSESSMENT" > "$OUT/noise-mode-assessment.txt"
             if [ -n "$FINAL_PATH" ]; then
-              adb shell stat -c 'uid=%u gid=%g mode=%a path=%n' "$FINAL_PATH" \
-                > "$OUT/apk-file-owner-final.txt" 2>&1 || true
+              adb shell stat -c %u "$FINAL_PATH" > "$OUT/apk-file-owner-uid-final.txt" 2>&1 || true
+              adb shell stat -c %g "$FINAL_PATH" > "$OUT/apk-file-group-uid-final.txt" 2>&1 || true
+              adb shell ls -ln "$FINAL_PATH" > "$OUT/apk-file-ls-final.txt" 2>&1 || true
+            fi
+            adb shell dumpsys package "$PACKAGE" | grep -E 'codePath=|userId=|volumeUuid=|primaryCpuAbi=|secondaryCpuAbi=|nativeLibraryDir=' | head -n 40 > "$OUT/package-runtime-details-final.txt" || true
+
+            PACKAGE_CODE_DIR="\${FINAL_PATH%/base.apk}"
+            NATIVE_LIB_DIR="$PACKAGE_CODE_DIR/lib/arm64"
+            printf '%s\n' "$NATIVE_LIB_DIR" > "$OUT/native-library-dir-final.txt"
+            if adb shell test -d "$NATIVE_LIB_DIR"; then
+              adb shell ls -ln "$NATIVE_LIB_DIR" > "$OUT/native-library-file-owners-final.txt" 2>&1 || true
+              for LIB in libdnstt.so liboneftunnel-security.so libhev-socks5-tunnel.so; do
+                adb shell stat -c %u "$NATIVE_LIB_DIR/$LIB" > "$OUT/$LIB-owner-uid.txt" 2>&1 || true
+                adb shell stat -c %g "$NATIVE_LIB_DIR/$LIB" > "$OUT/$LIB-group-uid.txt" 2>&1 || true
+              done
+            else
+              echo "Native library directory is missing or inaccessible: $NATIVE_LIB_DIR" > "$OUT/native-library-file-owners-final.txt"
             fi
             adb shell run-as "$PACKAGE" id > "$OUT/run-as-identity-final.txt" 2>&1 || true
-            adb shell dumpsys package "$PACKAGE" \
-              | grep -E 'codePath=|userId=|volumeUuid=|primaryCpuAbi=|secondaryCpuAbi=|nativeLibraryDir=' \
-              | head -n 30 > "$OUT/package-runtime-details-final.txt" || true
 
-            # Capture file ownership for both the APK and extracted native libraries.
-            NATIVE_LIB_DIR="$(adb shell dumpsys package "$PACKAGE" \
-              | sed -n 's/.*nativeLibraryDir=//p' | head -n 1 | tr -d '\r' || true)"
-            printf '%s\n' "$NATIVE_LIB_DIR" > "$OUT/native-library-dir-final.txt"
-            if [ -n "$FINAL_PATH" ]; then
-              adb shell "stat -c '%u:%g %a %n' '$FINAL_PATH'" \
-                > "$OUT/apk-file-owner-final.txt" 2>&1 || true
-              adb shell "ls -ln '$FINAL_PATH'" \
-                > "$OUT/apk-file-ls-final.txt" 2>&1 || true
+            if [ "$APK_PRESENT_FINAL" = "true" ]; then
+              adb shell pm grant "$PACKAGE" android.permission.POST_NOTIFICATIONS > "$OUT/notification-permission-grant.txt" 2>&1 || true
+              adb shell am force-stop "$PACKAGE" || true
+              adb logcat -c 2>/dev/null || true
+              adb shell am start -W -n "$PACKAGE/.MainActivity" > "$OUT/activity-start-final.txt" 2>&1 || true
+              sleep 6
+              adb shell dumpsys activity activities | grep -Ei 'mResumedActivity|topResumedActivity|com[.]oneftunnel[.]app' | tail -n 40 > "$OUT/activity-state-final.txt" || true
+              if grep -q 'com[.]oneftunnel[.]app' "$OUT/activity-state-final.txt"; then
+                adb shell uiautomator dump /sdcard/engineb-home-final.xml > "$OUT/uiautomator-home-dump.log" 2>&1 || true
+                adb shell cat /sdcard/engineb-home-final.xml > "$OUT/uiautomator-home-final.xml" 2>&1 || true
+                adb exec-out screencap -p > "$OUT/engineb-home-final.png" 2>/dev/null || true
+                adb shell input tap 770 2120 || true
+                sleep 3
+                adb shell uiautomator dump /sdcard/engineb-config-final.xml > "$OUT/uiautomator-config-dump.log" 2>&1 || true
+                adb shell cat /sdcard/engineb-config-final.xml > "$OUT/uiautomator-config-final.xml" 2>&1 || true
+                adb exec-out screencap -p > "$OUT/engineb-config-final.png" 2>/dev/null || true
+              else
+                echo "MainActivity did not remain foreground after launch; Config tab was not tapped." > "$OUT/ui-inspection-skipped.txt"
+              fi
+              adb shell pidof "$PACKAGE" | tr -d '\r' > "$OUT/app-process-pid-final.txt" || true
+            else
+              echo "Skipped app launch: final APK path is not a readable non-empty file." > "$OUT/ui-inspection-skipped.txt"
+              : > "$OUT/activity-start-final.txt"
+              : > "$OUT/activity-state-final.txt"
+              : > "$OUT/app-process-pid-final.txt"
             fi
-            if [ -n "$NATIVE_LIB_DIR" ]; then
-              adb shell "ls -ln '$NATIVE_LIB_DIR/libdnstt.so' '$NATIVE_LIB_DIR/liboneftunnel-security.so' '$NATIVE_LIB_DIR/libhev-socks5-tunnel.so'" \
-                > "$OUT/native-library-file-owners-final.txt" 2>&1 || true
-              adb shell "stat -c '%u:%g %a %n' '$NATIVE_LIB_DIR/libdnstt.so' '$NATIVE_LIB_DIR/liboneftunnel-security.so' '$NATIVE_LIB_DIR/libhev-socks5-tunnel.so'" \
-                > "$OUT/native-library-stat-final.txt" 2>&1 || true
-            fi
 
-            # Grant notification permission so the app home screen can be inspected.
-            adb shell pm grant "$PACKAGE" android.permission.POST_NOTIFICATIONS \
-              > "$OUT/notification-permission-grant.txt" 2>&1 || true
-            adb shell am force-stop "$PACKAGE" || true
-            adb logcat -c 2>/dev/null || true
-            adb shell am start -W -n "$PACKAGE/.MainActivity" \
-              > "$OUT/activity-start-final.txt" 2>&1 || true
-            sleep 6
-            adb shell uiautomator dump /sdcard/engineb-home-final.xml \
-              > "$OUT/uiautomator-home-dump.log" 2>&1 || true
-            adb shell cat /sdcard/engineb-home-final.xml \
-              > "$OUT/uiautomator-home-final.xml" 2>&1 || true
-            adb exec-out screencap -p > "$OUT/engineb-home-final.png" 2>/dev/null || true
-
-            # Inspect the Config tab without embedding any user credentials in Actions.
-            adb shell input tap 770 2160 || true
-            sleep 3
-            adb shell uiautomator dump /sdcard/engineb-config-final.xml \
-              > "$OUT/uiautomator-config-dump.log" 2>&1 || true
-            adb shell cat /sdcard/engineb-config-final.xml \
-              > "$OUT/uiautomator-config-final.xml" 2>&1 || true
-            adb exec-out screencap -p > "$OUT/engineb-config-final.png" 2>/dev/null || true
-
-            adb shell dumpsys activity activities \
-              | grep -Ei 'mResumedActivity|topResumedActivity|com\.oneftunnel\.app' \
-              | tail -n 40 > "$OUT/activity-state-final.txt" || true
-            adb shell pidof "$PACKAGE" | tr -d '\r' > "$OUT/app-process-pid-final.txt" || true
-
-            # Try root ADB on this disposable emulator to inspect the app process mappings.
+            adb logcat -d -v time -b all | grep -Ei 'com[.]oneftunnel[.]app|libdnstt|liboneftunnel-security|UnsatisfiedLinkError|linker|NativeBridge|ndk_translation|FATAL EXCEPTION|GoLog|dnstt|VPNService' | tail -n 800 > "$OUT/logcat-native-runtime-final.txt" || true
             adb root > "$OUT/adb-root-result.txt" 2>&1 || true
             adb wait-for-device >/dev/null 2>&1 || true
             APP_PID="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
             if [ -n "$APP_PID" ]; then
-              adb shell "grep -Ei 'libdnstt|liboneftunnel|libhev|libndk_translation|linker' /proc/$APP_PID/maps" \
-                > "$OUT/process-native-maps-final.txt" 2>&1 || true
+              adb shell "grep -Ei 'libdnstt|liboneftunnel|libhev|libndk_translation|linker' /proc/$APP_PID/maps" > "$OUT/process-native-maps-final.txt" 2>&1 || true
             else
-              echo "Engine B app process was not present after MainActivity launch" \
-                > "$OUT/process-native-maps-final.txt"
+              echo "Engine B app process was not present after MainActivity launch" > "$OUT/process-native-maps-final.txt"
             fi
             adb shell "ps -A | grep '$PACKAGE'" > "$OUT/app-process-final.txt" 2>&1 || true
-            adb logcat -d -v time -b all \
-              | grep -Ei 'com\.oneftunnel\.app|libdnstt|liboneftunnel-security|UnsatisfiedLinkError|linker|NativeBridge|ndk_translation|FATAL EXCEPTION|GoLog|dnstt|VPNService' \
-              | tail -n 600 > "$OUT/logcat-native-runtime-final.txt" || true
             {
               printf '## Engine B Android runtime inspection\n\n'
               printf -- '- Internal install path: %s\n' "$INITIAL_PATH"
