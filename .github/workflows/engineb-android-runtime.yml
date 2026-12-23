@@ -111,7 +111,7 @@ jobs:
               INITIAL_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\r' | head -n 1 | sed 's/^package://')"
               adb shell pm list packages -U "$PACKAGE" | tr -d '\r' | tee "$OUT/package-uid-internal.txt"
               adb shell dumpsys package "$PACKAGE" \
-                | grep -E 'versionName=|versionCode=|userId=|primaryCpuAbi=|secondaryCpuAbi=|codePath=|nativeLibraryDir=' \
+                | grep -E 'versionName=|versionCode=|userId=|installLocation=|volumeUuid=|primaryCpuAbi=|secondaryCpuAbi=|codePath=|nativeLibraryDir=' \
                 | head -n 30 > "$OUT/package-details-internal.txt" || true
             
               adb shell monkey -p "$PACKAGE" 1 > "$OUT/launch-internal.log" 2>&1 || true
@@ -121,6 +121,18 @@ jobs:
                 | tail -n 250 > "$OUT/logcat-internal-filtered.txt" || true
             fi
             
+            AAPT_TOOL="$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}/build-tools" -type f -name aapt 2>/dev/null | sort | tail -n 1 || true)"
+            if [ -n "$AAPT_TOOL" ]; then
+              "$AAPT_TOOL" dump badging "$APK_PATH" > "$OUT/apk-badging.txt" 2>&1 || true
+              "$AAPT_TOOL" dump xmltree "$APK_PATH" AndroidManifest.xml \
+                | grep -i 'installLocation' > "$OUT/apk-install-location-attribute.txt" || true
+              if [ ! -s "$OUT/apk-install-location-attribute.txt" ]; then
+                echo "android:installLocation attribute absent; Android default is internalOnly" \
+                  > "$OUT/apk-install-location-attribute.txt"
+              fi
+            fi
+            adb shell pm get-install-location > "$OUT/default-install-location.txt" 2>&1 || true
+
             ADOPTABLE_RESULT="not requested"
             FINAL_PATH="$INITIAL_PATH"
             if [ "$INSTALL_OK" = "true" ] && [ "$TEST_ADOPTABLE" = "true" ]; then
@@ -148,7 +160,7 @@ jobs:
                     FINAL_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\r' | head -n 1 | sed 's/^package://')"
                     adb shell pm list packages -U "$PACKAGE" | tr -d '\r' | tee "$OUT/package-uid-final.txt"
                     adb shell dumpsys package "$PACKAGE" \
-                      | grep -E 'versionName=|versionCode=|userId=|primaryCpuAbi=|secondaryCpuAbi=|codePath=|nativeLibraryDir=' \
+                      | grep -E 'versionName=|versionCode=|userId=|installLocation=|volumeUuid=|primaryCpuAbi=|secondaryCpuAbi=|codePath=|nativeLibraryDir=' \
                       | head -n 30 > "$OUT/package-details-final.txt" || true
                     adb shell am force-stop "$PACKAGE" || true
                     adb shell monkey -p "$PACKAGE" 1 > "$OUT/launch-final.log" 2>&1 || true
@@ -165,6 +177,43 @@ jobs:
               fi
               adb shell sm list-volumes all | tr -d '\r' > "$OUT/adoptable-volumes.txt" || true
               adb shell sm list-disks adoptable | tr -d '\r' > "$OUT/adoptable-disks.txt" || true
+
+              case "$FINAL_PATH" in
+                */mnt/expand/*)
+                  EXTERNAL_INSTALL_RESULT="not needed; pm move-package succeeded"
+                  ;;
+                *)
+                  EXTERNAL_INSTALL_RESULT="not attempted"
+                  if [ "$ADOPTABLE_RESULT" = "move command failed; see adoptable-move.log" ]; then
+                    adb logcat -d -v time -b all \
+                      | grep -Ei 'PackageManager|PackageInstaller|installd|vold|StorageManager|com\.oneftunnel\.app|INSTALL_FAILED|Failed to move|movePackage' \
+                      | tail -n 500 > "$OUT/logcat-storage-move.txt" || true
+
+                    adb uninstall "$PACKAGE" > "$OUT/uninstall-before-forced-external.log" 2>&1 || true
+                    adb shell pm set-install-location 2 > "$OUT/set-install-location-external.log" 2>&1 || true
+                    adb shell pm get-install-location > "$OUT/forced-install-location.txt" 2>&1 || true
+
+                    if adb install -s --abi arm64-v8a "$APK_PATH" > "$OUT/install-forced-external.log" 2>&1; then
+                      EXTERNAL_INSTALL_RESULT="adb install -s succeeded"
+                      adb shell pm path "$PACKAGE" | tr -d '\r' | tee "$OUT/installed-path-forced-external.txt"
+                      FINAL_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\r' | head -n 1 | sed 's/^package://')"
+                      adb shell pm list packages -U "$PACKAGE" | tr -d '\r' | tee "$OUT/package-uid-forced-external.txt"
+                    else
+                      EXTERNAL_INSTALL_RESULT="adb install -s failed; internal install restored"
+                      adb install --abi arm64-v8a "$APK_PATH" > "$OUT/restore-internal-install.log" 2>&1 || true
+                      adb shell pm path "$PACKAGE" | tr -d '\r' | tee "$OUT/installed-path-restored.txt" || true
+                      FINAL_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\r' | head -n 1 | sed 's/^package://')"
+                    fi
+                    adb shell dumpsys package "$PACKAGE" \
+                      | grep -E 'versionName=|versionCode=|userId=|installLocation=|volumeUuid=|primaryCpuAbi=|secondaryCpuAbi=|codePath=|nativeLibraryDir=' \
+                      | head -n 40 > "$OUT/package-details-forced-external.txt" || true
+                    adb logcat -d -v time -b all \
+                      | grep -Ei 'PackageManager|PackageInstaller|installd|vold|StorageManager|com\.oneftunnel\.app|INSTALL_FAILED|Failed to move|movePackage' \
+                      | tail -n 500 > "$OUT/logcat-forced-external.txt" || true
+                  fi
+                  ;;
+              esac
+              printf '%s\n' "$EXTERNAL_INSTALL_RESULT" > "$OUT/forced-external-result.txt"
             fi
             
             APP_UID="$(adb shell pm list packages -U "$PACKAGE" 2>/dev/null \
@@ -194,6 +243,7 @@ jobs:
               printf -- '- App UID: %s\n' "$APP_UID"
               printf -- '- APK owner UID: %s\n' "$APK_OWNER"
               printf -- '- Adoptable-storage result: %s\n' "$ADOPTABLE_RESULT"
+              printf -- '- Forced external install result: %s\n' "$EXTERNAL_INSTALL_RESULT"
               printf -- '- Installation succeeded: %s\n' "$INSTALL_OK"
               printf -- '- Noise mode assessment: %s\n' "$MODE_ASSESSMENT"
               printf '\n- Emulator API: 35 (Android 15), x86_64 with ARM64 ABI translation check.\n'
