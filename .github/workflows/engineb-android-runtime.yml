@@ -1,6 +1,11 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/engineb-slowdns-runtime-trigger.txt"
   workflow_dispatch:
     inputs:
       apk_url:
@@ -25,6 +30,7 @@ permissions:
 jobs:
   engineb-android-runtime:
     name: Install Engine B on Android 15 emulator
+    if: github.event_name != 'push' || startsWith(github.event.head_commit.message, 'RUN-ENGINEB-SLOWDNS-:')
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -318,6 +324,88 @@ jobs:
                         adb shell cat /sdcard/engineb-adopted-config.xml \
                           > "$OUT/pm-move-config.xml" 2>&1 || true
                         adb exec-out screencap -p > "$OUT/pm-move-config.png" 2>/dev/null || true
+
+                        # Exercise the real Engine-B SSH URI importer with non-working placeholder
+                        # SSH credentials. The goal is to initialize SlowDNS/XQ/Noise only;
+                        # no real account password is stored in this workflow.
+                        SLOWDNS_TEST_URI='ssh://engineb-probe:invalid@sgt.vipreem.my.id:22?slowdns=ns-sgt.vipreem.my.id&slowdnskey=0d95debb94a843789b6f05ae082cc888169bcf099fecc8cb102af93051ac4d12'
+                        adb shell "cmd package query-activities --brief -a android.intent.action.VIEW -d '$SLOWDNS_TEST_URI'" \
+                          > "$OUT/slowdns-uri-handler-query.txt" 2>&1 || true
+                        adb shell "am start -W -a android.intent.action.VIEW -d '$SLOWDNS_TEST_URI'" \
+                          > "$OUT/slowdns-uri-import-start.txt" 2>&1 || true
+                        sleep 5
+                        adb shell uiautomator dump /sdcard/engineb-slowdns-import.xml \
+                          > "$OUT/slowdns-uri-import-dump.log" 2>&1 || true
+                        adb shell cat /sdcard/engineb-slowdns-import.xml \
+                          > "$OUT/slowdns-uri-import.xml" 2>&1 || true
+                        adb exec-out screencap -p > "$OUT/slowdns-uri-import.png" 2>/dev/null || true
+
+                        if grep -q 'sgt.vipreem.my.id' "$OUT/slowdns-uri-import.xml"; then
+                          echo "SSH URI import produced a UI containing the requested SlowDNS host." \
+                            > "$OUT/slowdns-uri-import-assessment.txt"
+                          adb shell input tap 310 2175 || true
+                          sleep 3
+                          adb shell uiautomator dump /sdcard/engineb-slowdns-home.xml \
+                            > "$OUT/slowdns-home-before-connect-dump.log" 2>&1 || true
+                          adb shell cat /sdcard/engineb-slowdns-home.xml \
+                            > "$OUT/slowdns-home-before-connect.xml" 2>&1 || true
+                          if grep -q 'sgt.vipreem.my.id' "$OUT/slowdns-home-before-connect.xml" \
+                            && ! grep -q 'Belum ada config' "$OUT/slowdns-home-before-connect.xml"; then
+                            adb logcat -c 2>/dev/null || true
+                            adb shell input tap 535 530 || true
+                            sleep 4
+                            adb shell uiautomator dump /sdcard/engineb-slowdns-connect-dialog.xml \
+                              > "$OUT/slowdns-connect-dialog-dump.log" 2>&1 || true
+                            adb shell cat /sdcard/engineb-slowdns-connect-dialog.xml \
+                              > "$OUT/slowdns-connect-dialog.xml" 2>&1 || true
+                            adb exec-out screencap -p > "$OUT/slowdns-connect-dialog.png" 2>/dev/null || true
+                            if grep -qi 'connection request' "$OUT/slowdns-connect-dialog.xml"; then
+                              VPN_TAP="$(python3 - "$OUT/slowdns-connect-dialog.xml" <<'PY'
+import re, sys, xml.etree.ElementTree as ET
+root = ET.parse(sys.argv[1]).getroot()
+for node in root.iter("node"):
+    label = " ".join((node.attrib.get("text",""), node.attrib.get("content-desc",""))).strip().lower()
+    if label in {"ok", "allow", "izin", "izinkan", "start"} or label.endswith(" allow"):
+        bounds = node.attrib.get("bounds","")
+        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
+        if m:
+            x1,y1,x2,y2 = map(int,m.groups())
+            print((x1+x2)//2, (y1+y2)//2)
+            break
+PY
+)"
+                              if [ -n "$VPN_TAP" ]; then
+                                adb shell input tap $VPN_TAP || true
+                              fi
+                            fi
+                            sleep 15
+                            adb shell dumpsys activity activities \
+                              | grep -Ei 'topResumedActivity|mResumedActivity|com[.]oneftunnel[.]app|vpndialog' \
+                              | tail -n 50 > "$OUT/slowdns-activity-after-connect.txt" || true
+                            adb shell uiautomator dump /sdcard/engineb-slowdns-after-connect.xml \
+                              > "$OUT/slowdns-after-connect-dump.log" 2>&1 || true
+                            adb shell cat /sdcard/engineb-slowdns-after-connect.xml \
+                              > "$OUT/slowdns-after-connect.xml" 2>&1 || true
+                            adb exec-out screencap -p > "$OUT/slowdns-after-connect.png" 2>/dev/null || true
+                            adb shell pidof "$PACKAGE" | tr -d '\r' > "$OUT/slowdns-app-pid-after-connect.txt" || true
+                            SLOWDNS_PID="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+                            if [ -n "$SLOWDNS_PID" ]; then
+                              adb shell "grep -Ei 'libdnstt|liboneftunnel|libhev|libndk_translation|linker' /proc/$SLOWDNS_PID/maps" \
+                                > "$OUT/slowdns-process-native-maps.txt" 2>&1 || true
+                            fi
+                            adb logcat -d -v time -b all \
+                              | grep -Ei 'com[.]oneftunnel[.]app|libdnstt|liboneftunnel-security|libhev|Noise|XQ|dnstt|slowdns|VPNService|UnsatisfiedLinkError|linker|NativeBridge|FATAL EXCEPTION|GoLog' \
+                              | tail -n 1600 > "$OUT/slowdns-connect-logcat.txt" || true
+                            adb shell dumpsys connectivity > "$OUT/slowdns-connectivity.txt" 2>&1 || true
+                            adb shell dumpsys vpn > "$OUT/slowdns-vpn-state.txt" 2>&1 || true
+                          else
+                            echo "URI did not create a selectable config on the Home screen." \
+                              > "$OUT/slowdns-uri-import-assessment.txt"
+                          fi
+                        else
+                          echo "No SlowDNS host detected in URI import screen; no connection attempt was made." \
+                            > "$OUT/slowdns-uri-import-assessment.txt"
+                        fi
                       else
                         echo "Skipped Config tab: app was not at home or language dialog remained visible." \
                           > "$OUT/pm-move-config-skipped.txt"
