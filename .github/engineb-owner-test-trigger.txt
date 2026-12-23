@@ -1,0 +1,2 @@
+One-shot trigger for the isolated Engine B adopted-storage ownership experiment.
+This file is temporary and will be removed after the test run starts.
