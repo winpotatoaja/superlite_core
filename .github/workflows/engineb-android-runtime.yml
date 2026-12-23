@@ -286,7 +286,7 @@ jobs:
             fi
             adb shell dumpsys package "$PACKAGE" | grep -E 'codePath=|userId=|volumeUuid=|primaryCpuAbi=|secondaryCpuAbi=|nativeLibraryDir=' | head -n 40 > "$OUT/package-runtime-details-final.txt" || true
 
-            PACKAGE_CODE_DIR="\${FINAL_PATH%/base.apk}"
+            PACKAGE_CODE_DIR="${FINAL_PATH%/base.apk}"
             NATIVE_LIB_DIR="$PACKAGE_CODE_DIR/lib/arm64"
             printf '%s\n' "$NATIVE_LIB_DIR" > "$OUT/native-library-dir-final.txt"
             if adb shell test -d "$NATIVE_LIB_DIR"; then
@@ -342,9 +342,12 @@ jobs:
               printf -- '- Internal install path: %s\n' "$INITIAL_PATH"
               printf -- '- Final install path: %s\n' "$FINAL_PATH"
               printf -- '- App UID: %s\n' "$APP_UID"
-              printf -- '- APK owner UID: %s\n' "$APK_OWNER"
+              printf -- '- Final APK owner UID: %s\n' "$APK_OWNER"
+              printf -- '- Final APK present/readable: %s\n' "$APK_PRESENT_FINAL"
+              printf -- '- PM move base.apk status: %s\n' "$PM_MOVE_APK_STATUS"
+              printf -- '- PM move APK owner UID: %s\n' "$PM_MOVE_APK_OWNER"
               printf -- '- Adoptable-storage result: %s\n' "$ADOPTABLE_RESULT"
-              printf -- '- Forced external install result: %s\n' "$EXTERNAL_INSTALL_RESULT"
+              printf -- '- Direct external install result: %s\n' "$EXTERNAL_INSTALL_RESULT"
               printf -- '- Installation succeeded: %s\n' "$INSTALL_OK"
               printf -- '- Noise mode assessment: %s\n' "$MODE_ASSESSMENT"
               printf '\n- Emulator API: 35 (Android 15), x86_64 with ARM64 ABI translation check.\n'
