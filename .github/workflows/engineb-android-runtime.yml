@@ -1,11 +1,6 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - ".github/workflows/engineb-android-runtime.yml"
   workflow_dispatch:
     inputs:
       apk_url:
@@ -30,7 +25,6 @@ permissions:
 jobs:
   engineb-android-runtime:
     name: Install Engine B on Android 15 emulator
-    if: github.event_name != 'push' || startsWith(github.event.head_commit.message, 'RUN-ENGINEB-CONFIG-NAV:')
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -569,37 +563,7 @@ jobs:
                   local match_kind="$2"
                   local match_value="$3"
                   local coords
-                  coords="$(python3 - "$xml_file" "$match_kind" "$match_value" <<'PY'
-import sys, re, xml.etree.ElementTree as ET
-xml_file, kind, wanted = sys.argv[1:4]
-try:
-    root = ET.parse(xml_file).getroot()
-except Exception:
-    raise SystemExit(1)
-for node in root.iter("node"):
-    attrs = node.attrib
-    if attrs.get("enabled", "true") != "true":
-        continue
-    rid = attrs.get("resource-id", "")
-    txt = attrs.get("text", "")
-    desc = attrs.get("content-desc", "")
-    if kind == "id":
-        ok = rid == wanted or rid.endswith("/" + wanted)
-    elif kind == "text":
-        ok = txt.strip().casefold() == wanted.casefold()
-    elif kind == "contains":
-        ok = wanted.casefold() in " ".join((rid, txt, desc)).casefold()
-    else:
-        ok = False
-    if ok:
-        hit = re.fullmatch(r"\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]", attrs.get("bounds", ""))
-        if hit:
-            x1, y1, x2, y2 = map(int, hit.groups())
-            print((x1 + x2) // 2, (y1 + y2) // 2)
-            raise SystemExit(0)
-raise SystemExit(1)
-PY
-)"
+                  coords="$(python3 -c 'import sys,re,xml.etree.ElementTree as ET; f,k,w=sys.argv[1:4]; root=ET.parse(f).getroot(); p=lambda n: ((n.get("resource-id","")==w or n.get("resource-id","").endswith("/"+w)) if k=="id" else (n.get("text","").strip().casefold()==w.casefold()) if k=="text" else (w.casefold() in " ".join((n.get("resource-id",""),n.get("text",""),n.get("content-desc",""))).casefold()) if k=="contains" else False); n=next((n for n in root.iter("node") if n.get("enabled","true")=="true" and p(n)),None); m=re.fullmatch(r"\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]",n.get("bounds","")) if n is not None else None; a=list(map(int,m.groups())) if m else None; print("%d %d" % ((a[0]+a[2])//2,(a[1]+a[3])//2)) if a else sys.exit(1)' "$xml_file" "$match_kind" "$match_value" 2>/dev/null || true)"
                   if [ -n "$coords" ]; then
                     set -- $coords
                     adb shell input tap "$1" "$2" || true
