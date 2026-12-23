@@ -196,12 +196,81 @@ jobs:
                       | grep -Ei 'PackageManager|PackageInstaller|installd|vold|StorageManager|com\.oneftunnel\.app|INSTALL_FAILED|Failed to move|movePackage|incfs' \
                       | tail -n 700 > "$OUT/logcat-pm-move.txt" || true
 
-                    # Try the direct external-install path independently of pm move-package.
+                    # Inspect the app while it is still installed on adopted storage.
+                    # This preserves the PM-moved path long enough to test launch/native loading.
+                    if [ "$PM_MOVE_APK_STATUS" = "base.apk exists and is non-empty" ]; then
+                      adb shell dumpsys package "$PACKAGE" > "$OUT/package-dumpsys-pm-move-full.txt" 2>&1 || true
+                      PM_MOVE_NATIVE_LIB_DIR="$(adb shell dumpsys package "$PACKAGE" \
+                        | sed -n 's/.*nativeLibraryDir=//p' | head -n 1 | tr -d '\r' || true)"
+                      printf '%s\n' "$PM_MOVE_NATIVE_LIB_DIR" > "$OUT/pm-move-native-library-dir.txt"
+                      if [ -n "$PM_MOVE_NATIVE_LIB_DIR" ]; then
+                        adb shell ls -ln "$PM_MOVE_NATIVE_LIB_DIR" \
+                          > "$OUT/pm-move-native-library-files.txt" 2>&1 || true
+                        for LIB in libdnstt.so liboneftunnel-security.so libhev-socks5-tunnel.so; do
+                          adb shell stat -c %u "$PM_MOVE_NATIVE_LIB_DIR/$LIB" \
+                            > "$OUT/pm-move-$LIB-owner-uid.txt" 2>&1 || true
+                        done
+                      fi
+
+                      adb shell pm grant "$PACKAGE" android.permission.POST_NOTIFICATIONS \
+                        > "$OUT/pm-move-notification-grant.txt" 2>&1 || true
+                      adb logcat -c 2>/dev/null || true
+                      adb shell monkey -p "$PACKAGE" 1 \
+                        > "$OUT/pm-move-launch.log" 2>&1 || true
+                      sleep 6
+                      adb shell uiautomator dump /sdcard/engineb-adopted-first.xml \
+                        > "$OUT/pm-move-ui-first-dump.log" 2>&1 || true
+                      adb shell cat /sdcard/engineb-adopted-first.xml \
+                        > "$OUT/pm-move-ui-first.xml" 2>&1 || true
+                      if grep -q 'languageIndonesianButton' "$OUT/pm-move-ui-first.xml"; then
+                        adb shell input tap 540 1265 || true
+                        sleep 5
+                      fi
+                      adb shell dumpsys activity activities \
+                        | grep -Ei 'topResumedActivity|mResumedActivity|com[.]oneftunnel[.]app' \
+                        | tail -n 40 > "$OUT/pm-move-activity-state.txt" || true
+                      adb shell uiautomator dump /sdcard/engineb-adopted-home.xml \
+                        > "$OUT/pm-move-home-dump.log" 2>&1 || true
+                      adb shell cat /sdcard/engineb-adopted-home.xml \
+                        > "$OUT/pm-move-home.xml" 2>&1 || true
+                      adb exec-out screencap -p > "$OUT/pm-move-home.png" 2>/dev/null || true
+
+                      if grep -q 'topResumedActivity=.*com[.]oneftunnel[.]app' "$OUT/pm-move-activity-state.txt" \
+                        && ! grep -q 'languageIndonesianButton' "$OUT/pm-move-home.xml"; then
+                        adb shell input tap 770 2160 || true
+                        sleep 4
+                        adb shell uiautomator dump /sdcard/engineb-adopted-config.xml \
+                          > "$OUT/pm-move-config-dump.log" 2>&1 || true
+                        adb shell cat /sdcard/engineb-adopted-config.xml \
+                          > "$OUT/pm-move-config.xml" 2>&1 || true
+                        adb exec-out screencap -p > "$OUT/pm-move-config.png" 2>/dev/null || true
+                      else
+                        echo "Skipped Config tab: app was not at home or language dialog remained visible." \
+                          > "$OUT/pm-move-config-skipped.txt"
+                      fi
+
+                      adb shell pidof "$PACKAGE" | tr -d '\r' > "$OUT/pm-move-app-pid.txt" || true
+                      adb logcat -d -v time -b all \
+                        | grep -Ei 'com[.]oneftunnel[.]app|libdnstt|liboneftunnel-security|libhev|UnsatisfiedLinkError|linker|NativeBridge|ndk_translation|FATAL EXCEPTION|GoLog|dnstt|VPNService' \
+                        | tail -n 900 > "$OUT/pm-move-logcat-native.txt" || true
+                      adb root > "$OUT/pm-move-adb-root.txt" 2>&1 || true
+                      adb wait-for-device >/dev/null 2>&1 || true
+                      PM_MOVE_PID="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+                      if [ -n "$PM_MOVE_PID" ]; then
+                        adb shell "grep -Ei 'libdnstt|liboneftunnel|libhev|libndk_translation|linker' /proc/$PM_MOVE_PID/maps" \
+                          > "$OUT/pm-move-process-native-maps.txt" 2>&1 || true
+                      else
+                        echo "No app process remained alive after adopted-storage launch." \
+                          > "$OUT/pm-move-process-native-maps.txt"
+                      fi
+                    fi
+
+                    # Try direct external installation using the Android 15-supported install-location option.
                     # Do not infer success from adb's exit code: verify the final file and path.
                     adb uninstall "$PACKAGE" > "$OUT/uninstall-before-direct-external.log" 2>&1 || true
                     adb shell pm set-install-location 2 > "$OUT/set-install-location-external.log" 2>&1 || true
                     adb shell pm get-install-location > "$OUT/forced-install-location.txt" 2>&1 || true
-                    if adb install -s --abi arm64-v8a "$APK_PATH" > "$OUT/install-direct-external.log" 2>&1; then
+                    if adb install --install-location 2 --abi arm64-v8a "$APK_PATH" > "$OUT/install-direct-external.log" 2>&1; then
                       adb shell pm path "$PACKAGE" | tr -d '\r' | tee "$OUT/installed-path-direct-external.txt"
                       DIRECT_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\r' | head -n 1 | sed 's/^package://')"
                       case "$DIRECT_PATH" in
