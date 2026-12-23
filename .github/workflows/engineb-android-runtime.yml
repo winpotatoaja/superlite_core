@@ -1,6 +1,11 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/engineb-android-runtime.yml
   workflow_dispatch:
     inputs:
       apk_url:
@@ -32,8 +37,8 @@ jobs:
 
       - name: Download and verify Engine B APK
         env:
-          APK_URL: ${{ inputs.apk_url }}
-          APK_SHA256: ${{ inputs.apk_sha256 }}
+          APK_URL: ${{ inputs.apk_url || 'https://dev.1forcrkuota.com/downloads/1FTunnel-v0.7.26-build152.apk?v=518d5ff51d47' }}
+          APK_SHA256: ${{ inputs.apk_sha256 || '518d5ff51d47542d7cb7f44f6ba9426aafcddcfb858ebb7954eec5c227214819' }}
           APK_PATH: ${{ runner.temp }}/Engine-B.apk
         run: |
           set -Eeuo pipefail
@@ -432,7 +437,7 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         env:
           APK_PATH: ${{ runner.temp }}/Engine-B.apk
-          TEST_ADOPTABLE: ${{ inputs.test_adoptable_storage }}
+          TEST_ADOPTABLE: ${{ github.event_name == 'push' && true || inputs.test_adoptable_storage }}
         with:
           api-level: 35
           target: google_apis
