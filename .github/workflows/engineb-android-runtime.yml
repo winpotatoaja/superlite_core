@@ -5,7 +5,7 @@ on:
     branches:
       - main
     paths:
-      - ".github/workflows/engineb-android-runtime.yml"
+      - ".github/engineb-owner-test-trigger.txt"
   workflow_dispatch:
     inputs:
       apk_url:
