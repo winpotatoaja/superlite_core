@@ -361,19 +361,19 @@ jobs:
                             adb exec-out screencap -p > "$OUT/slowdns-connect-dialog.png" 2>/dev/null || true
                             if grep -qi 'connection request' "$OUT/slowdns-connect-dialog.xml"; then
                               VPN_TAP="$(python3 - "$OUT/slowdns-connect-dialog.xml" <<'PY'
-import re, sys, xml.etree.ElementTree as ET
-root = ET.parse(sys.argv[1]).getroot()
-for node in root.iter("node"):
-    label = " ".join((node.attrib.get("text",""), node.attrib.get("content-desc",""))).strip().lower()
-    if label in {"ok", "allow", "izin", "izinkan", "start"} or label.endswith(" allow"):
-        bounds = node.attrib.get("bounds","")
-        m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
-        if m:
-            x1,y1,x2,y2 = map(int,m.groups())
-            print((x1+x2)//2, (y1+y2)//2)
-            break
-PY
-)"
+            import re, sys, xml.etree.ElementTree as ET
+            root = ET.parse(sys.argv[1]).getroot()
+            for node in root.iter("node"):
+                label = " ".join((node.attrib.get("text",""), node.attrib.get("content-desc",""))).strip().lower()
+                if label in {"ok", "allow", "izin", "izinkan", "start"} or label.endswith(" allow"):
+                    bounds = node.attrib.get("bounds","")
+                    m = re.match(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
+                    if m:
+                        x1,y1,x2,y2 = map(int,m.groups())
+                        print((x1+x2)//2, (y1+y2)//2)
+                        break
+            PY
+            )"
                               if [ -n "$VPN_TAP" ]; then
                                 adb shell input tap $VPN_TAP || true
                               fi
