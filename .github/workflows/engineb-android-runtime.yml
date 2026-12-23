@@ -72,6 +72,7 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -camera-back none -camera-front none
           disable-animations: true
           script: |
+            bash -euo pipefail <<'BASH'
             set -Eeuo pipefail
             OUT="$GITHUB_WORKSPACE/engineb-android-runtime"
             PACKAGE="com.oneftunnel.app"
@@ -192,6 +193,7 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
 
             [[ "$INSTALL_OK" == "true" ]]
+            BASH
 
       - name: Upload emulator diagnostics
         if: always()
