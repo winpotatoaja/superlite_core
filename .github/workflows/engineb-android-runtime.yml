@@ -1,6 +1,11 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/engineb-android-runtime.yml
   workflow_dispatch:
     inputs:
       apk_url:
@@ -24,6 +29,7 @@ permissions:
 
 jobs:
   engineb-android-runtime:
+    if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'RUN-ENGINEB-SSH-URI-PARSE:') }}
     name: Install Engine B on Android 15 emulator
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -628,6 +634,37 @@ jobs:
                 adb shell cat /sdcard/engineb-ssh-paste-final.xml \
                   > "$OUT/ssh-paste-final.xml" 2>&1 || true
                 adb exec-out screencap -p > "$OUT/ssh-paste-final.png" 2>/dev/null || true
+
+                # Test the exact Engine B ssh:// URI shape with a deliberately invalid
+                # username/password; this exercises parsing only, not a valid SSH login.
+                SSH_URI='ssh://engineb-probe:invalid@sgt.vipreem.my.id:22?slowdns=ns-sgt.vipreem.my.id&slowdnskey=0d95debb94a843789b6f05ae082cc888169bcf099fecc8cb102af93051ac4d12'
+                tap_ui_node "$OUT/ssh-paste-final.xml" id sshAccountInput || true
+                sleep 1
+                adb shell "input text '$SSH_URI'" || true
+                sleep 1
+                adb shell uiautomator dump /sdcard/engineb-ssh-paste-filled.xml \
+                  > "$OUT/ssh-paste-filled-dump.log" 2>&1 || true
+                adb shell cat /sdcard/engineb-ssh-paste-filled.xml \
+                  > "$OUT/ssh-paste-filled.xml" 2>&1 || true
+                adb exec-out screencap -p > "$OUT/ssh-paste-filled.png" 2>/dev/null || true
+                tap_ui_node "$OUT/ssh-paste-filled.xml" id android:id/button1 || true
+                sleep 4
+                adb shell uiautomator dump /sdcard/engineb-ssh-after-uri-apply.xml \
+                  > "$OUT/ssh-after-uri-apply-dump.log" 2>&1 || true
+                adb shell cat /sdcard/engineb-ssh-after-uri-apply.xml \
+                  > "$OUT/ssh-after-uri-apply.xml" 2>&1 || true
+                adb exec-out screencap -p > "$OUT/ssh-after-uri-apply.png" 2>/dev/null || true
+                adb logcat -d -v time -b all \
+                  | grep -Ei 'com[.]oneftunnel[.]app|ssh|slowdns|parse|uri|invalid|exception' \
+                  | tail -n 1000 > "$OUT/ssh-uri-parse-logcat.txt" || true
+                {
+                  printf 'URI_TEST=%s\\n' "$SSH_URI"
+                  if grep -q 'sshHostInput' "$OUT/ssh-after-uri-apply.xml"; then
+                    printf 'RESULT=SSH form remains visible after Apply; inspect field values and validation feedback.\\n'
+                  else
+                    printf 'RESULT=SSH form changed or closed after Apply; inspect screenshot and logs.\\n'
+                  fi
+                } > "$OUT/ssh-uri-parse-assessment.txt"
               else
                 echo "MainActivity did not remain foreground after launch; Config tab was not tapped." > "$OUT/ui-inspection-skipped.txt"
               fi
