@@ -72,19 +72,25 @@ jobs:
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -camera-back none -camera-front none
           disable-animations: true
           script: |
-            bash -euo pipefail <<'BASH'
-            set -Eeuo pipefail
+            set -eu
             OUT="$GITHUB_WORKSPACE/engineb-android-runtime"
             PACKAGE="com.oneftunnel.app"
             mkdir -p "$OUT"
 
             adb wait-for-device
-            for _ in $(seq 1 60); do
-              BOOTED="$(adb shell getprop sys.boot_completed | tr -d '\r')"
-              [[ "$BOOTED" == "1" ]] && break
-              sleep 2
+            BOOTED=""
+            for ATTEMPT in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
+              BOOTED="$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+              if [ "$BOOTED" = "1" ]; then
+                break
+              fi
+              sleep 3
             done
-            [[ "$(adb shell getprop sys.boot_completed | tr -d '\r')" == "1" ]]
+            if [ "$BOOTED" != "1" ]; then
+              echo "Android emulator did not report boot completion"
+              adb devices -l > "$OUT/adb-devices.txt" 2>&1 || true
+              false
+            fi
 
             ABI_LIST="$(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
             ABI_LIST64="$(adb shell getprop ro.product.cpu.abilist64 | tr -d '\r')"
@@ -97,7 +103,14 @@ jobs:
               printf 'Native bridge: %s\n' "$NATIVE_BRIDGE"
             } | tee "$OUT/emulator-runtime.txt"
 
-            printf '%s' "$ABI_LIST" | grep -q 'arm64-v8a'
+            case "$ABI_LIST" in
+              *arm64-v8a*) ;;
+              *)
+                echo "Emulator ABI list does not advertise arm64-v8a: $ABI_LIST" | tee "$OUT/abi-error.txt"
+                false
+                ;;
+            esac
+
             if adb install --abi arm64-v8a "$APK_PATH" > "$OUT/install-internal.log" 2>&1; then
               INSTALL_OK="true"
               cat "$OUT/install-internal.log"
@@ -107,7 +120,7 @@ jobs:
             fi
 
             INITIAL_PATH=""
-            if [[ "$INSTALL_OK" == "true" ]]; then
+            if [ "$INSTALL_OK" = "true" ]; then
               adb shell pm path "$PACKAGE" | tr -d '\r' | tee "$OUT/installed-path-internal.txt"
               INITIAL_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\r' | head -n 1 | sed 's/^package://')"
               adb shell pm list packages -U "$PACKAGE" | tr -d '\r' | tee "$OUT/package-uid-internal.txt"
@@ -124,20 +137,22 @@ jobs:
 
             ADOPTABLE_RESULT="not requested"
             FINAL_PATH="$INITIAL_PATH"
-            if [[ "$INSTALL_OK" == "true" && "$TEST_ADOPTABLE" == "true" ]]; then
+            if [ "$INSTALL_OK" = "true" ] && [ "$TEST_ADOPTABLE" = "true" ]; then
               ADOPTABLE_RESULT="not available"
               adb shell sm set-force-adoptable true > "$OUT/adoptable-force.log" 2>&1 || true
-              DISK="$(adb shell sm list-disks adoptable | tr -d '\r' | awk 'NF {print $1; exit}')"
-              if [[ -n "$DISK" ]]; then
+              DISK="$(adb shell sm list-disks adoptable 2>/dev/null | tr -d '\r' | awk 'NF {print $1; exit}' || true)"
+              if [ -n "$DISK" ]; then
                 if adb shell sm partition "$DISK" private > "$OUT/adoptable-partition.log" 2>&1; then
                   UUID=""
-                  for _ in $(seq 1 20); do
+                  for ATTEMPT in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
                     UUID="$(adb shell sm list-volumes all | tr -d '\r' \
-                      | awk '$1 ~ /^private:/ && $2 == "mounted" && $3 != "null" {print $3; exit}')"
-                    [[ -n "$UUID" ]] && break
+                      | awk '$1 ~ /^private:/ && $2 == "mounted" && $3 != "null" {print $3; exit}' || true)"
+                    if [ -n "$UUID" ]; then
+                      break
+                    fi
                     sleep 1
                   done
-                  if [[ -n "$UUID" ]]; then
+                  if [ -n "$UUID" ]; then
                     if adb shell pm move-package "$PACKAGE" "$UUID" > "$OUT/adoptable-move.log" 2>&1; then
                       ADOPTABLE_RESULT="move command succeeded"
                     else
@@ -169,15 +184,22 @@ jobs:
             APP_UID="$(adb shell pm list packages -U "$PACKAGE" 2>/dev/null \
               | sed -n 's/.*uid://p' | tr -d '\r' | head -n 1 || true)"
             APK_OWNER=""
-            if [[ -n "$FINAL_PATH" ]]; then
+            if [ -n "$FINAL_PATH" ]; then
               APK_OWNER="$(adb shell stat -c '%u' "$FINAL_PATH" 2>/dev/null | tr -d '\r' || true)"
             fi
 
-            if [[ "$FINAL_PATH" == *"/mnt/expand/"* && -n "$APP_UID" && "$APP_UID" == "$APK_OWNER" ]]; then
-              MODE_ASSESSMENT="IK gate path and APK-owner checks appear satisfied; static APK inspection found the signer digest accepted by Engine B. Runtime key reconstruction still needs confirmation."
-            else
-              MODE_ASSESSMENT="NK is expected: the final APK path is not under /mnt/expand or the APK owner UID does not match the installed app UID."
-            fi
+            case "$FINAL_PATH" in
+              */mnt/expand/*)
+                if [ -n "$APP_UID" ] && [ "$APP_UID" = "$APK_OWNER" ]; then
+                  MODE_ASSESSMENT="IK gate path and APK-owner checks appear satisfied; runtime key reconstruction still needs confirmation."
+                else
+                  MODE_ASSESSMENT="Adoptable path detected, but APK owner does not match app UID; IK gate is not confirmed."
+                fi
+                ;;
+              *)
+                MODE_ASSESSMENT="NK is expected: final APK path is not under /mnt/expand."
+                ;;
+            esac
 
             {
               printf '## Engine B Android runtime inspection\n\n'
@@ -192,8 +214,7 @@ jobs:
               printf '\nFull logs and path details are attached as the workflow artifact.\n'
             } >> "$GITHUB_STEP_SUMMARY"
 
-            [[ "$INSTALL_OK" == "true" ]]
-            BASH
+            [ "$INSTALL_OK" = "true" ]
 
       - name: Upload emulator diagnostics
         if: always()
