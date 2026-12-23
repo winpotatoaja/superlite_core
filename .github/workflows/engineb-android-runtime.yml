@@ -265,7 +265,6 @@ jobs:
               adb shell "stat -c '%u:%g %a %n' '$NATIVE_LIB_DIR/libdnstt.so' '$NATIVE_LIB_DIR/liboneftunnel-security.so' '$NATIVE_LIB_DIR/libhev-socks5-tunnel.so'" \
                 > "$OUT/native-library-stat-final.txt" 2>&1 || true
             fi
-            adb shell run-as "$PACKAGE" id > "$OUT/run-as-identity-final.txt" 2>&1 || true
 
             # Grant notification permission so the app home screen can be inspected.
             adb shell pm grant "$PACKAGE" android.permission.POST_NOTIFICATIONS \
@@ -310,7 +309,7 @@ jobs:
             adb logcat -d -v time -b all \
               | grep -Ei 'com\.oneftunnel\.app|libdnstt|liboneftunnel-security|UnsatisfiedLinkError|linker|NativeBridge|ndk_translation|FATAL EXCEPTION|GoLog|dnstt|VPNService' \
               | tail -n 600 > "$OUT/logcat-native-runtime-final.txt" || true
-                        {
+            {
               printf '## Engine B Android runtime inspection\n\n'
               printf -- '- Internal install path: %s\n' "$INITIAL_PATH"
               printf -- '- Final install path: %s\n' "$FINAL_PATH"
