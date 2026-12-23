@@ -134,6 +134,7 @@ jobs:
             adb shell pm get-install-location > "$OUT/default-install-location.txt" 2>&1 || true
 
             ADOPTABLE_RESULT="not requested"
+            EXTERNAL_INSTALL_RESULT="not requested"
             FINAL_PATH="$INITIAL_PATH"
             if [ "$INSTALL_OK" = "true" ] && [ "$TEST_ADOPTABLE" = "true" ]; then
               ADOPTABLE_RESULT="not available"
