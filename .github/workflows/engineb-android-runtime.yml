@@ -1,6 +1,11 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/engineb-android-runtime.yml"
   workflow_dispatch:
     inputs:
       apk_url:
@@ -24,6 +29,7 @@ permissions:
 jobs:
   engineb-android-runtime:
     name: Install Engine B on Android 15 emulator
+    if: github.event_name != 'push' || startsWith(github.event.head_commit.message, 'RUN-ENGINEB-ROOT-CHECK:')
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -32,8 +38,8 @@ jobs:
 
       - name: Download and verify Engine B APK
         env:
-          APK_URL: ${{ inputs.apk_url }}
-          APK_SHA256: ${{ inputs.apk_sha256 }}
+          APK_URL: ${{ inputs.apk_url || 'https://dev.1forcrkuota.com/downloads/1FTunnel-v0.7.26-build152.apk?v=518d5ff51d47' }}
+          APK_SHA256: ${{ inputs.apk_sha256 || '518d5ff51d47542d7cb7f44f6ba9426aafcddcfb858ebb7954eec5c227214819' }}
           APK_PATH: ${{ runner.temp }}/Engine-B.apk
         run: |
           set -Eeuo pipefail
@@ -164,6 +170,19 @@ jobs:
 
                     adb shell pm path "$PACKAGE" | tr -d '\r' | tee "$OUT/installed-path-pm-move.txt"
                     PM_MOVE_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\r' | head -n 1 | sed 's/^package://')"
+                    # The adopted app directory is not readable by the unprivileged shell.
+                    # Switch adbd to root BEFORE checking the APK; otherwise EACCES looks like ENOENT.
+                    adb root > "$OUT/pm-move-adb-root.txt" 2>&1 || true
+                    adb wait-for-device >/dev/null 2>&1 || true
+                    adb shell id > "$OUT/pm-move-shell-identity.txt" 2>&1 || true
+                    adb shell ls -ldn "/mnt/expand/$UUID" "/mnt/expand/$UUID/app" \
+                      > "$OUT/pm-move-adoptable-directory-permissions.txt" 2>&1 || true
+                    adb shell "ls -ln '$PM_MOVE_PATH'" \
+                      > "$OUT/pm-move-apk-ls-root.txt" 2>&1 || true
+                    adb shell "stat -c '%F %s %u %g %a %n' '$PM_MOVE_PATH'" \
+                      > "$OUT/pm-move-apk-stat-root.txt" 2>&1 || true
+                    adb shell "find '/mnt/expand/$UUID/app' -maxdepth 4 -name base.apk -print" \
+                      > "$OUT/pm-move-find-base-apk-root.txt" 2>&1 || true
                     PM_MOVE_APK_STATUS="path not under adopted storage"
                     case "$PM_MOVE_PATH" in
                       /mnt/expand/*)
@@ -276,24 +295,24 @@ jobs:
                       case "$DIRECT_PATH" in
                         /mnt/expand/*)
                           if adb shell test -s "$DIRECT_PATH"; then
-                            EXTERNAL_INSTALL_RESULT="adb install -s returned success; adopted base.apk exists"
+                            EXTERNAL_INSTALL_RESULT="adb install --install-location 2 succeeded; adopted base.apk exists"
                             FINAL_PATH="$DIRECT_PATH"
                             DIRECT_OWNER="$(adb shell stat -c %u "$DIRECT_PATH" 2>/dev/null | tr -d '\r' || true)"
                             printf '%s\n' "$DIRECT_OWNER" > "$OUT/direct-external-apk-owner-uid.txt"
                           else
-                            EXTERNAL_INSTALL_RESULT="adb install -s returned success but adopted base.apk is missing/unreadable"
+                            EXTERNAL_INSTALL_RESULT="adb install --install-location 2 succeeded but adopted base.apk is missing/unreadable"
                           fi
                           ;;
                         *)
-                          EXTERNAL_INSTALL_RESULT="adb install -s returned success but package path is not /mnt/expand"
+                          EXTERNAL_INSTALL_RESULT="adb install --install-location 2 succeeded but package path is not /mnt/expand"
                           ;;
                       esac
                     else
-                      EXTERNAL_INSTALL_RESULT="adb install -s failed; see install-direct-external.log"
+                      EXTERNAL_INSTALL_RESULT="adb install --install-location 2 failed; see install-direct-external.log"
                     fi
 
                     case "$EXTERNAL_INSTALL_RESULT" in
-                      "adb install -s returned success; adopted base.apk exists")
+                      "adb install --install-location 2 succeeded; adopted base.apk exists")
                         ;;
                       *)
                         adb uninstall "$PACKAGE" > "$OUT/uninstall-after-direct-external.log" 2>&1 || true
@@ -432,7 +451,7 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         env:
           APK_PATH: ${{ runner.temp }}/Engine-B.apk
-          TEST_ADOPTABLE: ${{ inputs.test_adoptable_storage }}
+          TEST_ADOPTABLE: ${{ github.event_name == 'push' && 'true' || inputs.test_adoptable_storage }}
         with:
           api-level: 35
           target: google_apis
