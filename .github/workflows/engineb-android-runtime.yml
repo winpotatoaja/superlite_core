@@ -134,10 +134,13 @@ jobs:
             adb shell pm get-install-location > "$OUT/default-install-location.txt" 2>&1 || true
 
             ADOPTABLE_RESULT="not requested"
+            PM_MOVE_APK_STATUS="not tested"
+            PM_MOVE_APK_OWNER=""
             EXTERNAL_INSTALL_RESULT="not requested"
             FINAL_PATH="$INITIAL_PATH"
             if [ "$INSTALL_OK" = "true" ] && [ "$TEST_ADOPTABLE" = "true" ]; then
               ADOPTABLE_RESULT="not available"
+              EXTERNAL_INSTALL_RESULT="not attempted"
               adb shell sm set-force-adoptable true > "$OUT/adoptable-force.log" 2>&1 || true
               DISK="$(adb shell sm list-disks adoptable 2>/dev/null | tr -d '\r' | awk 'NF {print $1; exit}' || true)"
               if [ -n "$DISK" ]; then
@@ -152,23 +155,87 @@ jobs:
                     sleep 1
                   done
                   if [ -n "$UUID" ]; then
+                    echo "$UUID" > "$OUT/adoptable-volume-uuid.txt"
                     if adb shell pm move-package "$PACKAGE" "$UUID" > "$OUT/adoptable-move.log" 2>&1; then
-                      ADOPTABLE_RESULT="move command succeeded"
+                      ADOPTABLE_RESULT="pm move-package returned Success"
                     else
-                      ADOPTABLE_RESULT="move command failed; see adoptable-move.log"
+                      ADOPTABLE_RESULT="pm move-package failed; see adoptable-move.log"
                     fi
-                    adb shell pm path "$PACKAGE" | tr -d '\r' | tee "$OUT/installed-path-final.txt"
-                    FINAL_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\r' | head -n 1 | sed 's/^package://')"
-                    adb shell pm list packages -U "$PACKAGE" | tr -d '\r' | tee "$OUT/package-uid-final.txt"
+
+                    adb shell pm path "$PACKAGE" | tr -d '\r' | tee "$OUT/installed-path-pm-move.txt"
+                    PM_MOVE_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\r' | head -n 1 | sed 's/^package://')"
+                    PM_MOVE_APK_STATUS="path not under adopted storage"
+                    case "$PM_MOVE_PATH" in
+                      /mnt/expand/*)
+                        PM_MOVE_APK_STATUS="path reported under adopted storage"
+                        APK_PRESENT="false"
+                        for ATTEMPT in 1 2 3 4 5 6 7 8 9 10; do
+                          if adb shell test -s "$PM_MOVE_PATH"; then
+                            APK_PRESENT="true"
+                            break
+                          fi
+                          sleep 2
+                        done
+                        if [ "$APK_PRESENT" = "true" ]; then
+                          PM_MOVE_APK_STATUS="base.apk exists and is non-empty"
+                          PM_MOVE_APK_OWNER="$(adb shell stat -c %u "$PM_MOVE_PATH" 2>/dev/null | tr -d '\r' || true)"
+                        else
+                          PM_MOVE_APK_STATUS="pm reported adopted path, but base.apk is missing/unreadable"
+                        fi
+                        ;;
+                    esac
+                    printf '%s\n' "$PM_MOVE_APK_STATUS" > "$OUT/pm-move-apk-status.txt"
+                    printf '%s\n' "$PM_MOVE_APK_OWNER" > "$OUT/pm-move-apk-owner-uid.txt"
                     adb shell dumpsys package "$PACKAGE" \
                       | grep -E 'versionName=|versionCode=|userId=|installLocation=|volumeUuid=|primaryCpuAbi=|secondaryCpuAbi=|codePath=|nativeLibraryDir=' \
-                      | head -n 30 > "$OUT/package-details-final.txt" || true
-                    adb shell am force-stop "$PACKAGE" || true
-                    adb shell monkey -p "$PACKAGE" 1 > "$OUT/launch-final.log" 2>&1 || true
-                    sleep 5
-                    adb logcat -d -v time \
-                      | grep -Ei 'com\.oneftunnel\.app|libdnstt|liboneftunnel-security|UnsatisfiedLinkError|linker.*(error|failed)|AndroidRuntime' \
-                      | tail -n 250 > "$OUT/logcat-final-filtered.txt" || true
+                      | head -n 40 > "$OUT/package-details-pm-move.txt" || true
+                    adb shell sm list-volumes all | tr -d '\r' > "$OUT/adoptable-volumes-after-move.txt" || true
+                    adb shell "ls -la '/mnt/expand/$UUID/app'" \
+                      > "$OUT/adoptable-app-directory-after-move.txt" 2>&1 || true
+                    adb logcat -d -v time -b all \
+                      | grep -Ei 'PackageManager|PackageInstaller|installd|vold|StorageManager|com\.oneftunnel\.app|INSTALL_FAILED|Failed to move|movePackage|incfs' \
+                      | tail -n 700 > "$OUT/logcat-pm-move.txt" || true
+
+                    # Try the direct external-install path independently of pm move-package.
+                    # Do not infer success from adb's exit code: verify the final file and path.
+                    adb uninstall "$PACKAGE" > "$OUT/uninstall-before-direct-external.log" 2>&1 || true
+                    adb shell pm set-install-location 2 > "$OUT/set-install-location-external.log" 2>&1 || true
+                    adb shell pm get-install-location > "$OUT/forced-install-location.txt" 2>&1 || true
+                    if adb install -s --abi arm64-v8a "$APK_PATH" > "$OUT/install-direct-external.log" 2>&1; then
+                      adb shell pm path "$PACKAGE" | tr -d '\r' | tee "$OUT/installed-path-direct-external.txt"
+                      DIRECT_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\r' | head -n 1 | sed 's/^package://')"
+                      case "$DIRECT_PATH" in
+                        /mnt/expand/*)
+                          if adb shell test -s "$DIRECT_PATH"; then
+                            EXTERNAL_INSTALL_RESULT="adb install -s returned success; adopted base.apk exists"
+                            FINAL_PATH="$DIRECT_PATH"
+                            DIRECT_OWNER="$(adb shell stat -c %u "$DIRECT_PATH" 2>/dev/null | tr -d '\r' || true)"
+                            printf '%s\n' "$DIRECT_OWNER" > "$OUT/direct-external-apk-owner-uid.txt"
+                          else
+                            EXTERNAL_INSTALL_RESULT="adb install -s returned success but adopted base.apk is missing/unreadable"
+                          fi
+                          ;;
+                        *)
+                          EXTERNAL_INSTALL_RESULT="adb install -s returned success but package path is not /mnt/expand"
+                          ;;
+                      esac
+                    else
+                      EXTERNAL_INSTALL_RESULT="adb install -s failed; see install-direct-external.log"
+                    fi
+
+                    case "$EXTERNAL_INSTALL_RESULT" in
+                      "adb install -s returned success; adopted base.apk exists")
+                        ;;
+                      *)
+                        adb uninstall "$PACKAGE" > "$OUT/uninstall-after-direct-external.log" 2>&1 || true
+                        adb install --abi arm64-v8a "$APK_PATH" > "$OUT/restore-internal-install.log" 2>&1 || true
+                        adb shell pm path "$PACKAGE" | tr -d '\r' | tee "$OUT/installed-path-restored.txt" || true
+                        FINAL_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\r' | head -n 1 | sed 's/^package://' || true)"
+                        ;;
+                    esac
+                    adb shell dumpsys package "$PACKAGE" \
+                      | grep -E 'versionName=|versionCode=|userId=|installLocation=|volumeUuid=|primaryCpuAbi=|secondaryCpuAbi=|codePath=|nativeLibraryDir=' \
+                      | head -n 40 > "$OUT/package-details-final.txt" || true
                   else
                     ADOPTABLE_RESULT="partition created but no mounted private-volume UUID was found"
                   fi
@@ -178,45 +245,9 @@ jobs:
               fi
               adb shell sm list-volumes all | tr -d '\r' > "$OUT/adoptable-volumes.txt" || true
               adb shell sm list-disks adoptable | tr -d '\r' > "$OUT/adoptable-disks.txt" || true
-
-              case "$FINAL_PATH" in
-                */mnt/expand/*)
-                  EXTERNAL_INSTALL_RESULT="not needed; pm move-package succeeded"
-                  ;;
-                *)
-                  EXTERNAL_INSTALL_RESULT="not attempted"
-                  if [ "$ADOPTABLE_RESULT" = "move command failed; see adoptable-move.log" ]; then
-                    adb logcat -d -v time -b all \
-                      | grep -Ei 'PackageManager|PackageInstaller|installd|vold|StorageManager|com\.oneftunnel\.app|INSTALL_FAILED|Failed to move|movePackage' \
-                      | tail -n 500 > "$OUT/logcat-storage-move.txt" || true
-
-                    adb uninstall "$PACKAGE" > "$OUT/uninstall-before-forced-external.log" 2>&1 || true
-                    adb shell pm set-install-location 2 > "$OUT/set-install-location-external.log" 2>&1 || true
-                    adb shell pm get-install-location > "$OUT/forced-install-location.txt" 2>&1 || true
-
-                    if adb install -s --abi arm64-v8a "$APK_PATH" > "$OUT/install-forced-external.log" 2>&1; then
-                      EXTERNAL_INSTALL_RESULT="adb install -s succeeded"
-                      adb shell pm path "$PACKAGE" | tr -d '\r' | tee "$OUT/installed-path-forced-external.txt"
-                      FINAL_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\r' | head -n 1 | sed 's/^package://')"
-                      adb shell pm list packages -U "$PACKAGE" | tr -d '\r' | tee "$OUT/package-uid-forced-external.txt"
-                    else
-                      EXTERNAL_INSTALL_RESULT="adb install -s failed; internal install restored"
-                      adb install --abi arm64-v8a "$APK_PATH" > "$OUT/restore-internal-install.log" 2>&1 || true
-                      adb shell pm path "$PACKAGE" | tr -d '\r' | tee "$OUT/installed-path-restored.txt" || true
-                      FINAL_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\r' | head -n 1 | sed 's/^package://')"
-                    fi
-                    adb shell dumpsys package "$PACKAGE" \
-                      | grep -E 'versionName=|versionCode=|userId=|installLocation=|volumeUuid=|primaryCpuAbi=|secondaryCpuAbi=|codePath=|nativeLibraryDir=' \
-                      | head -n 40 > "$OUT/package-details-forced-external.txt" || true
-                    adb logcat -d -v time -b all \
-                      | grep -Ei 'PackageManager|PackageInstaller|installd|vold|StorageManager|com\.oneftunnel\.app|INSTALL_FAILED|Failed to move|movePackage' \
-                      | tail -n 500 > "$OUT/logcat-forced-external.txt" || true
-                  fi
-                  ;;
-              esac
               printf '%s\n' "$EXTERNAL_INSTALL_RESULT" > "$OUT/forced-external-result.txt"
             fi
-            
+
             APP_UID="$(adb shell pm list packages -U "$PACKAGE" 2>/dev/null \
               | sed -n 's/.*uid://p' | tr -d '\r' | head -n 1 || true)"
             APK_OWNER=""
