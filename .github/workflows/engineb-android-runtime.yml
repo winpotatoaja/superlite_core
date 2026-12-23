@@ -6,6 +6,7 @@ on:
       apk_url:
         description: Direct HTTPS download URL for the exact Engine-B.apk (not a landing page)
         required: true
+        default: https://dev.1forcrkuota.com/downloads/1FTunnel-v0.7.26-build152.apk?v=518d5ff51d47
         type: string
       apk_sha256:
         description: SHA-256 of the APK to install
