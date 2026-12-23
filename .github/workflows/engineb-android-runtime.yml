@@ -1,6 +1,11 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/engineb-config-actions-trigger.txt"
   workflow_dispatch:
     inputs:
       apk_url:
@@ -25,6 +30,7 @@ permissions:
 jobs:
   engineb-android-runtime:
     name: Install Engine B on Android 15 emulator
+    if: github.event_name != 'push' || startsWith(github.event.head_commit.message, 'RUN-ENGINEB-CONFIG-ACTIONS:')
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -318,6 +324,19 @@ jobs:
                         adb shell cat /sdcard/engineb-adopted-config.xml \
                           > "$OUT/pm-move-config.xml" 2>&1 || true
                         adb exec-out screencap -p > "$OUT/pm-move-config.png" 2>/dev/null || true
+
+                        # The app does not resolve ssh:// intents. Inspect its own Config actions menu.
+                        adb shell input tap 540 566 || true
+                        sleep 2
+                        adb shell uiautomator dump /sdcard/engineb-config-actions.xml \
+                          > "$OUT/config-actions-dump.log" 2>&1 || true
+                        adb shell cat /sdcard/engineb-config-actions.xml \
+                          > "$OUT/config-actions.xml" 2>&1 || true
+                        adb exec-out screencap -p > "$OUT/config-actions.png" 2>/dev/null || true
+
+                        # Return to the original Config screen before retaining the legacy URI test.
+                        adb shell input tap 540 566 || true
+                        sleep 1
 
                         # Exercise the real Engine-B SSH URI importer with non-working placeholder
                         # SSH credentials. The goal is to initialize SlowDNS/XQ/Noise only;
