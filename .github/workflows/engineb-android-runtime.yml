@@ -55,28 +55,14 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           ls -l /dev/kvm
 
-      - name: Install and inspect Engine B
-        uses: reactivecircus/android-emulator-runner@v2
+      - name: Prepare emulator inspection script
         env:
-          APK_PATH: ${{ runner.temp }}/Engine-B.apk
-          TEST_ADOPTABLE: ${{ inputs.test_adoptable_storage }}
-        with:
-          api-level: 35
-          target: google_apis
-          arch: x86_64
-          profile: pixel_5
-          cores: 2
-          ram-size: 4096M
-          disk-size: 8G
-          sdcard-path-or-size: 2048M
-          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -camera-back none -camera-front none
-          disable-animations: true
-          script: |
+          EMULATOR_SCRIPT: |
             set -eu
             OUT="$GITHUB_WORKSPACE/engineb-android-runtime"
             PACKAGE="com.oneftunnel.app"
             mkdir -p "$OUT"
-
+            
             adb wait-for-device
             BOOTED=""
             for ATTEMPT in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do
@@ -91,7 +77,7 @@ jobs:
               adb devices -l > "$OUT/adb-devices.txt" 2>&1 || true
               false
             fi
-
+            
             ABI_LIST="$(adb shell getprop ro.product.cpu.abilist | tr -d '\r')"
             ABI_LIST64="$(adb shell getprop ro.product.cpu.abilist64 | tr -d '\r')"
             NATIVE_BRIDGE="$(adb shell getprop ro.dalvik.vm.native.bridge | tr -d '\r')"
@@ -102,7 +88,7 @@ jobs:
               printf '64-bit ABI list: %s\n' "$ABI_LIST64"
               printf 'Native bridge: %s\n' "$NATIVE_BRIDGE"
             } | tee "$OUT/emulator-runtime.txt"
-
+            
             case "$ABI_LIST" in
               *arm64-v8a*) ;;
               *)
@@ -110,7 +96,7 @@ jobs:
                 false
                 ;;
             esac
-
+            
             if adb install --abi arm64-v8a "$APK_PATH" > "$OUT/install-internal.log" 2>&1; then
               INSTALL_OK="true"
               cat "$OUT/install-internal.log"
@@ -118,7 +104,7 @@ jobs:
               INSTALL_OK="false"
               cat "$OUT/install-internal.log"
             fi
-
+            
             INITIAL_PATH=""
             if [ "$INSTALL_OK" = "true" ]; then
               adb shell pm path "$PACKAGE" | tr -d '\r' | tee "$OUT/installed-path-internal.txt"
@@ -127,14 +113,14 @@ jobs:
               adb shell dumpsys package "$PACKAGE" \
                 | grep -E 'versionName=|versionCode=|userId=|primaryCpuAbi=|secondaryCpuAbi=|codePath=|nativeLibraryDir=' \
                 | head -n 30 > "$OUT/package-details-internal.txt" || true
-
+            
               adb shell monkey -p "$PACKAGE" 1 > "$OUT/launch-internal.log" 2>&1 || true
               sleep 5
               adb logcat -d -v time \
                 | grep -Ei 'com\.oneftunnel\.app|libdnstt|liboneftunnel-security|UnsatisfiedLinkError|linker.*(error|failed)|AndroidRuntime' \
                 | tail -n 250 > "$OUT/logcat-internal-filtered.txt" || true
             fi
-
+            
             ADOPTABLE_RESULT="not requested"
             FINAL_PATH="$INITIAL_PATH"
             if [ "$INSTALL_OK" = "true" ] && [ "$TEST_ADOPTABLE" = "true" ]; then
@@ -180,14 +166,14 @@ jobs:
               adb shell sm list-volumes all | tr -d '\r' > "$OUT/adoptable-volumes.txt" || true
               adb shell sm list-disks adoptable | tr -d '\r' > "$OUT/adoptable-disks.txt" || true
             fi
-
+            
             APP_UID="$(adb shell pm list packages -U "$PACKAGE" 2>/dev/null \
               | sed -n 's/.*uid://p' | tr -d '\r' | head -n 1 || true)"
             APK_OWNER=""
             if [ -n "$FINAL_PATH" ]; then
               APK_OWNER="$(adb shell stat -c '%u' "$FINAL_PATH" 2>/dev/null | tr -d '\r' || true)"
             fi
-
+            
             case "$FINAL_PATH" in
               */mnt/expand/*)
                 if [ -n "$APP_UID" ] && [ "$APP_UID" = "$APK_OWNER" ]; then
@@ -200,7 +186,7 @@ jobs:
                 MODE_ASSESSMENT="NK is expected: final APK path is not under /mnt/expand."
                 ;;
             esac
-
+            
             {
               printf '## Engine B Android runtime inspection\n\n'
               printf -- '- Internal install path: %s\n' "$INITIAL_PATH"
@@ -213,8 +199,29 @@ jobs:
               printf '\n- Emulator API: 35 (Android 15), x86_64 with ARM64 ABI translation check.\n'
               printf '\nFull logs and path details are attached as the workflow artifact.\n'
             } >> "$GITHUB_STEP_SUMMARY"
-
+            
             [ "$INSTALL_OK" = "true" ]
+        run: |
+          printf '%s\n' "$EMULATOR_SCRIPT" > "$RUNNER_TEMP/engineb-android-runtime.sh"
+          chmod 700 "$RUNNER_TEMP/engineb-android-runtime.sh"
+
+      - name: Install and inspect Engine B
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          APK_PATH: ${{ runner.temp }}/Engine-B.apk
+          TEST_ADOPTABLE: ${{ inputs.test_adoptable_storage }}
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          cores: 2
+          ram-size: 4096M
+          disk-size: 8G
+          sdcard-path-or-size: 2048M
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -camera-back none -camera-front none
+          disable-animations: true
+          script: bash "$RUNNER_TEMP/engineb-android-runtime.sh"
 
       - name: Upload emulator diagnostics
         if: always()
