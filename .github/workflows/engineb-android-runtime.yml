@@ -42,7 +42,6 @@ jobs:
           curl --fail --location --silent --show-error --retry 3 --max-filesize 80000000 \
             --output "$APK_PATH" "$APK_URL"
           printf '%s  %s\n' "$APK_SHA256" "$APK_PATH" | sha256sum --check --strict
-          cp "$APK_PATH" engineb-android-runtime/Engine-B.apk
           unzip -Z1 "$APK_PATH" | grep -E '^lib/(arm64-v8a|armeabi-v7a)/' \
             > engineb-android-runtime/apk-native-abis.txt
           printf 'APK SHA-256 verified: %s\n' "$APK_SHA256" \
