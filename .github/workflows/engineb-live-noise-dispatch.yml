@@ -22,3 +22,5 @@ jobs:
       timeout: "3.0"
     permissions:
       contents: read
+
+# Engine B SC_DEVICE_TAG-aware ClientID probe trigger
