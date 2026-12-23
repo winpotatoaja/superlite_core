@@ -1,4 +1,4 @@
-name: Dispatch Engine B live XQ + Noise NK test
+name: Dispatch Engine B live XQ + Noise NK repeated-poll test
 
 on:
   push:
@@ -12,15 +12,14 @@ permissions:
   contents: read
 
 jobs:
-  noise-nk-probe:
-    name: Run reusable Noise NK probe from research branch
-    uses: winpotatoaja/superlite_core/.github/workflows/engineb-live-noise-probe.yml@research/slowdns-carrier-analysis
+  noise-nk-poll-probe:
+    name: Run repeated-poll probe from research branch
+    uses: winpotatoaja/superlite_core/.github/workflows/engineb-live-noise-poll-probe.yml@research/slowdns-carrier-analysis
     with:
       domain: ns-sgt.vipreem.my.id
       server_pubkey: "0d95debb94a843789b6f05ae082cc888169bcf099fecc8cb102af93051ac4d12"
       resolvers: 1.1.1.1,8.8.8.8
-      timeout: "3.0"
+      attempts: "6"
+      timeout: "2.5"
     permissions:
       contents: read
-
-# Engine B SC_DEVICE_TAG-aware ClientID probe trigger
