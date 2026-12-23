@@ -1,0 +1,204 @@
+name: Engine B Android Emulator Runtime Inspection
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: Direct HTTPS download URL for the exact Engine-B.apk (not a landing page)
+        required: true
+        type: string
+      apk_sha256:
+        description: SHA-256 of the APK to install
+        required: true
+        default: 518d5ff51d47542d7cb7f44f6ba9426aafcddcfb858ebb7954eec5c227214819
+        type: string
+      test_adoptable_storage:
+        description: Also try moving the app to emulator adoptable storage (/mnt/expand)
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  engineb-android-runtime:
+    name: Install Engine B on Android 15 emulator
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - name: Prepare output directory
+        run: mkdir -p engineb-android-runtime
+
+      - name: Download and verify Engine B APK
+        env:
+          APK_URL: ${{ inputs.apk_url }}
+          APK_SHA256: ${{ inputs.apk_sha256 }}
+          APK_PATH: ${{ runner.temp }}/Engine-B.apk
+        run: |
+          set -Eeuo pipefail
+          [[ "$APK_URL" == https://* ]]
+          [[ "$APK_SHA256" =~ ^[A-Fa-f0-9]{64}$ ]]
+          curl --fail --location --silent --show-error --retry 3 --max-filesize 80000000 \
+            --output "$APK_PATH" "$APK_URL"
+          printf '%s  %s\\n' "$APK_SHA256" "$APK_PATH" | sha256sum --check --strict
+          cp "$APK_PATH" engineb-android-runtime/Engine-B.apk
+          unzip -Z1 "$APK_PATH" | grep -E '^lib/(arm64-v8a|armeabi-v7a)/' \
+            > engineb-android-runtime/apk-native-abis.txt
+          printf 'APK SHA-256 verified: %s\\n' "$APK_SHA256" \
+            > engineb-android-runtime/apk-verification.txt
+
+      - name: Enable KVM permissions
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=/dev/kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -l /dev/kvm
+
+      - name: Install and inspect Engine B
+        uses: reactivecircus/android-emulator-runner@v2
+        env:
+          APK_PATH: ${{ runner.temp }}/Engine-B.apk
+          TEST_ADOPTABLE: ${{ inputs.test_adoptable_storage }}
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          cores: 2
+          ram-size: 4096M
+          disk-size: 8G
+          sdcard-path-or-size: 2048M
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -no-snapshot -camera-back none -camera-front none
+          disable-animations: true
+          script: |
+            set -Eeuo pipefail
+            OUT="$GITHUB_WORKSPACE/engineb-android-runtime"
+            PACKAGE="com.oneftunnel.app"
+            mkdir -p "$OUT"
+
+            adb wait-for-device
+            for _ in $(seq 1 60); do
+              BOOTED="$(adb shell getprop sys.boot_completed | tr -d '\\r')"
+              [[ "$BOOTED" == "1" ]] && break
+              sleep 2
+            done
+            [[ "$(adb shell getprop sys.boot_completed | tr -d '\\r')" == "1" ]]
+
+            ABI_LIST="$(adb shell getprop ro.product.cpu.abilist | tr -d '\\r')"
+            ABI_LIST64="$(adb shell getprop ro.product.cpu.abilist64 | tr -d '\\r')"
+            NATIVE_BRIDGE="$(adb shell getprop ro.dalvik.vm.native.bridge | tr -d '\\r')"
+            {
+              printf 'Android API: '; adb shell getprop ro.build.version.sdk
+              printf 'Android release: '; adb shell getprop ro.build.version.release
+              printf 'ABI list: %s\\n' "$ABI_LIST"
+              printf '64-bit ABI list: %s\\n' "$ABI_LIST64"
+              printf 'Native bridge: %s\\n' "$NATIVE_BRIDGE"
+            } | tee "$OUT/emulator-runtime.txt"
+
+            printf '%s' "$ABI_LIST" | grep -q 'arm64-v8a'
+            if adb install --abi arm64-v8a "$APK_PATH" > "$OUT/install-internal.log" 2>&1; then
+              INSTALL_OK="true"
+              cat "$OUT/install-internal.log"
+            else
+              INSTALL_OK="false"
+              cat "$OUT/install-internal.log"
+            fi
+
+            INITIAL_PATH=""
+            if [[ "$INSTALL_OK" == "true" ]]; then
+              adb shell pm path "$PACKAGE" | tr -d '\\r' | tee "$OUT/installed-path-internal.txt"
+              INITIAL_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\\r' | head -n 1 | sed 's/^package://')"
+              adb shell pm list packages -U "$PACKAGE" | tr -d '\\r' | tee "$OUT/package-uid-internal.txt"
+              adb shell dumpsys package "$PACKAGE" \
+                | grep -E 'versionName=|versionCode=|userId=|primaryCpuAbi=|secondaryCpuAbi=|codePath=|nativeLibraryDir=' \
+                | head -n 30 > "$OUT/package-details-internal.txt" || true
+
+              adb shell monkey -p "$PACKAGE" 1 > "$OUT/launch-internal.log" 2>&1 || true
+              sleep 5
+              adb logcat -d -v time \
+                | grep -Ei 'com\\.oneftunnel\\.app|libdnstt|liboneftunnel-security|UnsatisfiedLinkError|linker.*(error|failed)|AndroidRuntime' \
+                | tail -n 250 > "$OUT/logcat-internal-filtered.txt" || true
+            fi
+
+            ADOPTABLE_RESULT="not requested"
+            FINAL_PATH="$INITIAL_PATH"
+            if [[ "$INSTALL_OK" == "true" && "$TEST_ADOPTABLE" == "true" ]]; then
+              ADOPTABLE_RESULT="not available"
+              adb shell sm set-force-adoptable true > "$OUT/adoptable-force.log" 2>&1 || true
+              DISK="$(adb shell sm list-disks adoptable | tr -d '\\r' | awk 'NF {print $1; exit}')"
+              if [[ -n "$DISK" ]]; then
+                if adb shell sm partition "$DISK" private > "$OUT/adoptable-partition.log" 2>&1; then
+                  UUID=""
+                  for _ in $(seq 1 20); do
+                    UUID="$(adb shell sm list-volumes all | tr -d '\\r' \
+                      | awk '$1 ~ /^private:/ && $2 == "mounted" && $3 != "null" {print $3; exit}')"
+                    [[ -n "$UUID" ]] && break
+                    sleep 1
+                  done
+                  if [[ -n "$UUID" ]]; then
+                    if adb shell pm move-package "$PACKAGE" "$UUID" > "$OUT/adoptable-move.log" 2>&1; then
+                      ADOPTABLE_RESULT="move command succeeded"
+                    else
+                      ADOPTABLE_RESULT="move command failed; see adoptable-move.log"
+                    fi
+                    adb shell pm path "$PACKAGE" | tr -d '\\r' | tee "$OUT/installed-path-final.txt"
+                    FINAL_PATH="$(adb shell pm path "$PACKAGE" | tr -d '\\r' | head -n 1 | sed 's/^package://')"
+                    adb shell pm list packages -U "$PACKAGE" | tr -d '\\r' | tee "$OUT/package-uid-final.txt"
+                    adb shell dumpsys package "$PACKAGE" \
+                      | grep -E 'versionName=|versionCode=|userId=|primaryCpuAbi=|secondaryCpuAbi=|codePath=|nativeLibraryDir=' \
+                      | head -n 30 > "$OUT/package-details-final.txt" || true
+                    adb shell am force-stop "$PACKAGE" || true
+                    adb shell monkey -p "$PACKAGE" 1 > "$OUT/launch-final.log" 2>&1 || true
+                    sleep 5
+                    adb logcat -d -v time \
+                      | grep -Ei 'com\\.oneftunnel\\.app|libdnstt|liboneftunnel-security|UnsatisfiedLinkError|linker.*(error|failed)|AndroidRuntime' \
+                      | tail -n 250 > "$OUT/logcat-final-filtered.txt" || true
+                  else
+                    ADOPTABLE_RESULT="partition created but no mounted private-volume UUID was found"
+                  fi
+                else
+                  ADOPTABLE_RESULT="partition command failed; see adoptable-partition.log"
+                fi
+              fi
+              adb shell sm list-volumes all | tr -d '\\r' > "$OUT/adoptable-volumes.txt" || true
+              adb shell sm list-disks adoptable | tr -d '\\r' > "$OUT/adoptable-disks.txt" || true
+            fi
+
+            APP_UID="$(adb shell pm list packages -U "$PACKAGE" 2>/dev/null \
+              | sed -n 's/.*uid://p' | tr -d '\\r' | head -n 1 || true)"
+            APK_OWNER=""
+            if [[ -n "$FINAL_PATH" ]]; then
+              APK_OWNER="$(adb shell stat -c '%u' "$FINAL_PATH" 2>/dev/null | tr -d '\\r' || true)"
+            fi
+
+            if [[ "$FINAL_PATH" == *"/mnt/expand/"* && -n "$APP_UID" && "$APP_UID" == "$APK_OWNER" ]]; then
+              MODE_ASSESSMENT="IK gate path and APK-owner checks appear satisfied; static APK inspection found the signer digest accepted by Engine B. Runtime key reconstruction still needs confirmation."
+            else
+              MODE_ASSESSMENT="NK is expected: the final APK path is not under /mnt/expand or the APK owner UID does not match the installed app UID."
+            fi
+
+            {
+              printf '## Engine B Android runtime inspection\\n\\n'
+              printf -- '- Internal install path: %s\\n' "$INITIAL_PATH"
+              printf -- '- Final install path: %s\\n' "$FINAL_PATH"
+              printf -- '- App UID: %s\\n' "$APP_UID"
+              printf -- '- APK owner UID: %s\\n' "$APK_OWNER"
+              printf -- '- Adoptable-storage result: %s\\n' "$ADOPTABLE_RESULT"
+              printf -- '- Installation succeeded: %s\\n' "$INSTALL_OK"
+              printf -- '- Noise mode assessment: %s\\n' "$MODE_ASSESSMENT"
+              printf '\\n- Emulator API: 35 (Android 15), x86_64 with ARM64 ABI translation check.\\n'
+              printf '\\nFull logs and path details are attached as the workflow artifact.\\n'
+            } >> "$GITHUB_STEP_SUMMARY"
+
+            [[ "$INSTALL_OK" == "true" ]]
+
+      - name: Upload emulator diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: engineb-android-runtime-diagnostics
+          path: engineb-android-runtime/
+          if-no-files-found: warn
+          retention-days: 7
