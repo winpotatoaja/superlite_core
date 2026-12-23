@@ -1,6 +1,11 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/engineb-android-runtime.yml"
   workflow_dispatch:
     inputs:
       apk_url:
@@ -25,6 +30,7 @@ permissions:
 jobs:
   engineb-android-runtime:
     name: Install Engine B on Android 15 emulator
+    if: github.event_name != 'push' || startsWith(github.event.head_commit.message, 'RUN-ENGINEB-CONFIG-NAV:')
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -557,14 +563,79 @@ jobs:
               sleep 6
               adb shell dumpsys activity activities | grep -Ei 'mResumedActivity|topResumedActivity|com[.]oneftunnel[.]app' | tail -n 40 > "$OUT/activity-state-final.txt" || true
               if grep -q 'topResumedActivity=.*com[.]oneftunnel[.]app' "$OUT/activity-state-final.txt"; then
+                # Use live UIAutomator bounds; first clear the first-launch language dialog.
+                tap_ui_node() {
+                  local xml_file="$1"
+                  local match_kind="$2"
+                  local match_value="$3"
+                  local coords
+                  coords="$(python3 - "$xml_file" "$match_kind" "$match_value" <<'PY'
+import sys, re, xml.etree.ElementTree as ET
+xml_file, kind, wanted = sys.argv[1:4]
+try:
+    root = ET.parse(xml_file).getroot()
+except Exception:
+    raise SystemExit(1)
+for node in root.iter("node"):
+    attrs = node.attrib
+    if attrs.get("enabled", "true") != "true":
+        continue
+    rid = attrs.get("resource-id", "")
+    txt = attrs.get("text", "")
+    desc = attrs.get("content-desc", "")
+    if kind == "id":
+        ok = rid == wanted or rid.endswith("/" + wanted)
+    elif kind == "text":
+        ok = txt.strip().casefold() == wanted.casefold()
+    elif kind == "contains":
+        ok = wanted.casefold() in " ".join((rid, txt, desc)).casefold()
+    else:
+        ok = False
+    if ok:
+        hit = re.fullmatch(r"\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]", attrs.get("bounds", ""))
+        if hit:
+            x1, y1, x2, y2 = map(int, hit.groups())
+            print((x1 + x2) // 2, (y1 + y2) // 2)
+            raise SystemExit(0)
+raise SystemExit(1)
+PY
+)"
+                  if [ -n "$coords" ]; then
+                    set -- $coords
+                    adb shell input tap "$1" "$2" || true
+                    printf 'kind=%s target=%s x=%s y=%s\\n' "$match_kind" "$match_value" "$1" "$2" >> "$OUT/ui-tap-audit.txt"
+                    return 0
+                  fi
+                  printf 'NOT_FOUND kind=%s target=%s\\n' "$match_kind" "$match_value" >> "$OUT/ui-tap-audit.txt"
+                  return 1
+                }
+
+                adb shell uiautomator dump /sdcard/engineb-ui-before-navigation.xml \
+                  > "$OUT/ui-before-navigation-dump.log" 2>&1 || true
+                adb shell cat /sdcard/engineb-ui-before-navigation.xml \
+                  > "$OUT/ui-before-navigation.xml" 2>&1 || true
+                if grep -q 'languageIndonesianButton' "$OUT/ui-before-navigation.xml"; then
+                  tap_ui_node "$OUT/ui-before-navigation.xml" id languageIndonesianButton || true
+                  sleep 4
+                fi
+
                 adb shell uiautomator dump /sdcard/engineb-home-final.xml > "$OUT/uiautomator-home-dump.log" 2>&1 || true
                 adb shell cat /sdcard/engineb-home-final.xml > "$OUT/uiautomator-home-final.xml" 2>&1 || true
                 adb exec-out screencap -p > "$OUT/engineb-home-final.png" 2>/dev/null || true
-                adb shell input tap 770 2120 || true
+
+                tap_ui_node "$OUT/uiautomator-home-final.xml" text Config || true
                 sleep 3
                 adb shell uiautomator dump /sdcard/engineb-config-final.xml > "$OUT/uiautomator-config-dump.log" 2>&1 || true
                 adb shell cat /sdcard/engineb-config-final.xml > "$OUT/uiautomator-config-final.xml" 2>&1 || true
                 adb exec-out screencap -p > "$OUT/engineb-config-final.png" 2>/dev/null || true
+
+                tap_ui_node "$OUT/uiautomator-config-final.xml" text "Aksi Config" || true
+                sleep 2
+                adb shell uiautomator dump /sdcard/engineb-config-actions-final.xml \
+                  > "$OUT/config-actions-final-dump.log" 2>&1 || true
+                adb shell cat /sdcard/engineb-config-actions-final.xml \
+                  > "$OUT/config-actions-final.xml" 2>&1 || true
+                adb exec-out screencap -p > "$OUT/config-actions-final.png" 2>/dev/null || true
               else
                 echo "MainActivity did not remain foreground after launch; Config tab was not tapped." > "$OUT/ui-inspection-skipped.txt"
               fi
