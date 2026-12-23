@@ -1,6 +1,11 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - ".github/workflows/engineb-android-runtime.yml"
   workflow_dispatch:
     inputs:
       apk_url:
@@ -25,6 +30,7 @@ permissions:
 jobs:
   engineb-android-runtime:
     name: Install Engine B on Android 15 emulator
+    if: github.event_name != 'push' || startsWith(github.event.head_commit.message, 'RUN-ENGINEB-OWNER-TEST:')
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
@@ -178,6 +184,30 @@ jobs:
                       > "$OUT/pm-move-apk-stat-root.txt" 2>&1 || true
                     adb shell "find '/mnt/expand/$UUID/app' -maxdepth 4 -name base.apk -print" \
                       > "$OUT/pm-move-find-base-apk-root.txt" 2>&1 || true
+                    APP_UID_PM_MOVE="$(adb shell pm list packages -U "$PACKAGE" 2>/dev/null | sed -n 's/.*uid://p' | tr -d '\r' | head -n 1 || true)"
+                    printf '%s\n' "$APP_UID_PM_MOVE" > "$OUT/pm-move-app-uid.txt"
+                    PM_MOVE_CODE_DIR="${PM_MOVE_PATH%/base.apk}"
+                    PM_MOVE_DNSTT_PATH="$(adb shell "find '$PM_MOVE_CODE_DIR' -maxdepth 6 -type f -name libdnstt.so -print" 2>/dev/null | tr -d '\r' | head -n 1 || true)"
+                    if [ -n "$PM_MOVE_DNSTT_PATH" ]; then
+                      PM_MOVE_NATIVE_LIB_DIR="${PM_MOVE_DNSTT_PATH%/libdnstt.so}"
+                    else
+                      PM_MOVE_NATIVE_LIB_DIR="$PM_MOVE_CODE_DIR/lib/arm64"
+                    fi
+                    printf '%s\n' "$PM_MOVE_CODE_DIR" > "$OUT/pm-move-code-dir.txt"
+                    printf '%s\n' "$PM_MOVE_NATIVE_LIB_DIR" > "$OUT/pm-move-native-library-dir.txt"
+                    adb shell "stat -c '%F %s %u %g %a %n' '$PM_MOVE_PATH'" \
+                      > "$OUT/pm-move-apk-stat-before-chown.txt" 2>&1 || true
+                    if adb shell test -d "$PM_MOVE_NATIVE_LIB_DIR"; then
+                      adb shell ls -ln "$PM_MOVE_NATIVE_LIB_DIR" \
+                        > "$OUT/pm-move-native-library-files-before-chown.txt" 2>&1 || true
+                      for LIB in libdnstt.so liboneftunnel-security.so libhev-socks5-tunnel.so; do
+                        adb shell "stat -c '%F %s %u %g %a %n' '$PM_MOVE_NATIVE_LIB_DIR/$LIB'" \
+                          > "$OUT/pm-move-$LIB-stat-before-chown.txt" 2>&1 || true
+                      done
+                    else
+                      printf 'Native library directory not found: %s\n' "$PM_MOVE_NATIVE_LIB_DIR" \
+                        > "$OUT/pm-move-native-library-files-before-chown.txt"
+                    fi
                     PM_MOVE_APK_STATUS="path not under adopted storage"
                     case "$PM_MOVE_PATH" in
                       /mnt/expand/*)
@@ -198,6 +228,41 @@ jobs:
                         fi
                         ;;
                     esac
+
+                    # Controlled, emulator-only ownership experiment:
+                    # record PackageManager's system ownership, then change only base.apk UID
+                    # to the app UID (retain group/mode/content) and verify the result.
+                    PM_MOVE_APK_OWNER_BEFORE="$(adb shell stat -c %u "$PM_MOVE_PATH" 2>/dev/null | tr -d '\r' || true)"
+                    PM_MOVE_APK_GROUP_BEFORE="$(adb shell stat -c %g "$PM_MOVE_PATH" 2>/dev/null | tr -d '\r' || true)"
+                    PM_MOVE_APK_MODE_BEFORE="$(adb shell stat -c %a "$PM_MOVE_PATH" 2>/dev/null | tr -d '\r' || true)"
+                    PM_MOVE_APK_CHOWN_RESULT="not attempted"
+                    PM_MOVE_APK_OWNER_AFTER="$PM_MOVE_APK_OWNER_BEFORE"
+                    if [ "$PM_MOVE_APK_STATUS" = "base.apk exists and is non-empty" ] && [ -n "$APP_UID_PM_MOVE" ]; then
+                      if adb shell chown "$APP_UID_PM_MOVE" "$PM_MOVE_PATH" > "$OUT/pm-move-apk-chown.log" 2>&1; then
+                        PM_MOVE_APK_CHOWN_RESULT="chown command succeeded"
+                      else
+                        PM_MOVE_APK_CHOWN_RESULT="chown command failed"
+                      fi
+                      PM_MOVE_APK_OWNER_AFTER="$(adb shell stat -c %u "$PM_MOVE_PATH" 2>/dev/null | tr -d '\r' || true)"
+                      adb shell stat -c '%F %s %u %g %a %n' "$PM_MOVE_PATH" \
+                        > "$OUT/pm-move-apk-stat-after-chown.txt" 2>&1 || true
+                      adb shell ls -ln "$PM_MOVE_PATH" \
+                        > "$OUT/pm-move-apk-ls-after-chown.txt" 2>&1 || true
+                    fi
+                    {
+                      printf 'app_uid=%s\n' "$APP_UID_PM_MOVE"
+                      printf 'apk_owner_uid_before=%s\n' "$PM_MOVE_APK_OWNER_BEFORE"
+                      printf 'apk_group_gid_before=%s\n' "$PM_MOVE_APK_GROUP_BEFORE"
+                      printf 'apk_mode_before=%s\n' "$PM_MOVE_APK_MODE_BEFORE"
+                      printf 'chown_result=%s\n' "$PM_MOVE_APK_CHOWN_RESULT"
+                      printf 'apk_owner_uid_after=%s\n' "$PM_MOVE_APK_OWNER_AFTER"
+                      if [ -n "$APP_UID_PM_MOVE" ] && [ "$APP_UID_PM_MOVE" = "$PM_MOVE_APK_OWNER_AFTER" ]; then
+                        printf 'ownership_gate_metadata=APK owner now matches app UID; native keypair/runtime selection still unconfirmed\n'
+                      else
+                        printf 'ownership_gate_metadata=APK owner still does not match app UID\n'
+                      fi
+                    } > "$OUT/pm-move-ownership-experiment.txt"
+                    PM_MOVE_APK_OWNER="$PM_MOVE_APK_OWNER_AFTER"
                     printf '%s\n' "$PM_MOVE_APK_STATUS" > "$OUT/pm-move-apk-status.txt"
                     printf '%s\n' "$PM_MOVE_APK_OWNER" > "$OUT/pm-move-apk-owner-uid.txt"
                     adb shell dumpsys package "$PACKAGE" \
@@ -214,8 +279,9 @@ jobs:
                     # This preserves the PM-moved path long enough to test launch/native loading.
                     if [ "$PM_MOVE_APK_STATUS" = "base.apk exists and is non-empty" ]; then
                       adb shell dumpsys package "$PACKAGE" > "$OUT/package-dumpsys-pm-move-full.txt" 2>&1 || true
-                      PM_MOVE_NATIVE_LIB_DIR="$(adb shell dumpsys package "$PACKAGE" \
-                        | sed -n 's/.*nativeLibraryDir=//p' | head -n 1 | tr -d '\r' || true)"
+                      # PM move's code path is known from pm path; derive the extracted native dir
+                      # directly because dumpsys formatting may omit nativeLibraryDir on this build.
+                      PM_MOVE_NATIVE_LIB_DIR="${PM_MOVE_NATIVE_LIB_DIR:-$PM_MOVE_CODE_DIR/lib/arm64}"
                       printf '%s\n' "$PM_MOVE_NATIVE_LIB_DIR" > "$OUT/pm-move-native-library-dir.txt"
                       if [ -n "$PM_MOVE_NATIVE_LIB_DIR" ]; then
                         adb shell ls -ln "$PM_MOVE_NATIVE_LIB_DIR" \
@@ -428,7 +494,8 @@ jobs:
               printf -- '- Final APK owner UID: %s\n' "$APK_OWNER"
               printf -- '- Final APK present/readable: %s\n' "$APK_PRESENT_FINAL"
               printf -- '- PM move base.apk status: %s\n' "$PM_MOVE_APK_STATUS"
-              printf -- '- PM move APK owner UID: %s\n' "$PM_MOVE_APK_OWNER"
+              printf -- '- PM move APK owner UID after controlled chown: %s\n' "$PM_MOVE_APK_OWNER"
+              printf -- '- Ownership experiment: %s\n' "$(tr '\n' ';' < "$OUT/pm-move-ownership-experiment.txt" 2>/dev/null || echo 'not recorded')"
               printf -- '- Adoptable-storage result: %s\n' "$ADOPTABLE_RESULT"
               printf -- '- Direct external install result: %s\n' "$EXTERNAL_INSTALL_RESULT"
               printf -- '- Installation succeeded: %s\n' "$INSTALL_OK"
