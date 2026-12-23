@@ -307,7 +307,7 @@ jobs:
               adb shell am start -W -n "$PACKAGE/.MainActivity" > "$OUT/activity-start-final.txt" 2>&1 || true
               sleep 6
               adb shell dumpsys activity activities | grep -Ei 'mResumedActivity|topResumedActivity|com[.]oneftunnel[.]app' | tail -n 40 > "$OUT/activity-state-final.txt" || true
-              if grep -q 'com[.]oneftunnel[.]app' "$OUT/activity-state-final.txt"; then
+              if grep -q 'topResumedActivity=.*com[.]oneftunnel[.]app' "$OUT/activity-state-final.txt"; then
                 adb shell uiautomator dump /sdcard/engineb-home-final.xml > "$OUT/uiautomator-home-dump.log" 2>&1 || true
                 adb shell cat /sdcard/engineb-home-final.xml > "$OUT/uiautomator-home-final.xml" 2>&1 || true
                 adb exec-out screencap -p > "$OUT/engineb-home-final.png" 2>/dev/null || true
