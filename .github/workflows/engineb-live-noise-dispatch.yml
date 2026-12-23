@@ -1,4 +1,4 @@
-name: Dispatch Engine B live XQ + Noise NK repeated-poll test
+name: Dispatch Engine B all-QTYPE XQ + Noise NK repeated-poll test
 
 on:
   push:
@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   noise-nk-poll-probe:
-    name: Run repeated-poll probe from research branch
+    name: Run all-QTYPE repeated-poll probe from research branch
     uses: winpotatoaja/superlite_core/.github/workflows/engineb-live-noise-poll-probe.yml@research/slowdns-carrier-analysis
     with:
       domain: ns-sgt.vipreem.my.id
