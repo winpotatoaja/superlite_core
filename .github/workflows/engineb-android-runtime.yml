@@ -1,11 +1,6 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - .github/workflows/engineb-android-runtime.yml
   workflow_dispatch:
     inputs:
       apk_url:
@@ -29,7 +24,6 @@ permissions:
 
 jobs:
   engineb-android-runtime:
-    if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'RUN-ENGINEB-SSH-PASTE-NAV:') }}
     name: Install Engine B on Android 15 emulator
     runs-on: ubuntu-24.04
     timeout-minutes: 35
