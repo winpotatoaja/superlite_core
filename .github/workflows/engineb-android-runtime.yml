@@ -1,6 +1,10 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/engineb-android-runtime.yml'
   workflow_dispatch:
     inputs:
       apk_url:
@@ -723,6 +727,14 @@ jobs:
                   | grep -Ei 'topResumedActivity|mResumedActivity|com[.]oneftunnel[.]app|vpndialog' \
                   | tail -n 60 > "$OUT/activity-after-vpn-consent.txt" || true
 
+                # Run #28 observed an SELinux denial immediately before libdnstt SIGSEGV.
+                # Compare with SELinux permissive on this disposable emulator only.
+                adb root > "$OUT/adb-root-before-slowdns.log" 2>&1 || true
+                adb wait-for-device >/dev/null 2>&1 || true
+                adb shell getenforce > "$OUT/selinux-mode-before.txt" 2>&1 || true
+                adb shell setenforce 0 > "$OUT/selinux-set-permissive.log" 2>&1 || true
+                adb shell getenforce > "$OUT/selinux-mode-during-slowdns.txt" 2>&1 || true
+
                 if ! command -v tcpdump >/dev/null 2>&1; then
                   sudo apt-get update -qq >/dev/null 2>&1 || true
                   sudo apt-get install -y -qq tcpdump >/dev/null 2>&1 || true
@@ -786,6 +798,18 @@ jobs:
                 adb shell dumpsys connectivity > "$OUT/slowdns-connectivity.txt" 2>&1 || true
                 adb shell dumpsys vpn > "$OUT/slowdns-vpn-state.txt" 2>&1 || true
                 adb shell dumpsys netstats detail > "$OUT/slowdns-netstats.txt" 2>&1 || true
+                # Preserve the full native crash report and the dedicated crash buffer.
+                adb logcat -b crash -d -v threadtime > "$OUT/android-crash-buffer.txt" 2>&1 || true
+                adb shell ls -lt /data/tombstones > "$OUT/android-tombstones-list.txt" 2>&1 || true
+                LAST_TOMBSTONE="$(adb shell 'ls -1t /data/tombstones/tombstone_* 2>/dev/null | head -n 1' | tr -d '\r' || true)"
+                if [ -n "$LAST_TOMBSTONE" ]; then
+                  adb shell "cat '$LAST_TOMBSTONE'" > "$OUT/android-latest-tombstone.txt" 2>&1 || true
+                fi
+                adb shell dmesg > "$OUT/android-dmesg.txt" 2>&1 || true
+                adb shell getenforce > "$OUT/selinux-mode-after-slowdns.txt" 2>&1 || true
+                adb shell setenforce 1 > "$OUT/selinux-restore-enforcing.log" 2>&1 || true
+                adb shell getenforce > "$OUT/selinux-mode-restored.txt" 2>&1 || true
+
                 if [ -n "$DNS_CAPTURE_PID" ]; then
                   sudo kill -INT "$DNS_CAPTURE_PID" >/dev/null 2>&1 || true
                   sleep 2
@@ -863,7 +887,7 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         env:
           APK_PATH: ${{ runner.temp }}/Engine-B.apk
-          TEST_ADOPTABLE: ${{ github.event_name == 'push' && 'true' || inputs.test_adoptable_storage }}
+          TEST_ADOPTABLE: ${{ github.event_name == 'push' && 'false' || inputs.test_adoptable_storage }}
         with:
           api-level: 35
           target: google_apis
