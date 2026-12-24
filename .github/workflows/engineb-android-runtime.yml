@@ -1,6 +1,10 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/engineb-android-runtime.yml'
   workflow_dispatch:
     inputs:
       apk_url:
@@ -693,6 +697,98 @@ jobs:
                 adb shell cat /sdcard/engineb-after-ssh-uri-import.xml \
                   > "$OUT/after-ssh-uri-import.xml" 2>&1 || true
                 adb exec-out screencap -p > "$OUT/after-ssh-uri-import.png" 2>/dev/null || true
+
+                # The import list contains the newly created profile. Select it, move to Home,
+                # then initiate a deliberate SlowDNS probe with the invalid SSH password.
+                tap_ui_node "$OUT/after-ssh-uri-import.xml" text "Gunakan Config" || true
+                sleep 4
+                adb shell uiautomator dump /sdcard/engineb-after-use-config.xml \
+                  > "$OUT/after-use-config-dump.log" 2>&1 || true
+                adb shell cat /sdcard/engineb-after-use-config.xml \
+                  > "$OUT/after-use-config.xml" 2>&1 || true
+                adb exec-out screencap -p > "$OUT/after-use-config.png" 2>/dev/null || true
+
+                # Selecting from the Config card can either activate the profile immediately
+                # or return to the Home screen. In both cases navigate explicitly to Home.
+                tap_ui_node "$OUT/after-use-config.xml" id nav_home || true
+                sleep 3
+                adb shell uiautomator dump /sdcard/engineb-home-selected.xml \
+                  > "$OUT/home-selected-dump.log" 2>&1 || true
+                adb shell cat /sdcard/engineb-home-selected.xml \
+                  > "$OUT/home-selected.xml" 2>&1 || true
+                adb exec-out screencap -p > "$OUT/home-selected.png" 2>/dev/null || true
+
+                if grep -q 'sgt.vipreem.my.id' "$OUT/home-selected.xml" \
+                  && ! grep -q 'Belum ada config' "$OUT/home-selected.xml"; then
+                  echo 'PROFILE_SELECTED=true' > "$OUT/slowdns-connect-attempt-assessment.txt"
+                  adb logcat -c 2>/dev/null || true
+                  if grep -q 'Sambungkan' "$OUT/home-selected.xml"; then
+                    tap_ui_node "$OUT/home-selected.xml" text "Sambungkan" || true
+                    sleep 4
+                    adb shell uiautomator dump /sdcard/engineb-connect-dialog.xml \
+                      > "$OUT/connect-dialog-dump.log" 2>&1 || true
+                    adb shell cat /sdcard/engineb-connect-dialog.xml \
+                      > "$OUT/connect-dialog.xml" 2>&1 || true
+                    adb exec-out screencap -p > "$OUT/connect-dialog.png" 2>/dev/null || true
+
+                    VPN_TAP="$(python3 - "$OUT/connect-dialog.xml" <<'PY'
+            import re, sys, xml.etree.ElementTree as ET
+            try:
+                root = ET.parse(sys.argv[1]).getroot()
+            except Exception:
+                raise SystemExit(0)
+            for node in root.iter("node"):
+                label = " ".join((node.attrib.get("text",""), node.attrib.get("content-desc",""))).strip().casefold()
+                if label in {"ok", "allow", "izin", "izinkan", "start"} or label.endswith(" allow") or label.endswith(" izinkan"):
+                    bounds = node.attrib.get("bounds","")
+                    m = re.fullmatch(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]", bounds)
+                    if m:
+                        x1,y1,x2,y2 = map(int,m.groups())
+                        print((x1+x2)//2, (y1+y2)//2)
+                        break
+            PY
+            )"
+                    if [ -n "$VPN_TAP" ]; then
+                      adb shell input tap $VPN_TAP || true
+                      echo 'VPN_PERMISSION=accepted' >> "$OUT/slowdns-connect-attempt-assessment.txt"
+                    else
+                      echo 'VPN_PERMISSION=no explicit consent button detected' >> "$OUT/slowdns-connect-attempt-assessment.txt"
+                    fi
+                    sleep 25
+                    adb shell dumpsys activity activities \
+                      | grep -Ei 'topResumedActivity|mResumedActivity|com[.]oneftunnel[.]app|vpndialog' \
+                      | tail -n 60 > "$OUT/connect-activity-state.txt" || true
+                    adb shell uiautomator dump /sdcard/engineb-after-connect.xml \
+                      > "$OUT/after-connect-dump.log" 2>&1 || true
+                    adb shell cat /sdcard/engineb-after-connect.xml \
+                      > "$OUT/after-connect.xml" 2>&1 || true
+                    adb exec-out screencap -p > "$OUT/after-connect.png" 2>/dev/null || true
+                    adb shell pidof "$PACKAGE" | tr -d '\r' > "$OUT/connect-app-pid.txt" || true
+                    CONNECT_PID="$(adb shell pidof "$PACKAGE" 2>/dev/null | tr -d '\r' | awk '{print $1}' || true)"
+                    if [ -n "$CONNECT_PID" ]; then
+                      adb shell "grep -Ei 'libdnstt|liboneftunnel|libhev|libndk_translation|linker' /proc/$CONNECT_PID/maps" \
+                        > "$OUT/connect-process-native-maps.txt" 2>&1 || true
+                    fi
+                    adb logcat -d -v time -b all \
+                      | grep -Ei 'com[.]oneftunnel[.]app|libdnstt|liboneftunnel-security|libhev|Noise|XQ|dns|slowdns|VPNService|UnsatisfiedLinkError|linker|NativeBridge|FATAL EXCEPTION|GoLog|ERR_' \
+                      | tail -n 2200 > "$OUT/slowdns-connect-runtime-logcat.txt" || true
+                    adb shell dumpsys connectivity > "$OUT/slowdns-connectivity.txt" 2>&1 || true
+                    adb shell dumpsys vpn > "$OUT/slowdns-vpn-state.txt" 2>&1 || true
+                    adb shell 'command -v tcpdump || toybox --list 2>/dev/null | grep -x tcpdump || true' \
+                      > "$OUT/emulator-tcpdump-availability.txt" 2>&1 || true
+                    if grep -qi 'Sambungkan' "$OUT/after-connect.xml"; then
+                      echo 'CONNECT_RESULT=connect button remains visible; check status/logs for failure or retry.' >> "$OUT/slowdns-connect-attempt-assessment.txt"
+                    else
+                      echo 'CONNECT_RESULT=Home UI changed after starting connection; inspect status/logs.' >> "$OUT/slowdns-connect-attempt-assessment.txt"
+                    fi
+                  else
+                    echo 'CONNECT_RESULT=No Sambungkan button found on selected Home screen.' >> "$OUT/slowdns-connect-attempt-assessment.txt"
+                  fi
+                else
+                  echo 'PROFILE_SELECTED=false; Home screen did not show the imported SlowDNS host. No connection attempt made.' \
+                    > "$OUT/slowdns-connect-attempt-assessment.txt"
+                fi
+
                 adb logcat -d -v time -b all \
                   | grep -Ei 'com[.]oneftunnel[.]app|SSH SlowDNS link|SlowDNS link|ssh://|Invalid config link|slowdns|slowdnskey|parse|uri|exception' \
                   | tail -n 1200 > "$OUT/ssh-uri-import-logcat.txt" || true
@@ -759,7 +855,7 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         env:
           APK_PATH: ${{ runner.temp }}/Engine-B.apk
-          TEST_ADOPTABLE: ${{ github.event_name == 'push' && 'true' || inputs.test_adoptable_storage }}
+          TEST_ADOPTABLE: ${{ github.event_name == 'push' && 'false' || inputs.test_adoptable_storage }}
         with:
           api-level: 35
           target: google_apis
