@@ -1,6 +1,11 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/engineb-android-runtime.yml
   workflow_dispatch:
     inputs:
       apk_url:
@@ -24,6 +29,7 @@ permissions:
 
 jobs:
   engineb-android-runtime:
+    if: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.event.head_commit.message, 'RUN-ENGINEB-SSH-URI-ESCAPE:') }}
     name: Install Engine B on Android 15 emulator
     runs-on: ubuntu-24.04
     timeout-minutes: 35
@@ -634,7 +640,8 @@ jobs:
                 SSH_URI='ssh://engineb-probe:invalid@sgt.vipreem.my.id:22?slowdns=ns-sgt.vipreem.my.id&slowdnskey=0d95debb94a843789b6f05ae082cc888169bcf099fecc8cb102af93051ac4d12'
                 tap_ui_node "$OUT/ssh-paste-final.xml" id sshAccountInput || true
                 sleep 1
-                adb shell "input text '$SSH_URI'" || true
+                SSH_URI_SHELL="$(printf '%q' "$SSH_URI")"
+                adb shell "input text $SSH_URI_SHELL" || true
                 sleep 1
                 adb shell uiautomator dump /sdcard/engineb-ssh-paste-filled.xml \
                   > "$OUT/ssh-paste-filled-dump.log" 2>&1 || true
