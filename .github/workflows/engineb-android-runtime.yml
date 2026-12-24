@@ -1,10 +1,6 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/engineb-android-runtime.yml'
   workflow_dispatch:
     inputs:
       apk_url:
@@ -887,7 +883,7 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         env:
           APK_PATH: ${{ runner.temp }}/Engine-B.apk
-          TEST_ADOPTABLE: ${{ github.event_name == 'push' && 'false' || inputs.test_adoptable_storage }}
+          TEST_ADOPTABLE: ${{ github.event_name == 'push' && 'true' || inputs.test_adoptable_storage }}
         with:
           api-level: 35
           target: google_apis
