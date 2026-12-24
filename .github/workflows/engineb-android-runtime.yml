@@ -1,6 +1,10 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/engineb-android-runtime.yml'
   workflow_dispatch:
     inputs:
       apk_url:
@@ -654,60 +658,63 @@ jobs:
                   > "$OUT/import-link-final.xml" 2>&1 || true
                 adb exec-out screencap -p > "$OUT/import-link-final.png" 2>/dev/null || true
 
-                # SSH account links use the dedicated SSH editor paste action,
-                # not the generic VMess/VLESS/Trojan import dialog.
-                tap_ui_node "$OUT/import-link-final.xml" id android:id/button2 || true
-                sleep 2
-                tap_ui_node "$OUT/config-actions-final.xml" id newSshButton || true
-                sleep 3
-                adb shell uiautomator dump /sdcard/engineb-ssh-create-final.xml \
-                  > "$OUT/ssh-create-final-dump.log" 2>&1 || true
-                adb shell cat /sdcard/engineb-ssh-create-final.xml \
-                  > "$OUT/ssh-create-final.xml" 2>&1 || true
-                adb exec-out screencap -p > "$OUT/ssh-create-final.png" 2>/dev/null || true
-
-                tap_ui_node "$OUT/ssh-create-final.xml" id sshPasteAccountButton || true
-                sleep 2
-                adb shell uiautomator dump /sdcard/engineb-ssh-paste-final.xml \
-                  > "$OUT/ssh-paste-final-dump.log" 2>&1 || true
-                adb shell cat /sdcard/engineb-ssh-paste-final.xml \
-                  > "$OUT/ssh-paste-final.xml" 2>&1 || true
-                adb exec-out screencap -p > "$OUT/ssh-paste-final.png" 2>/dev/null || true
-
-                # Test the exact Engine B ssh:// URI shape with a deliberately invalid
-                # username/password; this exercises parsing only, not a valid SSH login.
+                # Test the actual ssh:// SlowDNS link parser through the Import Link dialog.
+                # The SSH-paste dialog is a separate legacy host:port@username:password parser.
                 SSH_URI='ssh://engineb-probe:invalid@sgt.vipreem.my.id:22?slowdns=ns-sgt.vipreem.my.id&slowdnskey=0d95debb94a843789b6f05ae082cc888169bcf099fecc8cb102af93051ac4d12'
-                tap_ui_node "$OUT/ssh-paste-final.xml" id sshAccountInput || true
+                tap_ui_node "$OUT/import-link-final.xml" id dialogInput || true
                 sleep 1
-                SSH_URI_SHELL="$(printf '%q' "$SSH_URI")"
-                adb shell "input text $SSH_URI_SHELL" || true
+
+                # Feed the URI in short quoted chunks. This avoids adb input-text truncation
+                # around shell metacharacters and lets the next XML verify the full exact value.
+                type_uri_chunk() {
+                  local chunk="$1"
+                  adb shell "input text '$chunk'" || true
+                  sleep 0.4
+                }
+                type_uri_chunk 'ssh://engineb-probe:invalid'
+                type_uri_chunk '@'
+                type_uri_chunk 'sgt.vipreem.my.id:22'
+                type_uri_chunk '?slowdns=ns-sgt.vipreem.my.id'
+                type_uri_chunk '&slowdnskey=0d95debb94a843789b6f05ae082cc888169bcf099fecc8cb102af93051ac4d12'
                 sleep 1
-                adb shell uiautomator dump /sdcard/engineb-ssh-paste-filled.xml \
-                  > "$OUT/ssh-paste-filled-dump.log" 2>&1 || true
-                adb shell cat /sdcard/engineb-ssh-paste-filled.xml \
-                  > "$OUT/ssh-paste-filled.xml" 2>&1 || true
-                adb exec-out screencap -p > "$OUT/ssh-paste-filled.png" 2>/dev/null || true
-                tap_ui_node "$OUT/ssh-paste-filled.xml" id android:id/button1 || true
-                sleep 4
-                adb shell uiautomator dump /sdcard/engineb-ssh-after-uri-apply.xml \
-                  > "$OUT/ssh-after-uri-apply-dump.log" 2>&1 || true
-                adb shell cat /sdcard/engineb-ssh-after-uri-apply.xml \
-                  > "$OUT/ssh-after-uri-apply.xml" 2>&1 || true
-                adb exec-out screencap -p > "$OUT/ssh-after-uri-apply.png" 2>/dev/null || true
+
+                adb shell uiautomator dump /sdcard/engineb-import-link-filled.xml \
+                  > "$OUT/import-link-filled-dump.log" 2>&1 || true
+                adb shell cat /sdcard/engineb-import-link-filled.xml \
+                  > "$OUT/import-link-filled.xml" 2>&1 || true
+                adb exec-out screencap -p > "$OUT/import-link-filled.png" 2>/dev/null || true
+                python3 -c 'import sys,xml.etree.ElementTree as ET; root=ET.parse(sys.argv[1]).getroot(); n=next((n for n in root.iter("node") if n.get("resource-id","").endswith("/dialogInput")),None); value=n.get("text","") if n is not None else ""; expected=sys.argv[2]; print("IMPORT_URI_EXACT_MATCH="+str(value==expected)); print("IMPORT_URI_INPUT="+value.replace("engineb-probe:invalid","[credentials-redacted]").replace("0d95debb94a843789b6f05ae082cc888169bcf099fecc8cb102af93051ac4d12","[key-redacted]")); sys.exit(0 if value==expected else 2)' "$OUT/import-link-filled.xml" "$SSH_URI" > "$OUT/import-uri-input-verification.txt" 2>&1 || true
+
+                if grep -q 'IMPORT_URI_EXACT_MATCH=True' "$OUT/import-uri-input-verification.txt"; then
+                  tap_ui_node "$OUT/import-link-filled.xml" id android:id/button1 || true
+                  sleep 5
+                else
+                  echo 'Import was not submitted because the emulator field did not contain the exact full ssh:// URI.' > "$OUT/import-uri-submit-skipped.txt"
+                fi
+
+                adb shell uiautomator dump /sdcard/engineb-after-ssh-uri-import.xml \
+                  > "$OUT/after-ssh-uri-import-dump.log" 2>&1 || true
+                adb shell cat /sdcard/engineb-after-ssh-uri-import.xml \
+                  > "$OUT/after-ssh-uri-import.xml" 2>&1 || true
+                adb exec-out screencap -p > "$OUT/after-ssh-uri-import.png" 2>/dev/null || true
                 adb logcat -d -v time -b all \
-                  | grep -Ei 'com[.]oneftunnel[.]app|ssh|slowdns|parse|uri|invalid|exception' \
-                  | tail -n 1000 > "$OUT/ssh-uri-parse-logcat.txt" || true
+                  | grep -Ei 'com[.]oneftunnel[.]app|SSH SlowDNS link|SlowDNS link|ssh://|Invalid config link|slowdns|slowdnskey|parse|uri|exception' \
+                  | tail -n 1200 > "$OUT/ssh-uri-import-logcat.txt" || true
                 {
-                  printf 'URI_TEST=ssh://engineb-probe:[redacted]@sgt.vipreem.my.id:22?slowdns=ns-sgt.vipreem.my.id&slowdnskey=[redacted]\\n'
-                  if grep -q 'sshHostInput' "$OUT/ssh-after-uri-apply.xml" && grep -q 'sshPortInput' "$OUT/ssh-after-uri-apply.xml" && grep -q 'sshUsernameInput' "$OUT/ssh-after-uri-apply.xml"; then
-                    printf 'RESULT=SSH editor is visible after Apply; inspect field values to determine whether the ssh:// URI parsed.\\n'
-                    python3 -c 'import sys,xml.etree.ElementTree as ET; r=ET.parse(sys.argv[1]).getroot(); wanted=("sshHostInput","sshPortInput","sshUsernameInput","sshPasswordInput"); found={n.get("resource-id","").split("/")[-1]:n.get("text","") for n in r.iter("node")}; [print(k+"="+(("[present]" if found.get(k) else "[empty]") if k=="sshPasswordInput" else found.get(k,"[missing]"))) for k in wanted]' "$OUT/ssh-after-uri-apply.xml" >> "$OUT/ssh-uri-parse-assessment.txt" 2>/dev/null || true
-                  elif grep -q 'sshAccountInput' "$OUT/ssh-after-uri-apply.xml"; then
-                    printf 'RESULT=Paste SSH dialog remained visible after Apply; parser did not advance to the SSH editor.\\n'
+                  cat "$OUT/import-uri-input-verification.txt" 2>/dev/null || true
+                  if grep -q 'sshHostInput' "$OUT/after-ssh-uri-import.xml"; then
+                    printf 'IMPORT_RESULT=SSH editor opened after importing the URI.\\n'
+                    python3 -c 'import sys,xml.etree.ElementTree as ET; r=ET.parse(sys.argv[1]).getroot(); ids=("sshHostInput","sshPortInput","sshUsernameInput","sshPasswordInput"); found={n.get("resource-id","").split("/")[-1]:n.get("text","") for n in r.iter("node")}; [print(k+"="+(("[present]" if found.get(k) else "[empty]") if k=="sshPasswordInput" else found.get(k,"[missing]"))) for k in ids]' "$OUT/after-ssh-uri-import.xml" 2>/dev/null || true
+                  elif grep -q 'Invalid config link' "$OUT/after-ssh-uri-import.xml"; then
+                    printf 'IMPORT_RESULT=The URI reached the Import Link parser but was rejected as an invalid config link.\\n'
+                  elif grep -q 'SSH SlowDNS link' "$OUT/after-ssh-uri-import.xml"; then
+                    printf 'IMPORT_RESULT=The dedicated SSH SlowDNS URI validator displayed an error; inspect XML for the exact message.\\n'
+                  elif grep -q 'dialogInput' "$OUT/after-ssh-uri-import.xml"; then
+                    printf 'IMPORT_RESULT=Import Link dialog remained visible; inspect validation text.\\n'
                   else
-                    printf 'RESULT=Unexpected UI after Apply; inspect XML and screenshot.\\n'
+                    printf 'IMPORT_RESULT=UI changed after Import; inspect XML and screenshot.\\n'
                   fi
-                } > "$OUT/ssh-uri-parse-assessment.txt"
+                } > "$OUT/ssh-uri-import-assessment.txt"
               else
                 echo "MainActivity did not remain foreground after launch; Config tab was not tapped." > "$OUT/ui-inspection-skipped.txt"
               fi
@@ -756,7 +763,7 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         env:
           APK_PATH: ${{ runner.temp }}/Engine-B.apk
-          TEST_ADOPTABLE: ${{ github.event_name == 'push' && 'true' || inputs.test_adoptable_storage }}
+          TEST_ADOPTABLE: ${{ github.event_name == 'push' && 'false' || inputs.test_adoptable_storage }}
         with:
           api-level: 35
           target: google_apis
