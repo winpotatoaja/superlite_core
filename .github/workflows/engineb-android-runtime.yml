@@ -1,6 +1,10 @@
 name: Engine B Android Emulator Runtime Inspection
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/engineb-android-runtime.yml'
   workflow_dispatch:
     inputs:
       apk_url:
@@ -574,6 +578,51 @@ jobs:
                   return 1
                 }
 
+                # Recover a system ANR overlay before attempting Engine B UI automation.
+                # The previous run was blocked by the Pixel Launcher ANR dialog, not by Engine B.
+                recover_system_anr() {
+                  local attempt
+                  for attempt in 1 2 3; do
+                    adb shell uiautomator dump /sdcard/engineb-system-recovery.xml \
+                      > "$OUT/system-recovery-dump.log" 2>&1 || true
+                    adb shell cat /sdcard/engineb-system-recovery.xml \
+                      > "$OUT/system-recovery.xml" 2>/dev/null || true
+                    if grep -q 'android:id/aerr_wait' "$OUT/system-recovery.xml"; then
+                      if [ "$attempt" -eq 1 ]; then
+                        tap_ui_node "$OUT/system-recovery.xml" id android:id/aerr_wait || true
+                        printf 'Recovery attempt %s: tapped system ANR Wait.\\n' "$attempt" >> "$OUT/system-recovery-audit.txt"
+                      else
+                        tap_ui_node "$OUT/system-recovery.xml" id android:id/aerr_close || true
+                        printf 'Recovery attempt %s: closed unresponsive Pixel Launcher.\\n' "$attempt" >> "$OUT/system-recovery-audit.txt"
+                      fi
+                      sleep 6
+                      continue
+                    fi
+                    if grep -q 'android:id/aerr_close' "$OUT/system-recovery.xml"; then
+                      tap_ui_node "$OUT/system-recovery.xml" id android:id/aerr_close || true
+                      printf 'Recovery attempt %s: closed unresponsive Pixel Launcher.\\n' "$attempt" >> "$OUT/system-recovery-audit.txt"
+                      sleep 6
+                      continue
+                    fi
+                    printf 'Recovery attempt %s: no system ANR overlay.\\n' "$attempt" >> "$OUT/system-recovery-audit.txt"
+                    return 0
+                  done
+                  adb shell uiautomator dump /sdcard/engineb-system-recovery-final.xml \
+                    > "$OUT/system-recovery-final-dump.log" 2>&1 || true
+                  adb shell cat /sdcard/engineb-system-recovery-final.xml \
+                    > "$OUT/system-recovery-final.xml" 2>/dev/null || true
+                  if grep -q 'android:id/aerr_' "$OUT/system-recovery-final.xml"; then
+                    echo 'System ANR overlay remained after recovery attempts.' >> "$OUT/system-recovery-audit.txt"
+                    return 1
+                  fi
+                  return 0
+                }
+
+                recover_system_anr || true
+                adb shell am start -W -n "$PACKAGE/.MainActivity" > "$OUT/activity-start-after-recovery.txt" 2>&1 || true
+                sleep 5
+                recover_system_anr || true
+
                 adb shell uiautomator dump /sdcard/engineb-ui-before-navigation.xml \
                   > "$OUT/ui-before-navigation-dump.log" 2>&1 || true
                 adb shell cat /sdcard/engineb-ui-before-navigation.xml \
@@ -653,11 +702,14 @@ jobs:
                   | grep -Ei 'com[.]oneftunnel[.]app|ssh|slowdns|parse|uri|invalid|exception' \
                   | tail -n 1000 > "$OUT/ssh-uri-parse-logcat.txt" || true
                 {
-                  printf 'URI_TEST=%s\\n' "$SSH_URI"
-                  if grep -q 'sshHostInput' "$OUT/ssh-after-uri-apply.xml"; then
-                    printf 'RESULT=SSH form remains visible after Apply; inspect field values and validation feedback.\\n'
+                  printf 'URI_TEST=ssh://engineb-probe:[redacted]@sgt.vipreem.my.id:22?slowdns=ns-sgt.vipreem.my.id&slowdnskey=[redacted]\\n'
+                  if grep -q 'sshHostInput' "$OUT/ssh-after-uri-apply.xml" && grep -q 'sshPortInput' "$OUT/ssh-after-uri-apply.xml" && grep -q 'sshUsernameInput' "$OUT/ssh-after-uri-apply.xml"; then
+                    printf 'RESULT=SSH editor is visible after Apply; inspect field values to determine whether the ssh:// URI parsed.\\n'
+                    python3 -c 'import sys,xml.etree.ElementTree as ET; r=ET.parse(sys.argv[1]).getroot(); wanted=("sshHostInput","sshPortInput","sshUsernameInput","sshPasswordInput"); found={n.get("resource-id","").split("/")[-1]:n.get("text","") for n in r.iter("node")}; [print(k+"="+(("[present]" if found.get(k) else "[empty]") if k=="sshPasswordInput" else found.get(k,"[missing]"))) for k in wanted]' "$OUT/ssh-after-uri-apply.xml" >> "$OUT/ssh-uri-parse-assessment.txt" 2>/dev/null || true
+                  elif grep -q 'sshAccountInput' "$OUT/ssh-after-uri-apply.xml"; then
+                    printf 'RESULT=Paste SSH dialog remained visible after Apply; parser did not advance to the SSH editor.\\n'
                   else
-                    printf 'RESULT=SSH form changed or closed after Apply; inspect screenshot and logs.\\n'
+                    printf 'RESULT=Unexpected UI after Apply; inspect XML and screenshot.\\n'
                   fi
                 } > "$OUT/ssh-uri-parse-assessment.txt"
               else
@@ -708,7 +760,7 @@ jobs:
         uses: reactivecircus/android-emulator-runner@v2
         env:
           APK_PATH: ${{ runner.temp }}/Engine-B.apk
-          TEST_ADOPTABLE: ${{ github.event_name == 'push' && 'true' || inputs.test_adoptable_storage }}
+          TEST_ADOPTABLE: ${{ github.event_name == 'push' && 'false' || inputs.test_adoptable_storage }}
         with:
           api-level: 35
           target: google_apis
